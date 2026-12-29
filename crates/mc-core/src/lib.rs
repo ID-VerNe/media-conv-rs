@@ -5,6 +5,7 @@ pub mod config;
 pub mod edit;
 pub mod media;
 pub mod os;
+pub mod shell_menu;
 pub mod task;
 
 pub use config::{

@@ -24,6 +24,34 @@ impl MediaConvApp {
         install_cjk_fallback_fonts(&cc.egui_ctx);
         let mut state = AppState::default();
         state.load_config();
+        let startup_files: Vec<std::path::PathBuf> = std::env::args()
+            .skip(1)
+            .filter(|a| !a.starts_with('-'))
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        if !startup_files.is_empty() {
+            let mut images = Vec::new();
+            let mut media = Vec::new();
+            for f in startup_files {
+                let ext = f
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default();
+                if mc_core::shell_menu::is_image_ext(ext) {
+                    images.push(f);
+                } else {
+                    media.push(f);
+                }
+            }
+            if !media.is_empty() {
+                state.add_files(media);
+                state.view = state::AppView::Convert;
+            } else if !images.is_empty() {
+                state.images.inputs = images;
+                state.view = state::AppView::Images;
+            }
+        }
         let palette = state.settings.theme.palette();
         palette.apply(&cc.egui_ctx, state.settings.theme);
 

@@ -304,4 +304,81 @@ pub(super) fn render(
             });
         }
     });
+
+    ui.add_space(10.0);
+    card_frame(palette, 12).show(ui, |ui| {
+        ui.label(
+            RichText::new(if lang == Lang::ZhCn {
+                "Windows 右键菜单 (HKCU)"
+            } else {
+                "Windows Context Menu (HKCU)"
+            })
+            .strong(),
+        );
+        let cur_exe = std::env::current_exe().ok();
+        let registered = cur_exe
+            .as_deref()
+            .map(|p| mc_core::shell_menu::is_registered_for(p, ".mp4"))
+            .unwrap_or(false);
+        let (status_txt, status_col) = if registered {
+            (
+                if lang == Lang::ZhCn {
+                    "已注册（媒体文件右键菜单可用，无需管理员权限）"
+                } else {
+                    "Registered (no admin required)"
+                },
+                palette.status_success,
+            )
+        } else {
+            (
+                if lang == Lang::ZhCn {
+                    "未注册"
+                } else {
+                    "Not registered"
+                },
+                palette.text_muted,
+            )
+        };
+        ui.label(RichText::new(status_txt).color(status_col).size(12.0));
+        ui.horizontal(|ui| {
+            if ui
+                .button(if lang == Lang::ZhCn {
+                    "注册右键菜单"
+                } else {
+                    "Register Context Menu"
+                })
+                .clicked()
+            {
+                if let Some(exe) = &cur_exe {
+                    match mc_core::shell_menu::register_context_menu(exe) {
+                        Ok(n) => {
+                            state.status_message =
+                                format!("Registered context menu for {n} extensions.");
+                        }
+                        Err(e) => {
+                            state.status_message = format!("Context menu register failed: {e}");
+                        }
+                    }
+                }
+            }
+            if ui
+                .button(if lang == Lang::ZhCn {
+                    "卸载右键菜单"
+                } else {
+                    "Unregister"
+                })
+                .clicked()
+            {
+                match mc_core::shell_menu::unregister_context_menu() {
+                    Ok(n) => {
+                        state.status_message =
+                            format!("Removed context menu from {n} extensions.");
+                    }
+                    Err(e) => {
+                        state.status_message = format!("Context menu unregister failed: {e}");
+                    }
+                }
+            }
+        });
+    });
 }

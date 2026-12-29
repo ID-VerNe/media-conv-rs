@@ -5,7 +5,7 @@ mod commands;
 
 use anyhow::{bail, Result};
 use commands::{
-    audio, batch, compress, convert, image, media, plugins, presets, probe, record, streams,
+    audio, batch, compress, convert, image, media, plugins, presets, probe, record, shell, streams,
 };
 
 #[tokio::main]
@@ -37,6 +37,7 @@ async fn main() -> Result<()> {
         "audio-mix" => audio::cmd_audio_mix(rest).await?,
         "silence-remove" => audio::cmd_silence_remove(rest).await?,
         "record" => record::cmd_record(rest).await?,
+        "shell" => shell::cmd_shell(rest)?,
         "gif" => media::cmd_gif(rest).await?,
         "waveform" => media::cmd_waveform(rest).await?,
         "frames" => media::cmd_frames(rest).await?,

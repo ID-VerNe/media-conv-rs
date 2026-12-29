@@ -10,6 +10,7 @@ pub mod plugins;
 pub mod presets;
 pub mod probe;
 pub mod record;
+pub mod shell;
 pub mod streams;
 
 use mc_core::ProgressUpdate;
