@@ -1,0 +1,15 @@
+[package]
+name = "mc-queue"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mc-core = { path = "../mc-core" }
+mc-ffmpeg = { path = "../mc-ffmpeg" }
+mc-presets = { path = "../mc-presets" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
