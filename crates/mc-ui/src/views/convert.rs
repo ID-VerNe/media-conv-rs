@@ -1,6 +1,6 @@
 //! Batch conversion queue view.
 
-use super::{accent_button, card_frame, open_folder_in_os, status_badge};
+use super::{accent_button, card_frame, open_folder_in_os, reveal_file_in_os, status_badge};
 use crate::i18n::tr;
 use crate::state::AppState;
 use crate::theme::SemanticPalette;
@@ -118,6 +118,7 @@ pub(super) fn render(
     let mut action_edit: Option<Uuid> = None;
     let mut action_cancel: Option<Uuid> = None;
     let mut action_open_dir: Option<PathBuf> = None;
+    let mut action_reveal: Option<PathBuf> = None;
     let mut preset_updates: Vec<(Uuid, String)> = Vec::new();
 
     for task in &state.tasks {
@@ -144,6 +145,11 @@ pub(super) fn render(
                         && ui.button(tr(lang, "action.cancel")).clicked()
                     {
                         action_cancel = Some(task.id);
+                    }
+                    if task.state == TaskState::Finished
+                        && ui.button(tr(lang, "action.reveal")).clicked()
+                    {
+                        action_reveal = Some(task.output_path.clone());
                     }
                     if ui.button(tr(lang, "action.open_folder")).clicked() {
                         if let Some(parent) = task.output_path.parent() {
@@ -224,6 +230,9 @@ pub(super) fn render(
     }
     if let Some(dir) = action_open_dir {
         open_folder_in_os(&dir);
+    }
+    if let Some(file) = action_reveal {
+        reveal_file_in_os(&file);
     }
 }
 

@@ -22,7 +22,8 @@ struct MediaConvApp {
 impl MediaConvApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_cjk_fallback_fonts(&cc.egui_ctx);
-        let state = AppState::default();
+        let mut state = AppState::default();
+        state.load_config();
         let palette = state.settings.theme.palette();
         palette.apply(&cc.egui_ctx, state.settings.theme);
 
@@ -114,6 +115,10 @@ impl MediaConvApp {
                 }
                 UiEvent::ToolsProbed(tools) => {
                     self.state.settings.tools_status = tools;
+                }
+                UiEvent::UpdateChecked(msg) => {
+                    self.state.settings.update_status = Some(msg.clone());
+                    self.state.status_message = msg;
                 }
                 UiEvent::Status(msg) => {
                     self.state.status_message = msg;

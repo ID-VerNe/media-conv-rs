@@ -104,6 +104,13 @@ pub(super) fn render(
             );
         });
 
+        ui.checkbox(&mut state.compress.two_pass, tr(lang, "compress.two_pass"));
+        ui.label(format!(
+            "{}: {:.2} MB",
+            tr(lang, "compress.estimated_size"),
+            state.compress.estimated_output_size_mb()
+        ));
+
         ui.add_space(10.0);
         if ui
             .add(accent_button(tr(lang, "action.run"), palette))
@@ -142,8 +149,18 @@ pub(super) fn render(
                 );
                 task.source = TaskSource::Compress;
                 let caps = state.settings.hw_caps.clone().unwrap_or_default();
-                state.status_message = format!("Compressing {input}...");
-                worker.send(WorkerCommand::RunSingle { task, caps });
+                if state.compress.two_pass {
+                    let target_br = br.unwrap_or(state.compress.video_bitrate_kbps).max(150);
+                    state.status_message = format!("Two-pass compressing {input} ({target_br} kbps)...");
+                    worker.send(WorkerCommand::RunTwoPass {
+                        task,
+                        caps,
+                        target_bitrate_kbps: target_br,
+                    });
+                } else {
+                    state.status_message = format!("Compressing {input}...");
+                    worker.send(WorkerCommand::RunSingle { task, caps });
+                }
             } else {
                 state.status_message = "Please specify both input and output files.".into();
             }

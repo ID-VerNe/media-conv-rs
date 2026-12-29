@@ -1855,6 +1855,7 @@ dependencies = [
  "mc-plugins",
  "mc-presets",
  "mc-queue",
+ "mc-update",
  "rfd",
  "serde",
  "serde_json",

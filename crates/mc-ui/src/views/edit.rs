@@ -103,6 +103,48 @@ pub(super) fn render(
             false,
         );
 
+        ui.horizontal(|ui| {
+            ui.label(tr(lang, "edit.audio_stream_idx"));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.quick_edit.audio_stream_idx)
+                    .desired_width(50.0),
+            );
+            ui.label(tr(lang, "edit.sub_stream_idx"));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.quick_edit.sub_stream_idx)
+                    .desired_width(50.0),
+            );
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(tr(lang, "edit.thumb_time"));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.quick_edit.thumb_timestamp)
+                    .desired_width(70.0),
+            );
+            if ui.button(tr(lang, "edit.extract_thumb")).clicked()
+                && !state.quick_edit.input_path.trim().is_empty()
+            {
+                if let Some(out_png) = rfd::FileDialog::new()
+                    .add_filter("PNG", &["png"])
+                    .save_file()
+                {
+                    let ts = state
+                        .quick_edit
+                        .thumb_timestamp
+                        .trim()
+                        .parse::<f64>()
+                        .unwrap_or(1.0);
+                    worker.send(WorkerCommand::ExtractThumbnail {
+                        input: PathBuf::from(state.quick_edit.input_path.trim()),
+                        output_png: out_png,
+                        timestamp_secs: ts,
+                        max_width: 640,
+                    });
+                }
+            }
+        });
+
         ui.add_space(10.0);
         if ui
             .add(accent_button(tr(lang, "action.run"), palette))

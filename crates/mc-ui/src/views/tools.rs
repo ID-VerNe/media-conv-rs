@@ -34,6 +34,11 @@ pub(super) fn render(
             ToolTab::Frames,
             tr(lang, "tools.tab_frames"),
         );
+        ui.selectable_value(
+            &mut state.tools.active_tab,
+            ToolTab::AudioFx,
+            tr(lang, "tools.tab_audio_fx"),
+        );
     });
     ui.add_space(6.0);
 
@@ -115,6 +120,58 @@ pub(super) fn render(
                         .text(tr(lang, "tools.frame_fps")),
                 );
             }
+            ToolTab::AudioFx => {
+                path_picker_row(
+                    ui,
+                    lang,
+                    tr(lang, "tools.bgm_file"),
+                    &mut state.tools.bgm_path,
+                    false,
+                );
+                ui.checkbox(&mut state.tools.mix_replace, tr(lang, "tools.mix_replace"));
+                ui.add(
+                    egui::Slider::new(&mut state.tools.mix_orig_vol, 0.0..=3.0)
+                        .text(tr(lang, "tools.mix_orig_vol")),
+                );
+                ui.add(
+                    egui::Slider::new(&mut state.tools.mix_bgm_vol, 0.0..=3.0)
+                        .text(tr(lang, "tools.mix_bgm_vol")),
+                );
+                if ui.button(tr(lang, "tools.mix_run")).clicked()
+                    && !state.tools.input_path.trim().is_empty()
+                    && !state.tools.bgm_path.trim().is_empty()
+                    && !state.tools.output_path.trim().is_empty()
+                {
+                    worker.send(WorkerCommand::RunAudioMix {
+                        input: PathBuf::from(state.tools.input_path.trim()),
+                        bgm: PathBuf::from(state.tools.bgm_path.trim()),
+                        output: PathBuf::from(state.tools.output_path.trim()),
+                        replace_original: state.tools.mix_replace,
+                        orig_vol: state.tools.mix_orig_vol,
+                        bgm_vol: state.tools.mix_bgm_vol,
+                    });
+                }
+                ui.separator();
+                ui.add(
+                    egui::Slider::new(&mut state.tools.silence_threshold_db, -60.0..=-10.0)
+                        .text(tr(lang, "tools.silence_db")),
+                );
+                ui.add(
+                    egui::Slider::new(&mut state.tools.silence_min_dur_secs, 0.1..=5.0)
+                        .text(tr(lang, "tools.silence_min_dur")),
+                );
+                if ui.button(tr(lang, "tools.silence_run")).clicked()
+                    && !state.tools.input_path.trim().is_empty()
+                    && !state.tools.output_path.trim().is_empty()
+                {
+                    worker.send(WorkerCommand::RunSilenceRemove {
+                        input: PathBuf::from(state.tools.input_path.trim()),
+                        output: PathBuf::from(state.tools.output_path.trim()),
+                        threshold_db: state.tools.silence_threshold_db,
+                        min_duration_secs: state.tools.silence_min_dur_secs,
+                    });
+                }
+            }
         }
 
         ui.add_space(10.0);
@@ -144,6 +201,7 @@ pub(super) fn render(
                         format: state.tools.frame_format.clone(),
                         fps: state.tools.frame_fps,
                     }),
+                    ToolTab::AudioFx => {}
                 }
             }
         }

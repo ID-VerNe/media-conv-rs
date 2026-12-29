@@ -16,6 +16,7 @@ mc-ffmpeg = { path = "../mc-ffmpeg" }
 mc-media-tools = { path = "../mc-media-tools" }
 mc-plugins = { path = "../mc-plugins" }
 mc-queue = { path = "../mc-queue" }
+mc-update = { path = "../mc-update" }
 eframe.workspace = true
 rfd.workspace = true
 serde.workspace = true

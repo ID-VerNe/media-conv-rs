@@ -7,8 +7,9 @@ use mc_core::{
     ScaleSpec, SubtitleSpec, TaskSource, TaskState, TrimSpec, WatermarkSpec,
 };
 use mc_ffmpeg::HardwareCaps;
-use mc_media_tools::{GifOptions, MediaTags, WaveformOptions};
+use mc_media_tools::{GifOptions, MediaTags, OutputImageFormat, WaveformOptions};
 use mc_presets::{PresetCatalog, PresetCategory};
+use mc_update::{StoragePaths, TransactionalFileSaver};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -19,18 +20,20 @@ pub enum AppView {
     Merge,
     QuickEdit,
     GifTools,
+    Images,
     Metadata,
     Presets,
     Settings,
 }
 
 impl AppView {
-    pub const ALL: [AppView; 8] = [
+    pub const ALL: [AppView; 9] = [
         AppView::Convert,
         AppView::Compress,
         AppView::Merge,
         AppView::QuickEdit,
         AppView::GifTools,
+        AppView::Images,
         AppView::Metadata,
         AppView::Presets,
         AppView::Settings,
@@ -43,6 +46,7 @@ impl AppView {
             Self::Merge => "nav.merge",
             Self::QuickEdit => "nav.quick_edit",
             Self::GifTools => "nav.gif_tools",
+            Self::Images => "nav.images",
             Self::Metadata => "nav.metadata",
             Self::Presets => "nav.presets",
             Self::Settings => "nav.settings",
@@ -103,6 +107,7 @@ pub struct CompressState {
     pub target_size_mb: f64,
     pub duration_secs: f64,
     pub audio_bitrate_kbps: u32,
+    pub two_pass: bool,
 }
 
 impl Default for CompressState {
@@ -116,6 +121,7 @@ impl Default for CompressState {
             target_size_mb: 25.0,
             duration_secs: 60.0,
             audio_bitrate_kbps: 128,
+            two_pass: false,
         }
     }
 }
@@ -127,6 +133,20 @@ impl CompressState {
             self.target_size_mb,
             self.audio_bitrate_kbps,
         )
+    }
+
+    pub fn estimated_output_size_mb(&self) -> f64 {
+        let video_kbps = match self.mode {
+            CompressMode::TargetSizeMb => self.estimated_bitrate_kbps(),
+            CompressMode::TargetBitrate => self.video_bitrate_kbps,
+            CompressMode::Crf => self.video_bitrate_kbps,
+        };
+        let bytes = mc_ffmpeg::estimate_output_size_bytes(
+            self.duration_secs,
+            video_kbps,
+            self.audio_bitrate_kbps,
+        );
+        bytes as f64 / (1024.0 * 1024.0)
     }
 }
 
@@ -152,6 +172,9 @@ pub struct QuickEditState {
     pub burn_sub: bool,
     pub strip_audio: bool,
     pub watermark_path: String,
+    pub thumb_timestamp: String,
+    pub audio_stream_idx: String,
+    pub sub_stream_idx: String,
 }
 
 impl Default for QuickEditState {
@@ -171,6 +194,9 @@ impl Default for QuickEditState {
             burn_sub: false,
             strip_audio: false,
             watermark_path: String::new(),
+            thumb_timestamp: "1.0".into(),
+            audio_stream_idx: String::new(),
+            sub_stream_idx: String::new(),
         }
     }
 }
@@ -266,6 +292,7 @@ pub enum ToolTab {
     Gif,
     Waveform,
     Frames,
+    AudioFx,
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +304,12 @@ pub struct GifToolState {
     pub waveform: WaveformOptions,
     pub frame_format: String,
     pub frame_fps: f32,
+    pub bgm_path: String,
+    pub mix_replace: bool,
+    pub mix_orig_vol: f64,
+    pub mix_bgm_vol: f64,
+    pub silence_threshold_db: f64,
+    pub silence_min_dur_secs: f64,
 }
 
 impl Default for GifToolState {
@@ -289,6 +322,41 @@ impl Default for GifToolState {
             waveform: WaveformOptions::default(),
             frame_format: "png".into(),
             frame_fps: 1.0,
+            bgm_path: String::new(),
+            mix_replace: false,
+            mix_orig_vol: 1.0,
+            mix_bgm_vol: 0.5,
+            silence_threshold_db: -40.0,
+            silence_min_dur_secs: 0.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageToolState {
+    pub inputs: Vec<PathBuf>,
+    pub output_dir: String,
+    pub format: OutputImageFormat,
+    pub width: String,
+    pub height: String,
+    pub quality: u8,
+    pub rotate_deg: u16,
+}
+
+impl Default for ImageToolState {
+    fn default() -> Self {
+        let default_dir = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            inputs: Vec::new(),
+            output_dir: default_dir,
+            format: OutputImageFormat::Webp,
+            width: String::new(),
+            height: String::new(),
+            quality: 85,
+            rotate_deg: 0,
         }
     }
 }
@@ -357,6 +425,7 @@ pub struct SettingsState {
     pub output_dir: String,
     pub hw_caps: Option<HardwareCaps>,
     pub tools_status: Vec<ToolProbeEntry>,
+    pub update_status: Option<String>,
 }
 
 impl Default for SettingsState {
@@ -375,6 +444,7 @@ impl Default for SettingsState {
             output_dir: default_dir,
             hw_caps: None,
             tools_status: Vec::new(),
+            update_status: None,
         }
     }
 }
@@ -392,6 +462,7 @@ pub struct AppState {
     pub merge: MergeState,
     pub quick_edit: QuickEditState,
     pub tools: GifToolState,
+    pub images: ImageToolState,
     pub metadata: MetadataState,
     pub settings: SettingsState,
 }
@@ -417,6 +488,7 @@ impl Default for AppState {
             merge: MergeState::default(),
             quick_edit: QuickEditState::default(),
             tools: GifToolState::default(),
+            images: ImageToolState::default(),
             metadata: MetadataState::default(),
             settings: SettingsState::default(),
         }
@@ -516,6 +588,56 @@ impl AppState {
             self.quick_edit.strip_audio = t.edit.strip_audio;
             self.view = AppView::QuickEdit;
         }
+    }
+
+    pub fn load_config(&mut self) {
+        let paths = StoragePaths::default_paths();
+        let saver = TransactionalFileSaver::new();
+        let Ok(Some(text)) = saver.read_text(&paths.config_file()) else {
+            return;
+        };
+        let Ok(cfg) = serde_json::from_str::<mc_core::AppConfig>(&text) else {
+            return;
+        };
+        self.settings.theme = match cfg.theme {
+            mc_core::ThemeMode::Light => ThemeMode::Light,
+            mc_core::ThemeMode::Dark | mc_core::ThemeMode::System => ThemeMode::Dark,
+        };
+        self.settings.lang = if cfg.language.starts_with("en") {
+            Lang::EnUs
+        } else {
+            Lang::ZhCn
+        };
+        self.settings.max_concurrency = cfg.max_concurrency.clamp(1, 16);
+        self.settings.hw_accel = cfg.hw_accel;
+        self.settings.collision_policy = cfg.collision_policy;
+        self.settings.post_action = cfg.post_action;
+        if !cfg.default_output_dir.as_os_str().is_empty() {
+            self.settings.output_dir = cfg.default_output_dir.to_string_lossy().into_owned();
+        }
+    }
+
+    pub fn save_config(&self) -> Result<PathBuf, String> {
+        let paths = StoragePaths::default_paths();
+        let file = paths.config_file();
+        let cfg = mc_core::AppConfig {
+            theme: match self.settings.theme {
+                ThemeMode::Light => mc_core::ThemeMode::Light,
+                ThemeMode::Dark => mc_core::ThemeMode::Dark,
+            },
+            language: self.settings.lang.code().to_string(),
+            max_concurrency: self.settings.max_concurrency.clamp(1, 16),
+            default_output_dir: PathBuf::from(&self.settings.output_dir),
+            collision_policy: self.settings.collision_policy,
+            hw_accel: self.settings.hw_accel,
+            post_action: self.settings.post_action,
+            tools: mc_core::ToolPaths::default(),
+        };
+        let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+        TransactionalFileSaver::new()
+            .write_text(&file, &json)
+            .map_err(|e| e.to_string())?;
+        Ok(file)
     }
 
     pub fn headless_summary(&self) -> String {

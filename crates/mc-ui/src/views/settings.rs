@@ -108,6 +108,7 @@ pub(super) fn render(
                     .selected_text(match state.settings.post_action {
                         PostQueueAction::None => tr(lang, "settings.post_none"),
                         PostQueueAction::OpenOutputFolder => tr(lang, "settings.post_open"),
+                        PostQueueAction::Shutdown => tr(lang, "settings.post_shutdown"),
                     })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
@@ -119,6 +120,11 @@ pub(super) fn render(
                             &mut state.settings.post_action,
                             PostQueueAction::OpenOutputFolder,
                             tr(lang, "settings.post_open"),
+                        );
+                        ui.selectable_value(
+                            &mut state.settings.post_action,
+                            PostQueueAction::Shutdown,
+                            tr(lang, "settings.post_shutdown"),
                         );
                     });
                 ui.end_row();
@@ -139,12 +145,46 @@ pub(super) fn render(
             });
     });
 
+    if state.settings.post_action == PostQueueAction::Shutdown {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr(lang, "settings.post_shutdown_warn"))
+                .size(12.0)
+                .color(palette.status_warning),
+        );
+    }
+
     ui.add_space(10.0);
     ui.horizontal(|ui| {
+        if ui.button(tr(lang, "action.save_settings")).clicked() {
+            match state.save_config() {
+                Ok(p) => state.status_message = format!("Settings saved: {}", p.display()),
+                Err(e) => state.status_message = format!("Settings save error: {e}"),
+            }
+        }
         if ui.button(tr(lang, "action.refresh_probe")).clicked() {
             worker.send(WorkerCommand::ProbeHardware);
             worker.send(WorkerCommand::ProbeTools);
             state.status_message = "Probing hardware encoders and external tools...".into();
+        }
+    });
+
+    ui.add_space(10.0);
+    card_frame(palette, 12).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr(lang, "settings.update_panel")).strong());
+            ui.label(format!(
+                "{}: {}",
+                tr(lang, "settings.current_version"),
+                mc_update::current_version()
+            ));
+            if ui.button(tr(lang, "action.check_updates")).clicked() {
+                worker.send(WorkerCommand::CheckUpdates);
+                state.status_message = "Checking for updates...".into();
+            }
+        });
+        if let Some(msg) = &state.settings.update_status {
+            ui.label(RichText::new(msg).size(12.0).color(palette.text_secondary));
         }
     });
 
@@ -237,6 +277,18 @@ pub(super) fn render(
                             .size(11.0)
                             .color(palette.text_muted),
                     );
+                }
+                if st.source == mc_plugins::PluginSource::Missing
+                    && ui
+                        .small_button(tr(lang, "settings.plugin_install_local"))
+                        .clicked()
+                {
+                    if let Some(file) = rfd::FileDialog::new().pick_file() {
+                        worker.send(WorkerCommand::InstallPluginLocal {
+                            id: st.spec.id.clone(),
+                            source_path: file,
+                        });
+                    }
                 }
                 if st.source == mc_plugins::PluginSource::PluginDataDir
                     && ui

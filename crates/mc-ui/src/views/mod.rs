@@ -3,6 +3,7 @@
 mod compress;
 mod convert;
 mod edit;
+mod images;
 mod merge;
 mod metadata;
 mod presets;
@@ -126,6 +127,7 @@ pub fn render_main_view(
                 AppView::Merge => merge::render(ui, state, worker, palette),
                 AppView::QuickEdit => edit::render(ui, state, worker, palette),
                 AppView::GifTools => tools::render(ui, state, worker, palette),
+                AppView::Images => images::render(ui, state, worker, palette),
                 AppView::Metadata => metadata::render(ui, state, worker, palette),
                 AppView::Presets => presets::render(ui, state, palette),
                 AppView::Settings => settings::render(ui, state, worker, palette),
@@ -212,10 +214,9 @@ pub(super) fn status_badge(
 }
 
 pub(super) fn open_folder_in_os(dir: &std::path::Path) {
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(dir).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    let _ = mc_core::os::open_folder(dir);
+}
+
+pub(super) fn reveal_file_in_os(file: &std::path::Path) {
+    let _ = mc_core::os::reveal_in_folder(file);
 }
