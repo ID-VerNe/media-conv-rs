@@ -54,11 +54,24 @@ media-conv tools-check
 
 # 探测媒体容器与流信息（JSON）
 media-conv probe input.mp4
+
+# 列出音视频/字幕流（索引、编码、语言、分辨率/采样率）
+media-conv streams input.mp4
+
+# 提取指定音轨或字幕轨
+media-conv extract-audio input.mp4 audio.m4a --stream 1 --copy
+media-conv extract-sub input.mp4 sub.srt --stream 2
+
+# 查看版本号
+media-conv version
 ```
 
-### 转换、重封装与合并
+### 转换、压缩、重封装与合并
 
 ```powershell
+# 目标体积压缩（可选真实双遍编码 --two-pass）
+media-conv compress input.mp4 out.mp4 --target-mb 8 --audio-kbps 128 --two-pass
+
 # 转换视频/音频（支持裁剪、缩放、旋转、倍速、音量、字幕、CRF/码率与冲突策略）
 media-conv convert input.mp4 output.mp4 `
   --preset mp4-h264-1080p `
@@ -83,9 +96,25 @@ media-conv merge merged.mp4 part1.mp4 part2.mp4
 media-conv merge merged.mp4 part1.mp4 part2.mp4 --preset mp4-h264-1080p
 ```
 
-### GIF、波形图、抽帧与元数据
+### 图片、缩略图、音效、录屏、GIF、波形图、抽帧与元数据
 
 ```powershell
+# 图片格式转换（jpg|png|webp|avif|bmp|tiff|ico）
+media-conv image input.png output.webp --format webp --scale 1280x720 --quality 85 --crop 0:0:1280:720 --rotate 90
+
+# 提取单帧缩略图
+media-conv thumb input.mp4 thumb.png --at 1.0 --width 640
+
+# 混音 / 替换背景音乐
+media-conv audio-mix input.mp4 bgm.mp3 output.mp4 --orig-vol 1.0 --bgm-vol 0.5
+media-conv audio-mix input.mp4 bgm.mp3 output.mp4 --replace
+
+# 去除静音片段
+media-conv silence-remove input.wav output.wav --threshold-db -40 --min-duration 0.5
+
+# 有界时长屏幕录制（支持 --dry-run 仅打印 FFmpeg 参数）
+media-conv record capture.mp4 --duration 10 --fps 30 --region 0:0:1280:720 --audio
+
 # 视频转 GIF（优先 gifski，缺失时自动回退 FFmpeg palettegen/paletteuse）
 media-conv gif input.mp4 output.gif --fps 15 --width 640 --start 0.5 --duration 3.0 --fast --once
 

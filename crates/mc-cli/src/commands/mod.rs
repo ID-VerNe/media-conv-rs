@@ -1,11 +1,16 @@
 //! Subcommand handlers grouped by domain.
 
+pub mod audio;
 pub mod batch;
+pub mod compress;
 pub mod convert;
+pub mod image;
 pub mod media;
 pub mod plugins;
 pub mod presets;
 pub mod probe;
+pub mod record;
+pub mod streams;
 
 use mc_core::ProgressUpdate;
 

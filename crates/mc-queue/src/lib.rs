@@ -14,6 +14,7 @@ mod stats;
 
 pub use config::SchedulerConfig;
 pub use events::QueueEvent;
+pub use os::{cancel_shutdown_command_args, open_folder, reveal_in_folder, shutdown_command_args};
 pub use persistence::QueueError;
 pub use scheduler::BatchScheduler;
 pub use stats::{compute_batch_stats, BatchStats};
@@ -269,5 +270,49 @@ mod tests {
             part_output_path(Path::new("out/video"), id),
             PathBuf::from(format!("out/video.{id}.part"))
         );
+    }
+
+    #[test]
+    fn shutdown_command_args_safe_builder() {
+        let args = shutdown_command_args(60);
+        #[cfg(target_os = "windows")]
+        assert_eq!(args, vec!["/s", "/t", "60"]);
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(args, vec!["-h", "+1"]);
+
+        let cancel_args = cancel_shutdown_command_args();
+        #[cfg(target_os = "windows")]
+        assert_eq!(cancel_args, vec!["/a"]);
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(cancel_args, vec!["-c"]);
+    }
+
+    #[tokio::test]
+    async fn persistence_saves_and_restores_history() {
+        let dir = std::env::temp_dir().join(format!("mc-queue-hist-{}", Uuid::new_v4()));
+        let file = dir.join("queue.json");
+
+        let sched = BatchScheduler::new(SchedulerConfig::default(), HardwareCaps::default());
+        let entry = mc_core::HistoryEntry {
+            id: Uuid::new_v4(),
+            task_id: Uuid::new_v4(),
+            input_path: PathBuf::from("in.mp4"),
+            output_path: PathBuf::from("out.mp4"),
+            preset_id: Some("mp4-h264-1080p".into()),
+            state: TaskState::Finished,
+            finished_at_unix: mc_core::os::unix_now_secs(),
+            output_size_bytes: Some(2048),
+        };
+        sched.history_handle().lock().await.push(entry.clone());
+        sched.save_queue(&file).await.unwrap();
+
+        let restored = BatchScheduler::new(SchedulerConfig::default(), HardwareCaps::default());
+        restored.load_queue(&file).await.unwrap();
+        let hist = restored.history().await;
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].id, entry.id);
+        assert_eq!(hist[0].output_size_bytes, Some(2048));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

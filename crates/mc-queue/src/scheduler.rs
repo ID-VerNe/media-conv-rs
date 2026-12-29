@@ -1,11 +1,12 @@
 use crate::config::SchedulerConfig;
 use crate::events::QueueEvent;
-use crate::os::open_folder;
+use crate::os::{open_folder, shutdown_command_args};
 use crate::part_file::{commit_part_file, is_same_path, part_output_path};
 use crate::persistence::{load_queue_file, save_queue_file, QueueError};
 use crate::stats::{compute_batch_stats, BatchStats};
+use mc_core::os::unix_now_secs;
 use mc_core::{
-    resolve_output_path, CollisionPolicy, ConversionTask, EncodingState, HwAccelKind,
+    resolve_output_path, CollisionPolicy, ConversionTask, EncodingState, HistoryEntry, HwAccelKind,
     PostQueueAction, ProgressUpdate, TaskState,
 };
 use mc_ffmpeg::{probe_media, run_ffmpeg_cancellable, HardwareCaps};
@@ -21,6 +22,7 @@ pub struct BatchScheduler {
     caps: HardwareCaps,
     events: broadcast::Sender<QueueEvent>,
     tasks: Arc<Mutex<Vec<ConversionTask>>>,
+    history: Arc<Mutex<Vec<HistoryEntry>>>,
     progress: Arc<Mutex<HashMap<Uuid, ProgressUpdate>>>,
     cancel_senders: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
 }
@@ -33,6 +35,7 @@ impl BatchScheduler {
             caps,
             events,
             tasks: Arc::new(Mutex::new(Vec::new())),
+            history: Arc::new(Mutex::new(Vec::new())),
             progress: Arc::new(Mutex::new(HashMap::new())),
             cancel_senders: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -254,18 +257,30 @@ impl BatchScheduler {
         compute_batch_stats(&tasks, &progress)
     }
 
-    /// Persist the current queue state to a JSON file atomically.
-    pub async fn save_queue(&self, path: impl AsRef<Path>) -> Result<(), QueueError> {
-        let tasks = self.tasks.lock().await.clone();
-        save_queue_file(path.as_ref(), tasks).await
+    /// Return recorded completion/failure history entries.
+    pub async fn history(&self) -> Vec<HistoryEntry> {
+        self.history.lock().await.clone()
     }
 
-    /// Load queue state from a JSON file, resetting interrupted `Running` /
-    /// `Succeeded` tasks back to `Waiting`.
+    /// Clear recorded history entries.
+    pub async fn clear_history(&self) {
+        self.history.lock().await.clear();
+    }
+
+    /// Persist the current queue state and history to a JSON file atomically.
+    pub async fn save_queue(&self, path: impl AsRef<Path>) -> Result<(), QueueError> {
+        let tasks = self.tasks.lock().await.clone();
+        let history = self.history.lock().await.clone();
+        save_queue_file(path.as_ref(), tasks, history).await
+    }
+
+    /// Load queue state and history from a JSON file, resetting interrupted
+    /// `Running` / `Succeeded` tasks back to `Waiting`.
     pub async fn load_queue(&self, path: impl AsRef<Path>) -> Result<usize, QueueError> {
-        let tasks = load_queue_file(path.as_ref()).await?;
+        let (tasks, history) = load_queue_file(path.as_ref()).await?;
         let count = tasks.len();
         *self.tasks.lock().await = tasks;
+        *self.history.lock().await = history;
         self.progress.lock().await.clear();
         self.cancel_senders.lock().await.clear();
         Ok(count)
@@ -290,13 +305,23 @@ impl BatchScheduler {
             let caps = self.caps.clone();
             let events = self.events.clone();
             let tasks_ref = Arc::clone(&self.tasks);
+            let history_ref = Arc::clone(&self.history);
             let progress_ref = Arc::clone(&self.progress);
             let cancels_ref = Arc::clone(&self.cancel_senders);
 
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
-                execute_single_task(task, config, caps, events, tasks_ref, progress_ref, cancels_ref)
-                    .await
+                execute_single_task(
+                    task,
+                    config,
+                    caps,
+                    events,
+                    tasks_ref,
+                    history_ref,
+                    progress_ref,
+                    cancels_ref,
+                )
+                .await
             }));
         }
 
@@ -309,16 +334,27 @@ impl BatchScheduler {
             }
         }
 
-        if self.config.post_action == PostQueueAction::OpenOutputFolder && succeeded > 0 {
-            if let Some(dir) = self
-                .tasks
-                .lock()
-                .await
-                .first()
-                .and_then(|t| t.output_path.parent())
-                .map(PathBuf::from)
-            {
-                let _ = open_folder(&dir);
+        match self.config.post_action {
+            PostQueueAction::None => {}
+            PostQueueAction::OpenOutputFolder => {
+                if succeeded > 0 {
+                    if let Some(dir) = self
+                        .tasks
+                        .lock()
+                        .await
+                        .first()
+                        .and_then(|t| t.output_path.parent())
+                        .map(PathBuf::from)
+                    {
+                        let _ = open_folder(&dir);
+                    }
+                }
+            }
+            PostQueueAction::Shutdown => {
+                // Intentionally do not invoke system shutdown automatically from
+                // the library scheduler; callers may prompt with a countdown and
+                // run `shutdown` with `shutdown_command_args(delay_secs)`.
+                let _args = shutdown_command_args(60);
             }
         }
 
@@ -377,17 +413,24 @@ impl BatchScheduler {
     }
 
     #[cfg(test)]
+    pub(crate) fn history_handle(&self) -> Arc<Mutex<Vec<HistoryEntry>>> {
+        Arc::clone(&self.history)
+    }
+
+    #[cfg(test)]
     pub(crate) fn tasks_handle(&self) -> Arc<Mutex<Vec<ConversionTask>>> {
         Arc::clone(&self.tasks)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_single_task(
     mut task: ConversionTask,
     config: SchedulerConfig,
     caps: HardwareCaps,
     events: broadcast::Sender<QueueEvent>,
     tasks_ref: Arc<Mutex<Vec<ConversionTask>>>,
+    history_ref: Arc<Mutex<Vec<HistoryEntry>>>,
     progress_ref: Arc<Mutex<HashMap<Uuid, ProgressUpdate>>>,
     cancels_ref: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
 ) -> u8 {
@@ -497,18 +540,39 @@ async fn execute_single_task(
         Ok(()) => {
             if let Err(io_err) = commit_part_file(&part_path, &final_output_path).await {
                 let _ = tokio::fs::remove_file(&part_path).await;
-                fail_task(&mut task, &tasks_ref, &progress_ref, &events, io_err.to_string()).await;
+                fail_task(
+                    &mut task,
+                    &tasks_ref,
+                    &history_ref,
+                    &progress_ref,
+                    &events,
+                    io_err.to_string(),
+                )
+                .await;
                 return 1;
             }
+            let output_size = tokio::fs::metadata(&final_output_path)
+                .await
+                .ok()
+                .map(|m| m.len());
             let _ = task.transition(TaskState::Succeeded);
             let _ = task.transition(TaskState::Finished);
+            record_history(&history_ref, &task, TaskState::Finished, output_size).await;
             progress_ref.lock().await.remove(&task.id);
             set_state_and_emit(&tasks_ref, &events, task.id, TaskState::Finished, None).await;
             0
         }
         Err(e) => {
             let _ = tokio::fs::remove_file(&part_path).await;
-            fail_task(&mut task, &tasks_ref, &progress_ref, &events, e.to_string()).await;
+            fail_task(
+                &mut task,
+                &tasks_ref,
+                &history_ref,
+                &progress_ref,
+                &events,
+                e.to_string(),
+            )
+            .await;
             1
         }
     }
@@ -588,14 +652,35 @@ async fn set_state_and_emit(
     emit_state(events, id, state, err);
 }
 
+async fn record_history(
+    history_ref: &Arc<Mutex<Vec<HistoryEntry>>>,
+    task: &ConversionTask,
+    state: TaskState,
+    output_size_bytes: Option<u64>,
+) {
+    let entry = HistoryEntry {
+        id: Uuid::new_v4(),
+        task_id: task.id,
+        input_path: task.inputs.first().cloned().unwrap_or_default(),
+        output_path: task.output_path.clone(),
+        preset_id: task.preset_id.clone(),
+        state,
+        finished_at_unix: unix_now_secs(),
+        output_size_bytes,
+    };
+    history_ref.lock().await.push(entry);
+}
+
 async fn fail_task(
     task: &mut ConversionTask,
     tasks_ref: &Arc<Mutex<Vec<ConversionTask>>>,
+    history_ref: &Arc<Mutex<Vec<HistoryEntry>>>,
     progress_ref: &Arc<Mutex<HashMap<Uuid, ProgressUpdate>>>,
     events: &broadcast::Sender<QueueEvent>,
     msg: String,
 ) {
     let _ = task.transition(TaskState::Failed);
+    record_history(history_ref, task, TaskState::Failed, None).await;
     progress_ref.lock().await.remove(&task.id);
     set_state_and_emit(tasks_ref, events, task.id, TaskState::Failed, Some(msg)).await;
 }

@@ -4,7 +4,9 @@ mod args;
 mod commands;
 
 use anyhow::{bail, Result};
-use commands::{batch, convert, media, plugins, presets, probe};
+use commands::{
+    audio, batch, compress, convert, image, media, plugins, presets, probe, record, streams,
+};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -23,15 +25,25 @@ async fn main() -> Result<()> {
         "tools-check" => probe::cmd_tools_check(),
         "plugins" => plugins::cmd_plugins(rest).await?,
         "probe" => probe::cmd_probe(rest).await?,
+        "streams" => streams::cmd_streams(rest).await?,
+        "extract-audio" => streams::cmd_extract_audio(rest).await?,
+        "extract-sub" => streams::cmd_extract_sub(rest).await?,
         "convert" => convert::cmd_convert(rest).await?,
+        "compress" => compress::cmd_compress(rest).await?,
         "remux" => convert::cmd_remux(rest).await?,
         "merge" => convert::cmd_merge(rest).await?,
+        "image" => image::cmd_image(rest).await?,
+        "thumb" => image::cmd_thumb(rest).await?,
+        "audio-mix" => audio::cmd_audio_mix(rest).await?,
+        "silence-remove" => audio::cmd_silence_remove(rest).await?,
+        "record" => record::cmd_record(rest).await?,
         "gif" => media::cmd_gif(rest).await?,
         "waveform" => media::cmd_waveform(rest).await?,
         "frames" => media::cmd_frames(rest).await?,
         "meta-read" | "meta" => media::cmd_meta_read(rest).await?,
         "meta-write" => media::cmd_meta_write(rest).await?,
         "batch" => batch::cmd_batch(rest).await?,
+        "version" | "--version" | "-V" => println!("media-conv {}", env!("CARGO_PKG_VERSION")),
         other => {
             eprintln!("unknown command: {other}");
             print_usage();
@@ -43,9 +55,10 @@ async fn main() -> Result<()> {
 
 fn print_usage() {
     println!(
-        "media-conv — Rust Media Converter CLI\n\
+        "media-conv {} — Rust Media Converter CLI\n\
          \n\
          Commands:\n  \
+           version\n  \
            presets [--category video|audio|web|lossless|custom]\n  \
            preset-show <id>\n  \
            preset-validate <file.toml>\n  \
@@ -53,19 +66,30 @@ fn print_usage() {
            tools-check\n  \
            plugins [list|path|install <id> (--from <file_or_zip>|--url <url>) [--sha256 <hex>]|remove <id>]\n  \
            probe <file>\n  \
+           streams <input>\n  \
+           extract-audio <input> <output> [--stream <idx>] [--copy]\n  \
+           extract-sub <input> <output> [--stream <idx>]\n  \
            convert <input> <output> [--preset <id>] [--hw auto|nvenc|qsv|amf|software]\n    \
              [--start <s>] [--end <s>] [--crop x:y:w:h] [--scale WxH]\n    \
              [--rotate 90|180|270|hflip|vflip] [--speed <f>] [--volume <f>]\n    \
              [--sub <file>] [--burn-sub] [--crf <n>] [--bitrate <kbps>]\n    \
              [--overwrite|--skip]\n  \
+           compress <input> <output> --target-mb <mb> [--audio-kbps 128] [--two-pass] [--preset <id>]\n  \
            remux <input> <output>\n  \
            merge <out> <in1> <in2> [...] [--preset <id>]\n  \
+           image <input> <output> [--format jpg|png|webp|avif|bmp|tiff|ico] [--scale WxH]\n    \
+             [--quality <1-100>] [--crop x:y:w:h] [--rotate 90|180|270]\n  \
+           thumb <input> <output.png> [--at 1.0] [--width 640]\n  \
+           audio-mix <input> <bgm> <output> [--replace] [--orig-vol <f>] [--bgm-vol <f>]\n  \
+           silence-remove <input> <output> [--threshold-db -40] [--min-duration 0.5]\n  \
+           record <output> --duration <s> [--fps 30] [--region x:y:w:h] [--audio] [--dry-run]\n  \
            gif <input> <output> [--fps 15] [--width 640] [--start <s>] [--duration <s>] [--fast] [--once]\n  \
            waveform <input> <output> [--width 800] [--height 250]\n  \
            frames <input> <out_dir> [--format png|jpg|bmp] [--fps 1]\n  \
            meta-read <input>\n  \
            meta-write <input> <output> [--title ...] [--artist ...] [--album ...]\n    \
              [--year ...] [--genre ...] [--comment ...] [--track ...]\n  \
-           batch <manifest.json> [--concurrency 2] [--state <state.json>] [--open-folder]"
+           batch <manifest.json> [--concurrency 2] [--state <state.json>] [--open-folder]",
+        env!("CARGO_PKG_VERSION")
     );
 }
