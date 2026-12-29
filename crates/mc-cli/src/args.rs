@@ -1,0 +1,405 @@
+//! Shared CLI flag, positional argument, and domain option parsers.
+
+use anyhow::{bail, Context, Result};
+use mc_core::{
+    CollisionPolicy, ConversionTask, CropSpec, HwAccelKind, OutputSpec, RotateMode, ScaleSpec,
+    SubtitleSpec, TrimSpec,
+};
+use mc_media_tools::{GifOptions, MediaTags, WaveformOptions};
+use mc_presets::PresetCategory;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+pub fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].as_str())
+}
+
+pub fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+pub fn require_arg<'a>(args: &'a [String], index: usize, label: &str) -> Result<&'a str> {
+    args.get(index)
+        .map(String::as_str)
+        .with_context(|| format!("missing {label}"))
+}
+
+pub fn parse_opt<T>(args: &[String], flag: &str) -> Result<Option<T>>
+where
+    T: FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    flag_value(args, flag)
+        .map(|v| v.parse::<T>().with_context(|| format!("invalid {flag}")))
+        .transpose()
+}
+
+pub fn collect_positional_after_flags<'a>(args: &'a [String], value_flags: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let cur = args[i].as_str();
+        if value_flags.contains(&cur) {
+            i += 2;
+            continue;
+        }
+        if cur.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        out.push(cur);
+        i += 1;
+    }
+    out
+}
+
+pub fn parse_hw(raw: &str) -> Result<HwAccelKind> {
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" => Ok(HwAccelKind::Auto),
+        "nvenc" => Ok(HwAccelKind::Nvenc),
+        "qsv" => Ok(HwAccelKind::Qsv),
+        "amf" => Ok(HwAccelKind::Amf),
+        "software" | "cpu" => Ok(HwAccelKind::Software),
+        other => bail!("invalid --hw value `{other}` (expected auto|nvenc|qsv|amf|software)"),
+    }
+}
+
+pub fn parse_category(raw: &str) -> Result<PresetCategory> {
+    match raw.to_ascii_lowercase().as_str() {
+        "video" => Ok(PresetCategory::Video),
+        "audio" => Ok(PresetCategory::Audio),
+        "web" => Ok(PresetCategory::Web),
+        "lossless" => Ok(PresetCategory::Lossless),
+        "custom" => Ok(PresetCategory::Custom),
+        other => bail!(
+            "invalid --category `{other}` (expected video|audio|web|lossless|custom)"
+        ),
+    }
+}
+
+pub fn parse_collision(args: &[String]) -> Result<CollisionPolicy> {
+    let overwrite = has_flag(args, "--overwrite");
+    let skip = has_flag(args, "--skip");
+    if overwrite && skip {
+        bail!("--overwrite and --skip cannot be used together");
+    }
+    if overwrite {
+        Ok(CollisionPolicy::Overwrite)
+    } else if skip {
+        Ok(CollisionPolicy::Skip)
+    } else {
+        Ok(CollisionPolicy::AutoRename)
+    }
+}
+
+pub fn parse_crop(raw: &str) -> Result<CropSpec> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() != 4 {
+        bail!("invalid --crop `{raw}` (expected x:y:w:h)");
+    }
+    Ok(CropSpec {
+        x: parts[0].parse().context("invalid crop x")?,
+        y: parts[1].parse().context("invalid crop y")?,
+        width: parts[2].parse().context("invalid crop width")?,
+        height: parts[3].parse().context("invalid crop height")?,
+    })
+}
+
+pub fn parse_scale(raw: &str) -> Result<ScaleSpec> {
+    let sep = if raw.contains('x') { 'x' } else { 'X' };
+    let (w_str, h_str) = raw
+        .split_once(sep)
+        .with_context(|| format!("invalid --scale `{raw}` (expected WxH)"))?;
+    let width = parse_dimension(w_str, "width")?;
+    let height = parse_dimension(h_str, "height")?;
+    if width.is_none() && height.is_none() {
+        bail!("--scale must specify at least width or height");
+    }
+    Ok(ScaleSpec {
+        width,
+        height,
+        keep_aspect: true,
+    })
+}
+
+fn parse_dimension(raw: &str, name: &str) -> Result<Option<u32>> {
+    if raw.is_empty() || raw == "-1" || raw == "-2" {
+        Ok(None)
+    } else {
+        Ok(Some(raw.parse().with_context(|| format!("invalid scale {name}"))?))
+    }
+}
+
+pub fn parse_rotate(raw: &str) -> Result<RotateMode> {
+    match raw.to_ascii_lowercase().as_str() {
+        "none" | "0" => Ok(RotateMode::None),
+        "90" | "cw90" => Ok(RotateMode::Cw90),
+        "180" | "cw180" => Ok(RotateMode::Cw180),
+        "270" | "cw270" => Ok(RotateMode::Cw270),
+        "hflip" => Ok(RotateMode::HFlip),
+        "vflip" => Ok(RotateMode::VFlip),
+        other => bail!("invalid --rotate `{other}` (expected 90|180|270|hflip|vflip)"),
+    }
+}
+
+pub fn apply_convert_flags(
+    args: &[String],
+    task: &mut ConversionTask,
+    out_spec: &mut OutputSpec,
+) -> Result<()> {
+    if let Some(hw) = flag_value(args, "--hw") {
+        out_spec.hw_accel = parse_hw(hw)?;
+    }
+
+    let start: Option<f64> = parse_opt(args, "--start")?;
+    let end: Option<f64> = parse_opt(args, "--end")?;
+    if start.is_some() || end.is_some() {
+        let start_secs = start.unwrap_or(0.0);
+        if start_secs < 0.0 {
+            bail!("--start must be >= 0");
+        }
+        if let Some(e) = end {
+            if e <= start_secs {
+                bail!("--end must be greater than --start");
+            }
+        }
+        task.edit.trim = Some(TrimSpec {
+            start_secs,
+            end_secs: end,
+        });
+    }
+
+    if let Some(crop) = flag_value(args, "--crop") {
+        task.edit.crop = Some(parse_crop(crop)?);
+    }
+    if let Some(scale) = flag_value(args, "--scale") {
+        task.edit.scale = Some(parse_scale(scale)?);
+    }
+    if let Some(rotate) = flag_value(args, "--rotate") {
+        task.edit.rotate = parse_rotate(rotate)?;
+    }
+    if let Some(s) = parse_opt::<f64>(args, "--speed")? {
+        if !(0.25..=4.0).contains(&s) {
+            bail!("--speed must be between 0.25 and 4.0");
+        }
+        task.edit.speed = Some(s);
+    }
+    if let Some(v) = parse_opt::<f64>(args, "--volume")? {
+        if !(0.0..=5.0).contains(&v) {
+            bail!("--volume must be between 0.0 and 5.0");
+        }
+        task.edit.volume = Some(v);
+    }
+    if let Some(sub) = flag_value(args, "--sub") {
+        task.edit.subtitle = Some(SubtitleSpec {
+            path: PathBuf::from(sub),
+            burn_in: has_flag(args, "--burn-sub"),
+        });
+    } else if has_flag(args, "--burn-sub") {
+        bail!("--burn-sub requires --sub <file>");
+    }
+
+    if let Some(crf) = parse_opt::<u8>(args, "--crf")? {
+        out_spec.crf = Some(crf);
+        if flag_value(args, "--bitrate").is_none() {
+            out_spec.video_bitrate_kbps = None;
+        }
+    }
+    if let Some(bitrate) = parse_opt::<u32>(args, "--bitrate")? {
+        out_spec.video_bitrate_kbps = Some(bitrate);
+    }
+
+    Ok(())
+}
+
+pub fn parse_gif_options(args: &[String]) -> Result<GifOptions> {
+    let mut opts = GifOptions::default();
+    if let Some(fps) = parse_opt(args, "--fps")? {
+        opts.fps = fps;
+    }
+    if let Some(width) = parse_opt(args, "--width")? {
+        opts.width = Some(width);
+    }
+    if let Some(start) = parse_opt(args, "--start")? {
+        opts.start_secs = Some(start);
+    }
+    if let Some(duration) = parse_opt(args, "--duration")? {
+        opts.duration_secs = Some(duration);
+    }
+    opts.fast = has_flag(args, "--fast");
+    opts.once = has_flag(args, "--once");
+    Ok(opts)
+}
+
+pub fn parse_waveform_options(args: &[String]) -> Result<WaveformOptions> {
+    let mut opts = WaveformOptions::default();
+    if let Some(width) = parse_opt(args, "--width")? {
+        opts.width = width;
+    }
+    if let Some(height) = parse_opt(args, "--height")? {
+        opts.height = height;
+    }
+    Ok(opts)
+}
+
+pub fn parse_meta_tags(args: &[String]) -> MediaTags {
+    MediaTags {
+        title: flag_value(args, "--title").map(str::to_string),
+        artist: flag_value(args, "--artist").map(str::to_string),
+        album: flag_value(args, "--album").map(str::to_string),
+        year: flag_value(args, "--year").map(str::to_string),
+        genre: flag_value(args, "--genre").map(str::to_string),
+        comment: flag_value(args, "--comment").map(str::to_string),
+        track: flag_value(args, "--track").map(str::to_string),
+        extra: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_presets::PresetCatalog;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_crop_scale_and_rotate() {
+        let crop = parse_crop("10:20:640:480").unwrap();
+        assert_eq!((crop.x, crop.y, crop.width, crop.height), (10, 20, 640, 480));
+        assert!(parse_crop("10:20:640").is_err());
+
+        let scale = parse_scale("1280x720").unwrap();
+        assert_eq!((scale.width, scale.height), (Some(1280), Some(720)));
+        let scale_auto_h = parse_scale("1280x").unwrap();
+        assert_eq!((scale_auto_h.width, scale_auto_h.height), (Some(1280), None));
+        assert!(parse_scale("x").is_err());
+
+        assert_eq!(parse_rotate("90").unwrap(), RotateMode::Cw90);
+        assert_eq!(parse_rotate("180").unwrap(), RotateMode::Cw180);
+        assert_eq!(parse_rotate("270").unwrap(), RotateMode::Cw270);
+        assert_eq!(parse_rotate("hflip").unwrap(), RotateMode::HFlip);
+        assert_eq!(parse_rotate("vflip").unwrap(), RotateMode::VFlip);
+        assert!(parse_rotate("45").is_err());
+    }
+
+    #[test]
+    fn parses_category_hw_and_collision() {
+        assert_eq!(parse_category("video").unwrap(), PresetCategory::Video);
+        assert_eq!(parse_category("lossless").unwrap(), PresetCategory::Lossless);
+        assert!(parse_category("burn").is_err());
+
+        assert_eq!(parse_hw("nvenc").unwrap(), HwAccelKind::Nvenc);
+        assert_eq!(parse_hw("cpu").unwrap(), HwAccelKind::Software);
+        assert!(parse_hw("vulkan").is_err());
+
+        assert_eq!(parse_collision(&s(&[])).unwrap(), CollisionPolicy::AutoRename);
+        assert_eq!(
+            parse_collision(&s(&["--overwrite"])).unwrap(),
+            CollisionPolicy::Overwrite
+        );
+        assert_eq!(
+            parse_collision(&s(&["--skip"])).unwrap(),
+            CollisionPolicy::Skip
+        );
+        assert!(parse_collision(&s(&["--overwrite", "--skip"])).is_err());
+    }
+
+    #[test]
+    fn apply_convert_flags_populates_edit_and_output() {
+        let catalog = PresetCatalog::builtin();
+        let preset = catalog.get("mp4-h264-1080p").unwrap();
+        let mut out_spec = preset.output.clone();
+        let mut task = ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            out_spec.clone(),
+        );
+        let args = s(&[
+            "in.mp4",
+            "out.mp4",
+            "--hw",
+            "software",
+            "--start",
+            "1.5",
+            "--end",
+            "6.0",
+            "--crop",
+            "0:0:640:360",
+            "--scale",
+            "1280x720",
+            "--rotate",
+            "90",
+            "--speed",
+            "1.5",
+            "--volume",
+            "0.8",
+            "--sub",
+            "sub.srt",
+            "--burn-sub",
+            "--crf",
+            "20",
+            "--bitrate",
+            "2500",
+        ]);
+        apply_convert_flags(&args, &mut task, &mut out_spec).unwrap();
+        assert_eq!(out_spec.hw_accel, HwAccelKind::Software);
+        assert_eq!(out_spec.crf, Some(20));
+        assert_eq!(out_spec.video_bitrate_kbps, Some(2500));
+        assert_eq!(task.edit.trim.as_ref().unwrap().start_secs, 1.5);
+        assert_eq!(task.edit.trim.as_ref().unwrap().end_secs, Some(6.0));
+        assert_eq!(task.edit.rotate, RotateMode::Cw90);
+        assert_eq!(task.edit.speed, Some(1.5));
+        assert_eq!(task.edit.volume, Some(0.8));
+        assert!(task.edit.subtitle.as_ref().unwrap().burn_in);
+    }
+
+    #[test]
+    fn parses_gif_waveform_meta_and_merge_positionals() {
+        let gif = parse_gif_options(&s(&[
+            "in.mp4",
+            "out.gif",
+            "--fps",
+            "12",
+            "--width",
+            "480",
+            "--start",
+            "0.5",
+            "--duration",
+            "2.0",
+            "--fast",
+            "--once",
+        ]))
+        .unwrap();
+        assert_eq!(gif.fps, 12.0);
+        assert_eq!(gif.width, Some(480));
+        assert_eq!(gif.start_secs, Some(0.5));
+        assert_eq!(gif.duration_secs, Some(2.0));
+        assert!(gif.fast && gif.once);
+
+        let wf = parse_waveform_options(&s(&["a.wav", "w.png", "--width", "400", "--height", "120"]))
+            .unwrap();
+        assert_eq!((wf.width, wf.height), (400, 120));
+
+        let tags = parse_meta_tags(&s(&[
+            "a.mp4",
+            "b.mp4",
+            "--title",
+            "Hello",
+            "--artist",
+            "World",
+            "--year",
+            "2026",
+        ]));
+        assert_eq!(tags.title.as_deref(), Some("Hello"));
+        assert_eq!(tags.artist.as_deref(), Some("World"));
+        assert_eq!(tags.year.as_deref(), Some("2026"));
+
+        let merge_args = s(&["--preset", "mp4-h264-1080p", "a.mp4", "b.mp4"]);
+        let merge_inputs = collect_positional_after_flags(&merge_args, &["--preset"]);
+        assert_eq!(merge_inputs, vec!["a.mp4", "b.mp4"]);
+    }
+}

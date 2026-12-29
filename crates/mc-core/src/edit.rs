@@ -1,0 +1,348 @@
+//! Editing, compression, audio effect, subtitle style, and watermark specs.
+
+use crate::default_true;
+use crate::task::CoreError;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+fn default_opacity() -> f32 {
+    1.0
+}
+
+fn default_watermark_font_size() -> u16 {
+    24
+}
+
+fn default_white_hex() -> String {
+    "#FFFFFF".into()
+}
+
+fn default_outline() -> f32 {
+    1.5
+}
+
+fn default_shadow() -> f32 {
+    1.0
+}
+
+fn default_alignment() -> u8 {
+    2
+}
+
+fn default_margin_v() -> u16 {
+    20
+}
+
+fn is_speed_changed(speed: Option<f64>) -> bool {
+    speed.map(|s| (s - 1.0).abs() > 1e-4).unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RotateMode {
+    None,
+    Cw90,
+    Cw180,
+    Cw270,
+    HFlip,
+    VFlip,
+}
+
+impl Default for RotateMode {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrimSpec {
+    pub start_secs: f64,
+    pub end_secs: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CropSpec {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScaleSpec {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    #[serde(default = "default_true")]
+    pub keep_aspect: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleSpec {
+    pub path: PathBuf,
+    /// When true, burn into video frames (forces video re-encode).
+    pub burn_in: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatermarkSpec {
+    pub image_path: PathBuf,
+    pub x: u32,
+    pub y: u32,
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+}
+
+/// Text watermark parameters for FFmpeg `drawtext` overlay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextWatermarkSpec {
+    pub text: String,
+    pub font_path: Option<PathBuf>,
+    #[serde(default = "default_watermark_font_size")]
+    pub font_size: u16,
+    #[serde(default = "default_white_hex")]
+    pub color: String,
+    #[serde(default)]
+    pub x: u32,
+    #[serde(default)]
+    pub y: u32,
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub shadow: bool,
+}
+
+/// ASS-compatible subtitle styling modeled on `LoadMedias.WS_SUBTITLE_PROPERTIES`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtitleStyleSpec {
+    pub font_name: String,
+    pub font_size: u16,
+    pub primary_colour: String,
+    pub outline_colour: String,
+    #[serde(default)]
+    pub back_colour: Option<String>,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default = "default_outline")]
+    pub outline: f32,
+    #[serde(default = "default_shadow")]
+    pub shadow: f32,
+    #[serde(default = "default_alignment")]
+    pub alignment: u8,
+    #[serde(default = "default_margin_v")]
+    pub margin_v: u16,
+}
+
+impl Default for SubtitleStyleSpec {
+    fn default() -> Self {
+        Self {
+            font_name: "Arial".into(),
+            font_size: 20,
+            primary_colour: "&H00FFFFFF".into(),
+            outline_colour: "&H00000000".into(),
+            back_colour: None,
+            bold: false,
+            italic: false,
+            underline: false,
+            outline: default_outline(),
+            shadow: default_shadow(),
+            alignment: default_alignment(),
+            margin_v: default_margin_v(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EditSpec {
+    pub trim: Option<TrimSpec>,
+    pub crop: Option<CropSpec>,
+    pub scale: Option<ScaleSpec>,
+    #[serde(default)]
+    pub rotate: RotateMode,
+    /// Playback speed factor (0.25..=4.0).
+    pub speed: Option<f64>,
+    /// Linear volume multiplier (0.0..=5.0).
+    pub volume: Option<f64>,
+    pub subtitle: Option<SubtitleSpec>,
+    pub watermark: Option<WatermarkSpec>,
+    #[serde(default)]
+    pub strip_audio: bool,
+}
+
+impl EditSpec {
+    pub fn requires_video_reencode(&self) -> bool {
+        self.crop.is_some()
+            || self.scale.is_some()
+            || self.rotate != RotateMode::None
+            || is_speed_changed(self.speed)
+            || self.subtitle.as_ref().map(|s| s.burn_in).unwrap_or(false)
+            || self.watermark.is_some()
+    }
+
+    pub fn requires_audio_reencode(&self) -> bool {
+        is_speed_changed(self.speed) || is_speed_changed(self.volume)
+    }
+}
+
+/// Compression target parameters for size/quality-oriented transcoding.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompressionSpec {
+    /// Constant Rate Factor / quality value (codec-dependent, e.g. 0..=51 or 0..=63).
+    pub crf: Option<u8>,
+    /// Target video bitrate in kbps.
+    pub target_bitrate_kbps: Option<u32>,
+    /// Target total output file size in MiB/MB.
+    pub target_size_mb: Option<f64>,
+    /// Enable two-pass encoding when targeting bitrate or file size.
+    #[serde(default)]
+    pub two_pass: bool,
+}
+
+impl CompressionSpec {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if let Some(crf) = self.crf {
+            if crf > 63 {
+                return Err(CoreError::InvalidParameter(format!(
+                    "crf {crf} out of valid range 0..=63"
+                )));
+            }
+        }
+        if let Some(bitrate) = self.target_bitrate_kbps {
+            if bitrate == 0 {
+                return Err(CoreError::InvalidParameter(
+                    "target_bitrate_kbps must be > 0".into(),
+                ));
+            }
+        }
+        if let Some(size_mb) = self.target_size_mb {
+            if !size_mb.is_finite() || size_mb <= 0.0 {
+                return Err(CoreError::InvalidParameter(format!(
+                    "target_size_mb must be finite and > 0, got {size_mb}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Audio effect parameters (gain, fades, loudness normalization).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AudioEffectSpec {
+    /// Relative gain adjustment in decibels (e.g. -6.0..=+12.0).
+    pub volume_db: Option<f32>,
+    /// Linear volume multiplier (1.0 = unchanged).
+    pub volume_multiplier: Option<f64>,
+    /// Fade-in duration in seconds from the start of the output.
+    pub fade_in_secs: Option<f64>,
+    /// Fade-out duration in seconds before the end of the output.
+    pub fade_out_secs: Option<f64>,
+    /// Enable EBU R128 loudness normalization (`loudnorm`).
+    #[serde(default)]
+    pub loudness_normalize: bool,
+    /// Optional target integrated loudness in LUFS (typically -16.0 or -14.0).
+    pub target_lufs: Option<f32>,
+}
+
+impl AudioEffectSpec {
+    pub fn is_identity(&self) -> bool {
+        self.volume_db.map(|db| db.abs() <= 1e-4).unwrap_or(true)
+            && !is_speed_changed(self.volume_multiplier)
+            && self.fade_in_secs.map(|d| d <= 0.0).unwrap_or(true)
+            && self.fade_out_secs.map(|d| d <= 0.0).unwrap_or(true)
+            && !self.loudness_normalize
+    }
+
+    pub fn requires_audio_reencode(&self) -> bool {
+        !self.is_identity()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_spec_reencode_detection() {
+        let mut edit = EditSpec::default();
+        assert!(!edit.requires_video_reencode());
+        edit.subtitle = Some(SubtitleSpec {
+            path: PathBuf::from("sub.srt"),
+            burn_in: false,
+        });
+        assert!(!edit.requires_video_reencode());
+        edit.subtitle.as_mut().unwrap().burn_in = true;
+        assert!(edit.requires_video_reencode());
+    }
+
+    #[test]
+    fn compression_spec_validation() {
+        let ok = CompressionSpec {
+            crf: Some(22),
+            target_bitrate_kbps: Some(4000),
+            target_size_mb: Some(8.0),
+            two_pass: true,
+        };
+        assert!(ok.validate().is_ok());
+        assert!(CompressionSpec {
+            crf: Some(64),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(CompressionSpec {
+            target_bitrate_kbps: Some(0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(CompressionSpec {
+            target_size_mb: Some(-1.0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn audio_effect_spec_identity_detection() {
+        let mut fx = AudioEffectSpec::default();
+        assert!(fx.is_identity());
+        assert!(!fx.requires_audio_reencode());
+
+        fx.volume_db = Some(3.0);
+        assert!(!fx.is_identity());
+        assert!(fx.requires_audio_reencode());
+
+        fx.volume_db = None;
+        fx.loudness_normalize = true;
+        assert!(fx.requires_audio_reencode());
+
+        fx.loudness_normalize = false;
+        fx.fade_in_secs = Some(1.5);
+        assert!(fx.requires_audio_reencode());
+    }
+
+    #[test]
+    fn text_watermark_and_subtitle_style_defaults() {
+        let style = SubtitleStyleSpec::default();
+        assert_eq!(style.font_name, "Arial");
+        assert_eq!(style.font_size, 20);
+        assert_eq!(style.alignment, 2);
+
+        let wm = TextWatermarkSpec {
+            text: "Sample".into(),
+            font_path: None,
+            font_size: 24,
+            color: "#FFFFFF".into(),
+            x: 16,
+            y: 16,
+            opacity: 0.8,
+            shadow: true,
+        };
+        assert_eq!(wm.text, "Sample");
+        assert!(wm.shadow);
+    }
+}
