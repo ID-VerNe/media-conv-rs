@@ -1,6 +1,7 @@
 //! Media codec enums, probed stream metadata, output specs, and progress updates.
 
 use crate::default_true;
+use crate::edit::{CropSpec, RotateMode};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -137,4 +138,89 @@ pub struct ProgressUpdate {
     pub speed: Option<f64>,
     pub bitrate_kbps: Option<f64>,
     pub eta_secs: Option<f64>,
+}
+
+/// Explicit stream mapping for multi-track video/audio/subtitle selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSelection {
+    pub video_index: Option<u32>,
+    #[serde(default)]
+    pub audio_indices: Vec<u32>,
+    #[serde(default)]
+    pub subtitle_indices: Vec<u32>,
+}
+
+/// Supported target formats for batch image conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFormat {
+    Jpg,
+    Png,
+    Webp,
+    Avif,
+    Bmp,
+    Tiff,
+    Ico,
+}
+
+impl ImageFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Jpg => "jpg",
+            Self::Png => "png",
+            Self::Webp => "webp",
+            Self::Avif => "avif",
+            Self::Bmp => "bmp",
+            Self::Tiff => "tiff",
+            Self::Ico => "ico",
+        }
+    }
+}
+
+/// Parameters for image format conversion, resize, crop, quality, and rotation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageConvertSpec {
+    pub format: ImageFormat,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub quality: Option<u8>,
+    pub crop: Option<CropSpec>,
+    #[serde(default)]
+    pub rotate: RotateMode,
+}
+
+/// Estimated output size and bitrate breakdown for target-size compression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputEstimate {
+    pub estimated_bytes: u64,
+    pub video_bitrate_kbps: u32,
+    pub audio_bitrate_kbps: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_format_extensions_and_stream_selection_defaults() {
+        assert_eq!(ImageFormat::Jpg.extension(), "jpg");
+        assert_eq!(ImageFormat::Png.extension(), "png");
+        assert_eq!(ImageFormat::Webp.extension(), "webp");
+        assert_eq!(ImageFormat::Avif.extension(), "avif");
+        assert_eq!(ImageFormat::Bmp.extension(), "bmp");
+        assert_eq!(ImageFormat::Tiff.extension(), "tiff");
+        assert_eq!(ImageFormat::Ico.extension(), "ico");
+
+        let sel = StreamSelection::default();
+        assert!(sel.video_index.is_none());
+        assert!(sel.audio_indices.is_empty());
+        assert!(sel.subtitle_indices.is_empty());
+
+        let est = OutputEstimate {
+            estimated_bytes: 8_388_608,
+            video_bitrate_kbps: 1_200,
+            audio_bitrate_kbps: 128,
+        };
+        assert_eq!(est.video_bitrate_kbps, 1_200);
+    }
 }

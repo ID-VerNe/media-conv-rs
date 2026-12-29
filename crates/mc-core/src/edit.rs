@@ -260,6 +260,29 @@ impl AudioEffectSpec {
     }
 }
 
+/// Parameters for mixing or replacing audio with a background music track.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioMixSpec {
+    pub bgm_path: PathBuf,
+    #[serde(default)]
+    pub replace_original: bool,
+    #[serde(default = "default_mix_volume")]
+    pub original_volume: f64,
+    #[serde(default = "default_mix_volume")]
+    pub bgm_volume: f64,
+}
+
+fn default_mix_volume() -> f64 {
+    1.0
+}
+
+/// Parameters for FFmpeg `silenceremove` trimming.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SilenceRemoveSpec {
+    pub threshold_db: f64,
+    pub min_duration_secs: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +367,23 @@ mod tests {
         };
         assert_eq!(wm.text, "Sample");
         assert!(wm.shadow);
+    }
+
+    #[test]
+    fn audio_mix_and_silence_remove_specs() {
+        let mix = AudioMixSpec {
+            bgm_path: PathBuf::from("bgm.mp3"),
+            replace_original: false,
+            original_volume: 0.8,
+            bgm_volume: 0.3,
+        };
+        assert!(!mix.replace_original);
+        assert_eq!(mix.bgm_volume, 0.3);
+
+        let silence = SilenceRemoveSpec {
+            threshold_db: -40.0,
+            min_duration_secs: 0.5,
+        };
+        assert_eq!(silence.threshold_db, -40.0);
     }
 }

@@ -1,8 +1,10 @@
 //! Application configuration, output naming templates, and collision resolution.
 
 use crate::media::HwAccelKind;
+use crate::task::TaskState;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +25,7 @@ impl Default for CollisionPolicy {
 pub enum PostQueueAction {
     None,
     OpenOutputFolder,
+    Shutdown,
 }
 
 impl Default for PostQueueAction {
@@ -189,6 +192,19 @@ impl Default for AppConfig {
     }
 }
 
+/// Persisted record of a completed/failed conversion task for history display.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub id: Uuid,
+    pub task_id: Uuid,
+    pub input_path: PathBuf,
+    pub output_path: PathBuf,
+    pub preset_id: Option<String>,
+    pub state: TaskState,
+    pub finished_at_unix: u64,
+    pub output_size_bytes: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +238,21 @@ mod tests {
         assert_eq!(cfg.hw_accel, HwAccelKind::Auto);
         assert_eq!(cfg.post_action, PostQueueAction::None);
         assert!(cfg.tools.ffmpeg.is_none());
+    }
+
+    #[test]
+    fn history_entry_and_shutdown_action() {
+        let entry = HistoryEntry {
+            id: Uuid::new_v4(),
+            task_id: Uuid::new_v4(),
+            input_path: PathBuf::from("in.mp4"),
+            output_path: PathBuf::from("out.mp4"),
+            preset_id: Some("mp4-h264-1080p".into()),
+            state: TaskState::Finished,
+            finished_at_unix: 1_700_000_000,
+            output_size_bytes: Some(1024),
+        };
+        assert_eq!(entry.state, TaskState::Finished);
+        assert_ne!(PostQueueAction::Shutdown, PostQueueAction::None);
     }
 }

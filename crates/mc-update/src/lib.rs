@@ -6,12 +6,18 @@
 //! Ed25519 signature verification (`ed25519-dalek` + `base64` + `sha2`) plug in via
 //! the [`SignatureVerifier`] trait once a GitHub repository and signing key are configured.
 
+pub mod github;
 pub mod manifest;
 pub mod state;
 pub mod storage;
 pub mod version;
 
 use std::path::Path;
+
+pub use github::{
+    check_latest_release, is_release_newer, parse_github_release_json, LatestReleaseInfo,
+    ReleaseAssetInfo,
+};
 
 pub use manifest::{
     evaluate_update_manifest, parse_sha256sums, sanitize_asset_name, validate_release_html_url,

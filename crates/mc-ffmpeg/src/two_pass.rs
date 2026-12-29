@@ -1,0 +1,276 @@
+//! True two-pass target-size compression and output size estimation.
+
+use crate::args::build_ffmpeg_args;
+use crate::error::{FfmpegError, StderrTail, STDERR_TAIL_LINES};
+use crate::hw_caps::HardwareCaps;
+use crate::progress::ProgressParser;
+use mc_core::{ConversionTask, ProgressUpdate};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use uuid::Uuid;
+
+/// Estimate final output size in bytes from duration and bitrates (kbps),
+/// accounting for 5% container muxing overhead (inverse of
+/// `estimate_bitrate_for_target_size`).
+pub fn estimate_output_size_bytes(duration_secs: f64, video_kbps: u32, audio_kbps: u32) -> u64 {
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return 0;
+    }
+    let total_kbps = video_kbps as f64 + audio_kbps as f64;
+    let payload_bytes = total_kbps * 1000.0 * duration_secs / 8.0;
+    (payload_bytes / 0.95).round().max(0.0) as u64
+}
+
+/// Platform null sink path for FFmpeg first-pass encoding.
+pub fn null_sink() -> &'static str {
+    if cfg!(windows) {
+        "NUL"
+    } else {
+        "/dev/null"
+    }
+}
+
+/// Build FFmpeg CLI arguments for pass `1` or `2` of two-pass bitrate encoding.
+pub fn build_two_pass_args(
+    task: &ConversionTask,
+    caps: &HardwareCaps,
+    target_bitrate_kbps: u32,
+    pass: u8,
+    passlog_prefix: &Path,
+) -> Vec<String> {
+    let mut pass_task = task.clone();
+    pass_task.output.video_bitrate_kbps = Some(target_bitrate_kbps.max(100));
+    pass_task.output.crf = None;
+
+    let mut args = build_ffmpeg_args(&pass_task, caps, true, None);
+    // Remove trailing output path so we can append pass flags + sink/output.
+    let final_output = args.pop().unwrap_or_default();
+
+    args.extend([
+        "-pass".to_string(),
+        pass.to_string(),
+        "-passlogfile".to_string(),
+        passlog_prefix.to_string_lossy().into_owned(),
+    ]);
+
+    if pass == 1 {
+        // First pass discards audio and writes to the null muxer.
+        strip_audio_args(&mut args);
+        strip_flag_pair(&mut args, "-movflags");
+        args.extend([
+            "-an".to_string(),
+            "-f".to_string(),
+            "null".to_string(),
+            null_sink().to_string(),
+        ]);
+    } else {
+        args.push(final_output);
+    }
+
+    args
+}
+
+fn strip_flag_pair(args: &mut Vec<String>, flag: &str) {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            args.drain(i..i + 2);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn strip_audio_args(args: &mut Vec<String>) {
+    for flag in ["-c:a", "-b:a", "-ar", "-ac", "-af", "-bsf:a"] {
+        strip_flag_pair(args, flag);
+    }
+    args.retain(|a| a != "-an");
+}
+
+fn cleanup_passlogs(passlog_prefix: &Path) {
+    let Some(parent) = passlog_prefix.parent() else {
+        return;
+    };
+    let Some(prefix_name) = passlog_prefix.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with(prefix_name) && (s.contains(".log") || s.contains(".mbtree")) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+async fn run_pass<F>(
+    ffmpeg: &str,
+    task_id: Uuid,
+    duration_secs: Option<f64>,
+    args: &[String],
+    mut on_progress: F,
+) -> Result<(), FfmpegError>
+where
+    F: FnMut(ProgressUpdate) + Send,
+{
+    let mut child = Command::new(ffmpeg)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| FfmpegError::Spawn {
+            program: ffmpeg.to_string(),
+            source,
+        })?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let mut parser = ProgressParser::new(task_id, duration_secs);
+    let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel();
+    let stdout_task = tokio::spawn(async move {
+        if let Some(out) = stdout {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(update) = parser.feed_line(&line) {
+                    if prog_tx.send(update).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let stderr_task = tokio::spawn(async move {
+        let mut tail = StderrTail::new(STDERR_TAIL_LINES);
+        if let Some(err) = stderr {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tail.push(line);
+            }
+        }
+        tail.into_string()
+    });
+
+    while let Some(update) = prog_rx.recv().await {
+        on_progress(update);
+    }
+    let _ = stdout_task.await;
+    let stderr_buf = stderr_task.await.unwrap_or_default();
+    let status = child.wait().await?;
+
+    if !status.success() {
+        return Err(FfmpegError::EncodeFailed {
+            code: status.code(),
+            stderr: stderr_buf,
+        });
+    }
+    Ok(())
+}
+
+/// Run a true two-pass FFmpeg encode targeting `target_bitrate_kbps`,
+/// mapping Pass 1 progress to `0..45%` and Pass 2 to `45..100%`.
+/// Always cleans up temporary `*.log*` / `*.mbtree` passlog files afterwards.
+pub async fn run_ffmpeg_two_pass<F>(
+    ffmpeg: &str,
+    task: &ConversionTask,
+    caps: &HardwareCaps,
+    target_bitrate_kbps: u32,
+    mut on_progress: F,
+) -> Result<(), FfmpegError>
+where
+    F: FnMut(ProgressUpdate) + Send,
+{
+    let passlog_prefix: PathBuf =
+        std::env::temp_dir().join(format!("mc-2pass-{}-{}", task.id, Uuid::new_v4()));
+
+    let pass1_args = build_two_pass_args(task, caps, target_bitrate_kbps, 1, &passlog_prefix);
+    let pass1_res = run_pass(ffmpeg, task.id, task.duration_secs, &pass1_args, |mut p| {
+        p.percent = (p.percent * 0.45).clamp(0.0, 45.0);
+        on_progress(p);
+    })
+    .await;
+
+    if let Err(err) = pass1_res {
+        cleanup_passlogs(&passlog_prefix);
+        return Err(err);
+    }
+
+    let pass2_args = build_two_pass_args(task, caps, target_bitrate_kbps, 2, &passlog_prefix);
+    let pass2_res = run_pass(ffmpeg, task.id, task.duration_secs, &pass2_args, |mut p| {
+        p.percent = (45.0 + p.percent * 0.55).clamp(45.0, 100.0);
+        on_progress(p);
+    })
+    .await;
+
+    cleanup_passlogs(&passlog_prefix);
+    pass2_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remux::estimate_bitrate_for_target_size;
+    use mc_core::{AudioCodec, HwAccelKind, OutputSpec, VideoCodec};
+
+    fn sample_task() -> ConversionTask {
+        ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            OutputSpec {
+                container: "mp4".into(),
+                video_codec: VideoCodec::H264,
+                audio_codec: AudioCodec::Aac,
+                crf: Some(23),
+                video_bitrate_kbps: None,
+                audio_bitrate_kbps: Some(128),
+                sample_rate_hz: None,
+                channels: None,
+                fps: None,
+                pixel_format: None,
+                faststart: true,
+                hw_accel: HwAccelKind::Auto,
+                encoder_preset: None,
+            },
+        )
+    }
+
+    #[test]
+    fn output_size_estimate_inverts_bitrate_estimate() {
+        assert_eq!(estimate_output_size_bytes(0.0, 1000, 128), 0);
+        assert_eq!(estimate_output_size_bytes(-5.0, 1000, 128), 0);
+
+        let v_kbps = estimate_bitrate_for_target_size(60.0, 10.0, 128);
+        let bytes = estimate_output_size_bytes(60.0, v_kbps, 128);
+        let expected = 10.0 * 1024.0 * 1024.0;
+        assert!(
+            (bytes as f64 - expected).abs() / expected < 0.02,
+            "bytes={bytes}, expected={expected}"
+        );
+    }
+
+    #[test]
+    fn build_two_pass_args_generates_pass1_and_pass2() {
+        let task = sample_task();
+        let prefix = Path::new("/tmp/mc-passlog");
+
+        let p1 = build_two_pass_args(&task, &HardwareCaps::default(), 1500, 1, prefix);
+        assert!(p1.windows(2).any(|w| w == ["-b:v", "1500k"]));
+        assert!(p1.windows(2).any(|w| w == ["-pass", "1"]));
+        assert!(p1.windows(2).any(|w| w == ["-f", "null"]));
+        assert!(p1.iter().any(|a| a == "-an"));
+        assert!(!p1.iter().any(|a| a == "-crf"));
+        assert!(!p1.iter().any(|a| a == "-c:a"));
+
+        let p2 = build_two_pass_args(&task, &HardwareCaps::default(), 1500, 2, prefix);
+        assert!(p2.windows(2).any(|w| w == ["-b:v", "1500k"]));
+        assert!(p2.windows(2).any(|w| w == ["-pass", "2"]));
+        assert!(p2.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert_eq!(p2.last().map(String::as_str), Some("out.mp4"));
+    }
+}

@@ -4,19 +4,21 @@
 pub mod config;
 pub mod edit;
 pub mod media;
+pub mod os;
 pub mod task;
 
 pub use config::{
-    resolve_output_path, AppConfig, CollisionPolicy, OutputNamingPolicy, PostQueueAction,
-    ThemeMode, ToolPaths,
+    resolve_output_path, AppConfig, CollisionPolicy, HistoryEntry, OutputNamingPolicy,
+    PostQueueAction, ThemeMode, ToolPaths,
 };
 pub use edit::{
-    AudioEffectSpec, CompressionSpec, CropSpec, EditSpec, RotateMode, ScaleSpec, SubtitleSpec,
-    SubtitleStyleSpec, TextWatermarkSpec, TrimSpec, WatermarkSpec,
+    AudioEffectSpec, AudioMixSpec, CompressionSpec, CropSpec, EditSpec, RotateMode, ScaleSpec,
+    SilenceRemoveSpec, SubtitleSpec, SubtitleStyleSpec, TextWatermarkSpec, TrimSpec, WatermarkSpec,
 };
 pub use media::{
-    AudioCodec, AudioStreamInfo, HwAccelKind, MediaInfo, OutputSpec, ProgressUpdate,
-    SubtitleStreamInfo, VideoCodec, VideoStreamInfo,
+    AudioCodec, AudioStreamInfo, HwAccelKind, ImageConvertSpec, ImageFormat, MediaInfo,
+    OutputEstimate, OutputSpec, ProgressUpdate, StreamSelection, SubtitleStreamInfo, VideoCodec,
+    VideoStreamInfo,
 };
 pub use task::{ConversionTask, CoreError, EncodingState, OperationType, TaskSource, TaskState};
 
