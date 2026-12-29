@@ -9,6 +9,7 @@ members = [
     "crates/mc-cli",
     "crates/mc-ui",
     "crates/mc-update",
+    "crates/mc-plugins",
 ]
 
 [workspace.package]

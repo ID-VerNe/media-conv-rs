@@ -1137,6 +1137,62 @@ fn render_settings_view(
                 }
             }
         });
+
+    ui.add_space(10.0);
+    egui::Frame::new()
+        .fill(palette.bg_surface)
+        .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            let mgr = mc_plugins::PluginManager::default_manager();
+            let plugins_dir = mgr.plugins_dir();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(if lang == Lang::ZhCn { "可选插件" } else { "Optional Plugins" }).strong());
+                if ui.button(if lang == Lang::ZhCn { "打开插件目录" } else { "Open Plugins Dir" }).clicked() {
+                    let _ = std::fs::create_dir_all(&plugins_dir);
+                    open_folder_in_os(&plugins_dir);
+                }
+            });
+            ui.label(
+                RichText::new(plugins_dir.to_string_lossy())
+                    .size(11.0)
+                    .color(palette.text_muted),
+            );
+            ui.add_space(4.0);
+            let statuses = mgr.list_statuses(&std::collections::BTreeMap::new());
+            for st in statuses {
+                let (badge, color) = match st.source {
+                    mc_plugins::PluginSource::CustomPath => ("custom", palette.status_info),
+                    mc_plugins::PluginSource::PluginDataDir => ("installed", palette.status_success),
+                    mc_plugins::PluginSource::ExePluginsDir => ("bundled", palette.status_success),
+                    mc_plugins::PluginSource::SystemPath => ("PATH", palette.status_success),
+                    mc_plugins::PluginSource::Missing => ("missing", palette.status_warning),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(badge).color(color).strong());
+                    ui.label(&st.spec.display_name);
+                    if let Some(p) = &st.resolved_path {
+                        ui.label(
+                            RichText::new(p.to_string_lossy())
+                                .size(11.0)
+                                .color(palette.text_muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(&st.spec.fallback_note)
+                                .size(11.0)
+                                .color(palette.text_muted),
+                        );
+                    }
+                    if st.source == mc_plugins::PluginSource::PluginDataDir
+                        && ui.small_button(if lang == Lang::ZhCn { "卸载" } else { "Remove" }).clicked()
+                    {
+                        let _ = mgr.remove(&st.spec.id);
+                    }
+                });
+            }
+        });
 }
 
 fn path_picker_row(ui: &mut Ui, lang: Lang, label: &str, value: &mut String, is_save: bool) {

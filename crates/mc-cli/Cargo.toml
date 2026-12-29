@@ -13,6 +13,7 @@ mc-core = { path = "../mc-core" }
 mc-presets = { path = "../mc-presets" }
 mc-ffmpeg = { path = "../mc-ffmpeg" }
 mc-media-tools = { path = "../mc-media-tools" }
+mc-plugins = { path = "../mc-plugins" }
 mc-queue = { path = "../mc-queue" }
 anyhow.workspace = true
 serde.workspace = true

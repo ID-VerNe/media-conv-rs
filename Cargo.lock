@@ -1768,6 +1768,7 @@ dependencies = [
  "mc-core",
  "mc-ffmpeg",
  "mc-media-tools",
+ "mc-plugins",
  "mc-presets",
  "mc-queue",
  "serde",
@@ -1808,6 +1809,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mc-plugins"
+version = "0.1.0"
+dependencies = [
+ "mc-update",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "mc-presets"
 version = "0.1.0"
 dependencies = [
@@ -1840,6 +1852,7 @@ dependencies = [
  "mc-core",
  "mc-ffmpeg",
  "mc-media-tools",
+ "mc-plugins",
  "mc-presets",
  "mc-queue",
  "rfd",
