@@ -215,7 +215,7 @@ pub(super) fn render(
         }
         let refresh = tr(lang, "action.refresh_probe");
         if super::named(ui.button(refresh), refresh).clicked() {
-            state.probe_tools(worker);
+            state.refresh_tools(worker);
             state.settings.show_tools = true;
         }
     });

@@ -210,4 +210,39 @@ mod tests {
         assert_eq!(path.unwrap(), bin);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_install_offloads_blocking_io_without_stalling_timer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let root = temp_dir("nonblocking");
+        let data_dir = root.join("data");
+        let src_bin = root.join("gifski.exe");
+        // Write a 4 MiB payload so hashing exercises the blocking pool.
+        let payload = vec![0xABu8; 4 * 1024 * 1024];
+        std::fs::write(&src_bin, &payload).unwrap();
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_clone = Arc::clone(&ticks);
+        let timer = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(5));
+            for _ in 0..20 {
+                interval.tick().await;
+                ticks_clone.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let mgr = PluginManager::with_exe_dir(StoragePaths::new(&data_dir), None);
+        let rec = mgr
+            .install_from_local_file("gifski", &src_bin, None)
+            .await
+            .unwrap();
+        assert!(rec.binary_path.is_file());
+
+        timer.await.unwrap();
+        assert_eq!(ticks.load(Ordering::Relaxed), 20);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

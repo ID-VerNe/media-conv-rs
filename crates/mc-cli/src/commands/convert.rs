@@ -6,11 +6,13 @@ use crate::args::{
 };
 use crate::commands::print_progress;
 use anyhow::{bail, Result};
-use mc_core::{ConversionTask, HwAccelKind, TaskSource};
+use mc_core::{ConversionTask, TaskSource};
 use mc_ffmpeg::{
-    can_lossless_remux, probe_hardware_caps, probe_task_input, run_ffmpeg, HardwareCaps,
+    can_lossless_remux, load_or_probe_hw_caps, probe_task_input, run_ffmpeg, task_needs_hw_caps,
+    HardwareCaps,
 };
 use mc_presets::PresetCatalog;
+use mc_update::StoragePaths;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -35,10 +37,11 @@ pub async fn cmd_convert(args: &[String]) -> Result<()> {
 
     probe_task_input("ffprobe", &mut task).await?;
 
-    let caps = if task.output.hw_accel == HwAccelKind::Software {
-        HardwareCaps::default()
+    let caps = if task_needs_hw_caps(&task) {
+        let cache = StoragePaths::default_paths().hw_probe_cache_file();
+        load_or_probe_hw_caps("ffmpeg", &cache, Duration::from_secs(4)).await
     } else {
-        probe_hardware_caps("ffmpeg", Duration::from_secs(4)).await
+        HardwareCaps::default()
     };
     let Some(out) = mc_queue::OutputFile::reserve(&task.output_path, &task.source_paths(), policy)?
     else {
@@ -118,8 +121,9 @@ pub async fn cmd_merge(args: &[String]) -> Result<()> {
     task.output.container = container;
     task.source = TaskSource::Merge;
 
-    let caps = if preset_id.is_some() {
-        probe_hardware_caps("ffmpeg", Duration::from_secs(4)).await
+    let caps = if merge_needs_hw_caps(preset_id.is_some(), &task) {
+        let cache = StoragePaths::default_paths().hw_probe_cache_file();
+        load_or_probe_hw_caps("ffmpeg", &cache, Duration::from_secs(4)).await
     } else {
         HardwareCaps::default()
     };
@@ -145,4 +149,40 @@ pub async fn cmd_merge(args: &[String]) -> Result<()> {
     }
     eprintln!("\nmerge complete -> {}", task.output_path.display());
     Ok(())
+}
+
+fn merge_needs_hw_caps(has_preset: bool, task: &ConversionTask) -> bool {
+    has_preset && task_needs_hw_caps(task)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_core::HwAccelKind;
+
+    #[test]
+    fn merge_skips_hw_probe_without_preset_or_with_software_preset() {
+        let catalog = PresetCatalog::builtin();
+        let lossless = catalog.get("lossless-mp4").unwrap();
+        let lossless_task = ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            lossless.output.clone(),
+        );
+        assert!(!merge_needs_hw_caps(false, &lossless_task));
+        assert!(!merge_needs_hw_caps(true, &lossless_task));
+
+        let h264 = catalog.get("mp4-h264-1080p").unwrap();
+        let mut sw_task = ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            h264.output.clone(),
+        );
+        sw_task.output.hw_accel = HwAccelKind::Software;
+        assert!(!merge_needs_hw_caps(true, &sw_task));
+
+        sw_task.output.hw_accel = HwAccelKind::Auto;
+        assert!(!merge_needs_hw_caps(false, &sw_task));
+        assert!(merge_needs_hw_caps(true, &sw_task));
+    }
 }

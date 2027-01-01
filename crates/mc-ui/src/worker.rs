@@ -4,8 +4,8 @@ use crate::state::{AppView, ToolProbeEntry};
 use eframe::egui;
 use mc_core::{CollisionPolicy, ConversionTask, MediaInfo};
 use mc_ffmpeg::{
-    extract_thumbnail_frame, probe_hardware_caps, probe_media, run_audio_mix, run_silence_remove,
-    HardwareCaps,
+    extract_thumbnail_frame, load_or_probe_hw_caps, probe_and_cache_hw_caps, probe_media,
+    run_audio_mix, run_silence_remove, HardwareCaps,
 };
 use mc_media_tools::{
     convert_image, extract_frames, find_tool_in_path, generate_waveform_auto, probe_tools,
@@ -13,7 +13,9 @@ use mc_media_tools::{
     MediaTags, WaveformOptions,
 };
 use mc_queue::{BatchScheduler, OutputFile, QueueEvent, SchedulerConfig};
-use mc_update::{check_latest_release, current_version, is_release_newer, GITHUB_REPO};
+use mc_update::{
+    check_latest_release, current_version, is_release_newer, StoragePaths, GITHUB_REPO,
+};
 use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
@@ -75,7 +77,10 @@ pub enum WorkerCommand {
         request: Uuid,
         input: PathBuf,
     },
-    ProbeTools(Uuid),
+    ProbeTools {
+        request: Uuid,
+        force_refresh: bool,
+    },
 }
 
 pub type Published = Result<Option<PathBuf>, String>;
@@ -259,6 +264,19 @@ async fn run_batch(
 fn message(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+
+async fn probe_hw_caps_for_worker(
+    ffmpeg: &str,
+    cache_path: &Path,
+    timeout: Duration,
+    force_refresh: bool,
+) -> HardwareCaps {
+    if force_refresh {
+        probe_and_cache_hw_caps(ffmpeg, cache_path, timeout).await
+    } else {
+        load_or_probe_hw_caps(ffmpeg, cache_path, timeout).await
+    }
+}
 async fn process(cmd: WorkerCommand, tx: EventSender) {
     use WorkerCommand::*;
     match cmd {
@@ -322,7 +340,10 @@ async fn process(cmd: WorkerCommand, tx: EventSender) {
             }
             tx.send(UiEvent::ImagesEnded(Ok(())));
         }
-        ProbeTools(request) => {
+        ProbeTools {
+            request,
+            force_refresh,
+        } => {
             let a = probe_tools();
             let entries = [
                 ("ffmpeg", a.ffmpeg),
@@ -339,7 +360,14 @@ async fn process(cmd: WorkerCommand, tx: EventSender) {
                 available,
             })
             .collect();
-            let caps = probe_hardware_caps("ffmpeg", Duration::from_secs(3)).await;
+            let cache_path = StoragePaths::default_paths().hw_probe_cache_file();
+            let caps = probe_hw_caps_for_worker(
+                "ffmpeg",
+                &cache_path,
+                Duration::from_secs(3),
+                force_refresh,
+            )
+            .await;
             tx.send(UiEvent::ToolsProbed(request, caps, entries));
         }
         CheckUpdates => {
@@ -731,5 +759,96 @@ mod tests {
         }
         let err = convert(vec![(bad_id, bad)], &good).await;
         assert!(matches!(err.as_slice(), [UiEvent::ImagesEnded(Err(_))]));
+    }
+
+    #[test]
+    fn probe_tools_vs_refresh_tools_sets_force_refresh_flag() {
+        let mut state = crate::state::AppState::default();
+        let (worker, rx) = WorkerBridge::recording();
+        state.probe_tools(&worker);
+        state.refresh_tools(&worker);
+
+        match rx.recv().unwrap() {
+            WorkerCommand::ProbeTools { force_refresh, .. } => assert!(!force_refresh),
+            _ => panic!("expected ProbeTools"),
+        }
+        match rx.recv().unwrap() {
+            WorkerCommand::ProbeTools { force_refresh, .. } => assert!(force_refresh),
+            _ => panic!("expected ProbeTools"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_hw_probe_reads_cache_on_startup_and_updates_on_force_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("worker-probe.log");
+        let stub = dir.path().join("fake-ffmpeg.sh");
+        fs::write(
+            &stub,
+            format!(
+                r#"#!/bin/sh
+echo "$@" >> "{}"
+case "$*" in
+  *"-version"*) echo "ffmpeg version 7.1-worker-test"; exit 0 ;;
+  *"-encoders"*)
+    echo " ------"
+    echo " V....D h264_nvenc NVIDIA"
+    exit 0 ;;
+  *"h264_nvenc"*) exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&stub, perms).unwrap();
+
+        let cache_path = dir.path().join("hw-probe.json");
+        fs::write(
+            &cache_path,
+            serde_json::json!({
+                "ffmpeg_version": "ffmpeg version 7.1-worker-test",
+                "caps": { "h264": ["h264_qsv"], "hevc": [], "av1": [] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Startup probe (force_refresh = false) hits the cache and spawns only -version.
+        let cached = probe_hw_caps_for_worker(
+            stub.to_str().unwrap(),
+            &cache_path,
+            Duration::from_secs(2),
+            false,
+        )
+        .await;
+        assert_eq!(cached.h264, vec!["h264_qsv"]);
+        assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 1);
+
+        // Manual refresh (force_refresh = true) probes live and overwrites the cache file.
+        let refreshed = probe_hw_caps_for_worker(
+            stub.to_str().unwrap(),
+            &cache_path,
+            Duration::from_secs(2),
+            true,
+        )
+        .await;
+        assert_eq!(refreshed.h264, vec!["h264_nvenc"]);
+
+        // Subsequent startup probe now sees the updated cache.
+        let cached_after = probe_hw_caps_for_worker(
+            stub.to_str().unwrap(),
+            &cache_path,
+            Duration::from_secs(2),
+            false,
+        )
+        .await;
+        assert_eq!(cached_after.h264, vec!["h264_nvenc"]);
     }
 }

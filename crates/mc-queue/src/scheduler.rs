@@ -40,15 +40,22 @@ impl BatchScheduler {
             changed: Default::default(),
         }
     }
+    pub fn set_hardware_caps(&mut self, caps: HardwareCaps) {
+        self.caps = caps;
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<QueueEvent> {
         self.events.subscribe()
     }
 
     fn emit(&self, t: &ConversionTask) {
+        self.emit_state(t.id, t.state, t.last_error.clone());
+    }
+    fn emit_state(&self, task_id: Uuid, state: TaskState, error: Option<String>) {
         let _ = self.events.send(QueueEvent::StateChanged {
-            task_id: t.id,
-            state: t.state,
-            error: t.last_error.clone(),
+            task_id,
+            state,
+            error,
         });
         self.changed.notify_waiters();
     }
@@ -202,59 +209,146 @@ impl BatchScheduler {
         };
         let permits = Arc::new(Semaphore::new(concurrency));
         let snapshot = self.list_tasks().await;
-        let sources: Vec<_> = snapshot
-            .iter()
-            .flat_map(ConversionTask::source_paths)
-            .collect();
-        let mut handles = Vec::new();
-        for job in snapshot
+        let sources = Arc::new(
+            snapshot
+                .iter()
+                .flat_map(ConversionTask::source_paths)
+                .collect::<Vec<_>>(),
+        );
+        let mut pending: Vec<Uuid> = snapshot
             .iter()
             .filter(|t| matches!(t.state, Waiting | Paused))
-        {
-            let permit = permits.clone().acquire_owned().await.unwrap();
-            loop {
-                let changed = self.changed.notified();
-                let mut tasks = self.tasks.lock().await;
-                let Some(t) = tasks.iter_mut().find(|t| t.id == job.id) else {
-                    break;
-                };
-                if t.state == Paused {
-                    drop(tasks);
+            .map(|t| t.id)
+            .collect();
+        let mut handles = Vec::new();
+        while !pending.is_empty() {
+            let changed = self.changed.notified();
+            let (selected_id, has_paused) = {
+                let tasks = self.tasks.lock().await;
+                pending.retain(|id| {
+                    tasks
+                        .iter()
+                        .find(|t| t.id == *id)
+                        .is_some_and(|t| matches!(t.state, Waiting | Paused))
+                });
+                let waiting = pending.iter().copied().find(|id| {
+                    tasks
+                        .iter()
+                        .find(|t| t.id == *id)
+                        .is_some_and(|t| t.state == Waiting)
+                });
+                let paused = pending.iter().copied().any(|id| {
+                    tasks
+                        .iter()
+                        .find(|t| t.id == id)
+                        .is_some_and(|t| t.state == Paused)
+                });
+                (waiting, paused)
+            };
+
+            let Some(job_id) = selected_id else {
+                if has_paused {
                     changed.await;
                     continue;
                 }
-                if t.state != Waiting {
-                    break;
-                }
-                let output = match OutputFile::reserve(
-                    &t.output_path,
-                    &sources,
-                    self.config.collision_policy,
-                ) {
-                    Ok(Some(output)) => output,
-                    Ok(None) => {
-                        t.state = Skipped;
-                        self.emit(t);
-                        break;
-                    }
-                    Err(e) => {
-                        self.finish(t, Err(e.to_string())).await;
-                        break;
-                    }
-                };
-                t.output_path = output.target().into();
-                self.output(t);
-                let (tx, rx) = watch::channel(false);
-                self.cancel_senders.lock().await.insert(t.id, tx);
-                t.state = Running;
-                self.emit(t);
-                let runner = self.clone();
-                let task = t.clone();
-                handles.push(tokio::spawn(async move {
-                    let _permit = permit;
-                    runner.execute(task, output, rx).await;
-                }));
                 break;
+            };
+
+            let permit = permits.clone().acquire_owned().await.unwrap();
+
+            let desired_output = {
+                let tasks = self.tasks.lock().await;
+                match tasks.iter().find(|t| t.id == job_id) {
+                    Some(t) if t.state == Waiting => Some(t.output_path.clone()),
+                    _ => None,
+                }
+            };
+            let Some(desired_output) = desired_output else {
+                drop(permit);
+                continue;
+            };
+
+            let sources_clone = Arc::clone(&sources);
+            let policy = self.config.collision_policy;
+            let reserve_res = tokio::task::spawn_blocking(move || {
+                OutputFile::reserve(&desired_output, &sources_clone, policy)
+            })
+            .await;
+
+            let reserve_res: Result<Option<OutputFile>, String> = match reserve_res {
+                Ok(Ok(opt)) => Ok(opt),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+
+            enum DispatchOutcome {
+                Spawn(Box<ConversionTask>, OutputFile, watch::Receiver<bool>),
+                Skipped,
+                Failed(HistoryEntry, Option<String>),
+                Discard(Option<OutputFile>),
+            }
+
+            let outcome = {
+                let mut tasks = self.tasks.lock().await;
+                match tasks.iter_mut().find(|t| t.id == job_id) {
+                    Some(t) if t.state == Waiting => match reserve_res {
+                        Ok(Some(output)) => {
+                            t.output_path = output.target().into();
+                            self.output(t);
+                            let (tx, rx) = watch::channel(false);
+                            self.cancel_senders.lock().await.insert(t.id, tx);
+                            t.state = Running;
+                            self.emit(t);
+                            DispatchOutcome::Spawn(Box::new(t.clone()), output, rx)
+                        }
+                        Ok(None) => {
+                            t.state = Skipped;
+                            self.emit(t);
+                            DispatchOutcome::Skipped
+                        }
+                        Err(e) => {
+                            t.state = Failed;
+                            t.last_error = Some(e);
+                            let entry = HistoryEntry {
+                                id: Uuid::new_v4(),
+                                task_id: t.id,
+                                input_path: t.inputs.first().cloned().unwrap_or_default(),
+                                output_path: t.output_path.clone(),
+                                preset_id: t.preset_id.clone(),
+                                state: t.state,
+                                finished_at_unix: unix_now_secs(),
+                                output_size_bytes: None,
+                            };
+                            DispatchOutcome::Failed(entry, t.last_error.clone())
+                        }
+                    },
+                    _ => DispatchOutcome::Discard(reserve_res.ok().flatten()),
+                }
+            };
+
+            match outcome {
+                DispatchOutcome::Spawn(task, output, rx) => {
+                    pending.retain(|id| *id != job_id);
+                    let runner = self.clone();
+                    handles.push(tokio::spawn(async move {
+                        let _permit = permit;
+                        runner.execute(*task, output, rx).await;
+                    }));
+                }
+                DispatchOutcome::Skipped => {
+                    pending.retain(|id| *id != job_id);
+                }
+                DispatchOutcome::Failed(entry, err) => {
+                    self.history.lock().await.push(entry);
+                    self.emit_state(job_id, Failed, err);
+                    pending.retain(|id| *id != job_id);
+                }
+                DispatchOutcome::Discard(unused_output) => {
+                    if let Some(output) = unused_output {
+                        let _ = tokio::task::spawn_blocking(move || drop(output)).await;
+                    }
+                    drop(permit);
+                }
             }
         }
         for handle in handles {
@@ -301,63 +395,108 @@ impl BatchScheduler {
         rx: watch::Receiver<bool>,
     ) {
         task.output_path = output.path().into();
-        let result = self.encode(&mut task, &rx).await;
-        let mut tasks = self.tasks.lock().await;
-        self.cancel_senders.lock().await.remove(&task.id);
-        self.progress.lock().await.remove(&task.id);
-        let Some(t) = tasks.iter_mut().find(|t| t.id == task.id) else {
-            return;
+        let encode_result = self.encode(&mut task, &rx).await;
+
+        let cancelled_or_missing = {
+            let mut tasks = self.tasks.lock().await;
+            self.cancel_senders.lock().await.remove(&task.id);
+            self.progress.lock().await.remove(&task.id);
+            let Some(t) = tasks.iter_mut().find(|t| t.id == task.id) else {
+                drop(tasks);
+                let _ = tokio::task::spawn_blocking(move || drop(output)).await;
+                return;
+            };
+            t.retries = task.retries;
+            t.duration_secs = task.duration_secs;
+            t.state == TaskState::Cancelling || *rx.borrow()
         };
-        t.retries = task.retries;
-        t.duration_secs = task.duration_secs;
-        if t.state == TaskState::Cancelling || *rx.borrow() {
-            drop(output);
-            t.state = TaskState::Cancelled;
-            self.emit(t);
+
+        if cancelled_or_missing {
+            let _ = tokio::task::spawn_blocking(move || drop(output)).await;
+            let mut tasks = self.tasks.lock().await;
+            if let Some(t) = tasks.iter_mut().find(|t| t.id == task.id) {
+                t.state = TaskState::Cancelled;
+                self.emit(t);
+            }
             return;
         }
-        let result = result
-            .map_err(|e| e.to_string())
-            .and_then(move |_| output.commit().map_err(|e| e.to_string()));
-        self.finish(t, result).await;
+
+        let final_result: Result<Option<(std::path::PathBuf, Option<u64>)>, String> =
+            match encode_result {
+                Ok(()) => match tokio::task::spawn_blocking(move || {
+                    let committed = output.commit().map_err(|e| e.to_string())?;
+                    Ok::<_, String>(committed.map(|path| {
+                        let size = path.metadata().ok().map(|m| m.len());
+                        (path, size)
+                    }))
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(e) => Err(e.to_string()),
+                },
+                Err(e) => {
+                    let err_msg = e.to_string();
+                    let _ = tokio::task::spawn_blocking(move || drop(output)).await;
+                    Err(err_msg)
+                }
+            };
+
+        self.record_finish(task.id, final_result).await;
     }
 
-    async fn finish(
+    async fn record_finish(
         &self,
-        t: &mut ConversionTask,
-        result: Result<Option<std::path::PathBuf>, String>,
+        task_id: Uuid,
+        result: Result<Option<(std::path::PathBuf, Option<u64>)>, String>,
     ) {
-        match result {
-            Ok(Some(path)) => {
-                t.output_path = path;
-                self.output(t);
-                t.state = TaskState::Finished;
-            }
-            Ok(None) => {
-                t.state = TaskState::Skipped;
-                self.emit(t);
+        let (history_entry, event_state, event_error) = {
+            let mut tasks = self.tasks.lock().await;
+            let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) else {
                 return;
+            };
+            match result {
+                Ok(Some((path, size))) => {
+                    t.output_path = path;
+                    self.output(t);
+                    t.state = TaskState::Finished;
+                    let entry = HistoryEntry {
+                        id: Uuid::new_v4(),
+                        task_id: t.id,
+                        input_path: t.inputs.first().cloned().unwrap_or_default(),
+                        output_path: t.output_path.clone(),
+                        preset_id: t.preset_id.clone(),
+                        state: t.state,
+                        finished_at_unix: unix_now_secs(),
+                        output_size_bytes: size,
+                    };
+                    (Some(entry), t.state, t.last_error.clone())
+                }
+                Ok(None) => {
+                    t.state = TaskState::Skipped;
+                    (None, t.state, t.last_error.clone())
+                }
+                Err(e) => {
+                    t.state = TaskState::Failed;
+                    t.last_error = Some(e);
+                    let entry = HistoryEntry {
+                        id: Uuid::new_v4(),
+                        task_id: t.id,
+                        input_path: t.inputs.first().cloned().unwrap_or_default(),
+                        output_path: t.output_path.clone(),
+                        preset_id: t.preset_id.clone(),
+                        state: t.state,
+                        finished_at_unix: unix_now_secs(),
+                        output_size_bytes: None,
+                    };
+                    (Some(entry), t.state, t.last_error.clone())
+                }
             }
-            Err(e) => {
-                t.state = TaskState::Failed;
-                t.last_error = Some(e);
-            }
+        };
+        if let Some(entry) = history_entry {
+            self.history.lock().await.push(entry);
         }
-        self.history.lock().await.push(HistoryEntry {
-            id: Uuid::new_v4(),
-            task_id: t.id,
-            input_path: t.inputs.first().cloned().unwrap_or_default(),
-            output_path: t.output_path.clone(),
-            preset_id: t.preset_id.clone(),
-            state: t.state,
-            finished_at_unix: unix_now_secs(),
-            output_size_bytes: if t.state == TaskState::Finished {
-                t.output_path.metadata().ok().map(|m| m.len())
-            } else {
-                None
-            },
-        });
-        self.emit(t);
+        self.emit_state(task_id, event_state, event_error);
     }
 
     async fn encode(

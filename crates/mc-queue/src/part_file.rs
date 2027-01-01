@@ -14,15 +14,20 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn key(path: &Path) -> PathBuf {
-    let dir = parent(path);
-    let path = dir
-        .canonicalize()
-        .unwrap_or_else(|_| dir.into())
-        .join(path.file_name().unwrap_or_default());
+fn canonical_dir(dir: &Path) -> PathBuf {
+    dir.canonicalize().unwrap_or_else(|_| dir.into())
+}
+
+fn key_in_dir(canon_dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
+    let path = canon_dir.join(file_name);
     #[cfg(windows)]
     let path = PathBuf::from(path.to_string_lossy().replace('/', "\\").to_lowercase());
     path
+}
+
+fn key(path: &Path) -> PathBuf {
+    let canon_dir = canonical_dir(parent(path));
+    key_in_dir(&canon_dir, path.file_name().unwrap_or_default())
 }
 
 pub fn same_path(a: &Path, b: &Path) -> bool {
@@ -42,6 +47,7 @@ impl OutputPlan {
         let stem = desired
             .file_stem()
             .ok_or_else(|| io::Error::other("missing output name"))?;
+        let canon_dir = canonical_dir(parent(desired));
         let mut path = desired.to_owned();
         for i in 0..10_000 {
             if i != 0 {
@@ -53,7 +59,7 @@ impl OutputPlan {
                 }
                 path.set_file_name(name);
             }
-            let k = key(&path);
+            let k = key_in_dir(&canon_dir, path.file_name().unwrap_or_default());
             let busy = self.0.contains(&k);
             if busy || path.try_exists()? || path.is_symlink() {
                 match policy {
@@ -81,6 +87,68 @@ fn reservations() -> std::sync::MutexGuard<'static, OutputPlan> {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Allocate a destination path and reserve its canonical key in `ACTIVE`.
+/// Parent canonicalization is hoisted outside the loop, filesystem existence
+/// checks run without holding `ACTIVE`, and `ACTIVE` is locked only for
+/// in-memory `HashSet` checks/inserts/removals.
+fn allocate_global(
+    desired: &Path,
+    policy: CollisionPolicy,
+    replace_reserved: Option<&Path>,
+) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    let stem = desired
+        .file_stem()
+        .ok_or_else(|| io::Error::other("missing output name"))?;
+    let canon_dir = canonical_dir(parent(desired));
+    let mut path = desired.to_owned();
+    for i in 0..10_000 {
+        if i != 0 {
+            let mut name = stem.to_os_string();
+            name.push(format!(" ({i})"));
+            if let Some(ext) = desired.extension() {
+                name.push(".");
+                name.push(ext);
+            }
+            path.set_file_name(name);
+        }
+        let exists_on_disk = path.try_exists()? || path.is_symlink();
+        if exists_on_disk {
+            match policy {
+                CollisionPolicy::AutoRename => continue,
+                CollisionPolicy::Skip => return Ok(None),
+                CollisionPolicy::Overwrite => {}
+            }
+        }
+        let k = key_in_dir(&canon_dir, path.file_name().unwrap_or_default());
+        let claimed = {
+            let mut plan = reservations();
+            if plan.0.contains(&k) {
+                false
+            } else {
+                if let Some(old) = replace_reserved {
+                    plan.0.remove(old);
+                }
+                plan.0.insert(k.clone());
+                true
+            }
+        };
+        if claimed {
+            return Ok(Some((path, k)));
+        }
+        match policy {
+            CollisionPolicy::AutoRename => continue,
+            CollisionPolicy::Skip => return Ok(None),
+            CollisionPolicy::Overwrite => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "output in use",
+                ));
+            }
+        }
+    }
+    Err(io::Error::other("no available output name"))
 }
 
 /// Both the reservation and the exclusively created temporary file are scoped
@@ -116,12 +184,12 @@ impl OutputFile {
         }
         let dir = parent(desired);
         fs::create_dir_all(dir)?;
-        let Some(target) = reservations().allocate(desired, policy)? else {
+        let Some((target, reserved)) = allocate_global(desired, policy, None)? else {
             return Ok(None);
         };
         let mut output = Self {
             requested: desired.into(),
-            reserved: key(&target),
+            reserved,
             target,
             policy,
             temp: None,
@@ -161,12 +229,10 @@ impl OutputFile {
                         return Ok(None);
                     }
                     temp = e.path;
-                    let mut plan = reservations();
-                    let next = plan
-                        .allocate(&self.requested, self.policy)?
-                        .ok_or_else(|| io::Error::other("name conflict"))?;
-                    plan.0.remove(&self.reserved);
-                    self.reserved = key(&next);
+                    let (next, next_key) =
+                        allocate_global(&self.requested, self.policy, Some(&self.reserved))?
+                            .ok_or_else(|| io::Error::other("name conflict"))?;
+                    self.reserved = next_key;
                     self.target = next;
                 }
                 Err(e) => return Err(e.error),
@@ -229,6 +295,34 @@ mod tests {
             assert_eq!(
                 fs::read_dir(dir.path()).unwrap().count(),
                 if policy == Skip { 1 } else { 2 }
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_reservations_across_distinct_directories_do_not_collide() {
+        let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let barrier = std::sync::Barrier::new(dirs.len());
+        std::thread::scope(|s| {
+            for (idx, dir) in dirs.iter().enumerate() {
+                let path = dir.path().join("output.mp4");
+                let barrier = &barrier;
+                s.spawn(move || {
+                    barrier.wait();
+                    let out = OutputFile::reserve(&path, &[], AutoRename)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(out.target(), path);
+                    fs::write(out.path(), [idx as u8]).unwrap();
+                    let committed = out.commit().unwrap().unwrap();
+                    assert_eq!(committed, path);
+                });
+            }
+        });
+        for (idx, dir) in dirs.iter().enumerate() {
+            assert_eq!(
+                fs::read(dir.path().join("output.mp4")).unwrap(),
+                [idx as u8]
             );
         }
     }
