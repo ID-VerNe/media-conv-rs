@@ -2,6 +2,7 @@
 
 use crate::error::FfmpegError;
 use crate::probe::probe_media;
+use mc_core::os::ffmpeg_local_path_lossy;
 use mc_core::{AudioCodec, ConversionTask, MediaInfo, StreamSelection, VideoCodec};
 use std::collections::HashSet;
 use std::path::Path;
@@ -214,8 +215,10 @@ pub fn build_extract_audio_args(
     let mut args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
         "-i".to_string(),
-        input.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(input),
         "-map".to_string(),
         map,
         "-vn".to_string(),
@@ -223,7 +226,7 @@ pub fn build_extract_audio_args(
     if copy {
         args.extend(["-c:a".to_string(), "copy".to_string()]);
     }
-    args.push(output.to_string_lossy().into_owned());
+    args.push(ffmpeg_local_path_lossy(output));
     args
 }
 
@@ -252,13 +255,15 @@ pub fn build_extract_subtitle_args(
     vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
         "-i".to_string(),
-        input.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(input),
         "-map".to_string(),
         map,
         "-c:s".to_string(),
         "copy".to_string(),
-        output.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(output),
     ]
 }
 

@@ -1,6 +1,7 @@
 //! Preset constraint rule validator modeled on `EncParams_Config.xml` and `LossLess_xml.xml`.
 
 use crate::model::{ConstraintIssue, IssueSeverity, Preset, PresetCategory};
+use mc_core::os::is_safe_ffmpeg_token;
 use mc_core::{AudioCodec, VideoCodec};
 
 fn push(issues: &mut Vec<ConstraintIssue>, severity: IssueSeverity, code: &str, message: String) {
@@ -27,6 +28,7 @@ pub fn validate_preset(preset: &Preset) -> Vec<ConstraintIssue> {
     check_lossless_conflicts(preset, &mut issues);
     check_rate_control(preset, &mut issues);
     check_faststart(preset, &container, &mut issues);
+    check_ffmpeg_tokens(preset, &mut issues);
 
     issues
 }
@@ -400,6 +402,29 @@ fn check_faststart(preset: &Preset, container: &str, issues: &mut Vec<Constraint
     }
 }
 
+fn check_ffmpeg_tokens(preset: &Preset, issues: &mut Vec<ConstraintIssue>) {
+    if let Some(ep) = &preset.output.encoder_preset {
+        if !is_safe_ffmpeg_token(ep) {
+            push(
+                issues,
+                IssueSeverity::Error,
+                "invalid_encoder_preset",
+                format!("encoder_preset `{ep}` must be non-empty ASCII alphanumeric/underscore/hyphen without a leading `-`"),
+            );
+        }
+    }
+    if let Some(pf) = &preset.output.pixel_format {
+        if !is_safe_ffmpeg_token(pf) {
+            push(
+                issues,
+                IssueSeverity::Error,
+                "invalid_pixel_format",
+                format!("pixel_format `{pf}` must be non-empty ASCII alphanumeric/underscore/hyphen without a leading `-`"),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +486,19 @@ mod tests {
         opus_bad_sr.output.sample_rate_hz = Some(44_100);
         let issues = validate_preset(&opus_bad_sr);
         assert!(issues.iter().any(|i| i.code == "invalid_sample_rate"));
+    }
+
+    #[test]
+    fn validator_rejects_unsafe_encoder_preset_and_pixel_format() {
+        let mut preset = PresetCatalog::builtin()
+            .get("mp4-h264-1080p")
+            .unwrap()
+            .clone();
+        preset.output.encoder_preset = Some("-vf".into());
+        preset.output.pixel_format = Some("yuv420p;bad".into());
+        let issues = validate_preset(&preset);
+        let codes: Vec<&str> = issues.iter().map(|i| i.code.as_str()).collect();
+        assert!(codes.contains(&"invalid_encoder_preset"));
+        assert!(codes.contains(&"invalid_pixel_format"));
     }
 }

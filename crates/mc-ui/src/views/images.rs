@@ -1,13 +1,94 @@
 //! Batch image format conversion view.
 
-use super::{accent_button, card_frame, card_frame_styled};
+use super::{accent_button, card_frame, card_frame_styled, preview_output_paths};
 use crate::i18n::tr;
-use crate::state::{AppState, ImageItem};
+use crate::state::{AppState, ImageItem, PREVIEW_REFRESH_INTERVAL};
 use crate::theme::SemanticPalette;
 use crate::worker::{WorkerBridge, WorkerCommand};
 use eframe::egui::{self, RichText, Ui};
 use mc_media_tools::{ImageConvertOptions, OutputImageFormat};
 use std::path::PathBuf;
+use std::time::Instant;
+
+const IMAGE_ROW_HEIGHT: f32 = 96.0;
+
+fn ensure_image_preview(state: &mut AppState) {
+    let now = Instant::now();
+    let expired = state
+        .images
+        .preview_refreshed_at
+        .is_none_or(|t| now.duration_since(t) >= PREVIEW_REFRESH_INTERVAL);
+    let stale = !state.images.preview_valid
+        || state.images.cached_policy != state.settings.collision_policy
+        || state.images.cached_output_dir != state.images.output_dir
+        || state.images.cached_format != state.images.format
+        || state.images.cached_input_len != state.images.inputs.len()
+        || expired;
+    if !stale {
+        return;
+    }
+    let output_dir = PathBuf::from(state.images.output_dir.trim());
+    let ext = state.images.format.extension();
+    let policy = state.settings.collision_policy;
+    let preview = preview_output_paths(
+        state.images.inputs.iter().map(|row| {
+            (
+                crate::worker::image_target(&output_dir, &row.input, ext),
+                true,
+            )
+        }),
+        policy,
+    );
+    state.images.cached_preview = preview;
+    state.images.cached_policy = policy;
+    state.images.cached_output_dir = state.images.output_dir.clone();
+    state.images.cached_format = state.images.format;
+    state.images.cached_input_len = state.images.inputs.len();
+    state.images.preview_valid = true;
+    state.images.preview_refreshed_at = Some(now);
+    state.images.preview_computations += 1;
+}
+
+fn ensure_image_projections(state: &mut AppState) {
+    let filter_changed = state.images.cached_failed_only != state.images.failed_only;
+    let inputs_changed = !state.images.projection_valid
+        || state.images.cached_input_labels.len() != state.images.inputs.len();
+    if !filter_changed && !inputs_changed {
+        return;
+    }
+    if inputs_changed {
+        let mut ok = 0;
+        let mut failed = 0;
+        let mut skipped = 0;
+        state.images.cached_input_labels.clear();
+        state
+            .images
+            .cached_input_labels
+            .reserve(state.images.inputs.len());
+        for row in &state.images.inputs {
+            match &row.result {
+                Some(Ok(Some(_))) => ok += 1,
+                Some(Err(_)) => failed += 1,
+                Some(Ok(None)) => skipped += 1,
+                None => {}
+            }
+            state
+                .images
+                .cached_input_labels
+                .push(row.input.display().to_string());
+        }
+        state.images.cached_counts = (ok, failed, skipped);
+        state.images.projection_valid = true;
+    }
+    state.images.cached_failed_only = state.images.failed_only;
+    state.images.cached_visible_indices.clear();
+    for (i, row) in state.images.inputs.iter().enumerate() {
+        if state.images.failed_only && !matches!(row.result, Some(Err(_))) && !row.pending {
+            continue;
+        }
+        state.images.cached_visible_indices.push(i);
+    }
+}
 
 pub(super) fn render(
     ui: &mut Ui,
@@ -31,6 +112,7 @@ pub(super) fn render(
                         .inputs
                         .extend(files.into_iter().map(ImageItem::from));
                     state.images.failed_only = false;
+                    state.images.invalidate_cache();
                 }
                 browse.request_focus();
             }
@@ -38,12 +120,14 @@ pub(super) fn render(
                 state.images.inputs.clear();
                 state.images.error = None;
                 state.images.failed_only = false;
+                state.images.invalidate_cache();
             }
         });
 
         ui.add_space(6.0);
         card_frame(palette, 14).show(ui, |ui| {
             let old_dir = state.images.output_dir.clone();
+            let old_format = state.images.format;
             super::path_picker_row(
                 ui,
                 lang,
@@ -53,6 +137,7 @@ pub(super) fn render(
             );
             if old_dir != state.images.output_dir {
                 state.images.error = None;
+                state.images.invalidate_cache();
             }
 
             ui.horizontal(|ui| {
@@ -72,6 +157,9 @@ pub(super) fn render(
                             ui.selectable_value(&mut state.images.format, fmt, fmt.extension());
                         }
                     });
+                if old_format != state.images.format {
+                    state.images.invalidate_cache();
+                }
 
                 super::named_combo(
                     format.response,
@@ -115,48 +203,11 @@ pub(super) fn render(
         });
     });
 
+    ensure_image_preview(state);
+    ensure_image_projections(state);
     let output_dir = PathBuf::from(state.images.output_dir.trim());
-    let mut plan = mc_queue::OutputPlan::default();
-    let mut conflicts = 0;
-    let paths: Vec<_> = state
-        .images
-        .inputs
-        .iter()
-        .map(|row| {
-            let path = crate::worker::image_target(
-                &output_dir,
-                &row.input,
-                state.images.format.extension(),
-            );
-            if let Ok(Some(next)) = plan.allocate(&path, mc_core::CollisionPolicy::AutoRename) {
-                if next != path {
-                    conflicts += 1;
-                }
-                if state.settings.collision_policy == mc_core::CollisionPolicy::AutoRename {
-                    return next;
-                }
-            }
-            path
-        })
-        .collect();
-    let failed = state
-        .images
-        .inputs
-        .iter()
-        .filter(|r| matches!(r.result, Some(Err(_))))
-        .count();
-    let ok = state
-        .images
-        .inputs
-        .iter()
-        .filter(|r| matches!(r.result, Some(Ok(Some(_)))))
-        .count();
-    let skipped = state
-        .images
-        .inputs
-        .iter()
-        .filter(|r| matches!(r.result, Some(Ok(None))))
-        .count();
+    let conflicts = state.images.cached_preview.0;
+    let (ok, failed, skipped) = state.images.cached_counts;
     ui.label(format!(
         "{} · {}: {conflicts}",
         super::policy_label(lang, state.settings.collision_policy),
@@ -215,99 +266,117 @@ pub(super) fn render(
         );
         super::diagnostic(ui, lang, e);
     }
+    ensure_image_projections(state);
     if state.images.inputs.is_empty() {
         ui.label(RichText::new(tr(lang, "images.empty")).color(palette.text_muted));
     } else {
         let mut remove_idx: Option<usize> = None;
-        for (i, row) in state.images.inputs.iter_mut().enumerate() {
-            if state.images.failed_only && !matches!(row.result, Some(Err(_))) && !row.pending {
-                continue;
-            }
-            ui.push_id(row.id, |ui| {
-                card_frame_styled(palette, palette.bg_surface, palette.border_subtle, 4, 8).show(
-                    ui,
-                    |ui| {
-                        ui.add(
-                            egui::Label::new(format!("{}. {}", i + 1, row.input.display())).wrap(),
-                        );
-                        let path = match &row.result {
-                            Some(Ok(Some(path))) => path,
-                            _ => &paths[i],
-                        };
-                        ui.add(egui::Label::new(format!("→ {}", path.display())).wrap());
-                        if row.pending {
-                            ui.label(tr(lang, "status.waiting"));
-                        } else {
-                            match &row.result {
-                                Some(Ok(Some(path))) => {
-                                    ui.colored_label(
-                                        palette.status_success,
-                                        tr(lang, "status.finished"),
-                                    );
-                                    let reveal = tr(lang, "action.reveal");
+        let mut replaced: Option<(usize, PathBuf)> = None;
+        let total_rows = state.images.cached_visible_indices.len();
+        egui::ScrollArea::vertical()
+            .id_salt("image_rows")
+            .animated(false)
+            .auto_shrink([false, false])
+            .show_rows(ui, IMAGE_ROW_HEIGHT, total_rows, |ui, row_range| {
+                let visible = &state.images.cached_visible_indices;
+                let paths = &state.images.cached_preview.1;
+                let labels = &state.images.cached_input_labels;
+                let inputs = &state.images.inputs;
+                for vis_idx in row_range {
+                    let i = visible[vis_idx];
+                    let row = &inputs[i];
+                    let input_label = &labels[i];
+                    ui.push_id(row.id, |ui| {
+                        card_frame_styled(palette, palette.bg_surface, palette.border_subtle, 4, 8)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(egui::Label::new(format!("{}. {input_label}", i + 1)).wrap());
+                                let path = match &row.result {
+                                    Some(Ok(Some(path))) => path,
+                                    _ => &paths[i],
+                                };
+                                ui.add(egui::Label::new(format!("→ {}", path.display())).wrap());
+                                if row.pending {
+                                    ui.label(tr(lang, "status.waiting"));
+                                } else {
+                                    match &row.result {
+                                        Some(Ok(Some(path))) => {
+                                            ui.colored_label(
+                                                palette.status_success,
+                                                tr(lang, "status.finished"),
+                                            );
+                                            let reveal = tr(lang, "action.reveal");
+                                            if super::named(
+                                                ui.button(reveal),
+                                                format!("{reveal} {}", path.display()),
+                                            )
+                                            .clicked()
+                                            {
+                                                super::reveal_file_in_os(path);
+                                            }
+                                        }
+                                        Some(Ok(None)) => {
+                                            ui.label(super::skipped(lang));
+                                        }
+                                        Some(Err(e)) => {
+                                            ui.colored_label(
+                                                palette.status_danger,
+                                                lang.text(
+                                                    "转换失败。请检查图片是否可读，或更换图片。",
+                                                    "Conversion failed. Check or replace this image.",
+                                                ),
+                                            );
+                                            super::diagnostic(ui, lang, e);
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    let convert = lang.text("仅转换此项", "Convert this image");
                                     if super::named(
-                                        ui.button(reveal),
-                                        format!("{reveal} {}", path.display()),
+                                        ui.add_enabled(ready, egui::Button::new(convert)),
+                                        format!("{convert} {input_label}"),
                                     )
                                     .clicked()
                                     {
-                                        super::reveal_file_in_os(path);
+                                        one = Some(row.id);
                                     }
-                                }
-                                Some(Ok(None)) => {
-                                    ui.label(super::skipped(lang));
-                                }
-                                Some(Err(e)) => {
-                                    ui.colored_label(
-                                        palette.status_danger,
-                                        lang.text(
-                                            "转换失败。请检查图片是否可读，或更换图片。",
-                                            "Conversion failed. Check or replace this image.",
-                                        ),
+                                    let replace = lang.text("更换图片", "Replace input");
+                                    let browse = super::named(
+                                        ui.add_enabled(!busy, egui::Button::new(replace)),
+                                        format!("{replace} {input_label}"),
                                     );
-                                    super::diagnostic(ui, lang, e);
-                                }
-                                None => {}
-                            }
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            let convert = lang.text("仅转换此项", "Convert this image");
-                            if super::named(
-                                ui.add_enabled(ready, egui::Button::new(convert)),
-                                format!("{convert} {}", row.input.display()),
-                            )
-                            .clicked()
-                            {
-                                one = Some(row.id);
-                            }
-                            let replace = lang.text("更换图片", "Replace input");
-                            let browse = super::named(
-                                ui.add_enabled(!busy, egui::Button::new(replace)),
-                                format!("{replace} {}", row.input.display()),
-                            );
-                            if browse.clicked() {
-                                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                                    row.input = path;
-                                    row.result = None;
-                                    state.images.failed_only = false;
-                                }
-                                browse.request_focus();
-                            }
-                            if super::named(
-                                ui.add_enabled(!busy, egui::Button::new(tr(lang, "action.remove"))),
-                                format!("{} {}", tr(lang, "action.remove"), row.input.display()),
-                            )
-                            .clicked()
-                            {
-                                remove_idx = Some(i);
-                            }
-                        });
-                    },
-                );
+                                    if browse.clicked() {
+                                        if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                            replaced = Some((i, path));
+                                        }
+                                        browse.request_focus();
+                                    }
+                                    if super::named(
+                                        ui.add_enabled(
+                                            !busy,
+                                            egui::Button::new(tr(lang, "action.remove")),
+                                        ),
+                                        format!("{} {input_label}", tr(lang, "action.remove")),
+                                    )
+                                    .clicked()
+                                    {
+                                        remove_idx = Some(i);
+                                    }
+                                });
+                            });
+                    });
+                }
             });
+        if let Some((i, path)) = replaced {
+            state.images.inputs[i].input = path;
+            state.images.inputs[i].result = None;
+            state.images.failed_only = false;
+            state.images.invalidate_cache();
         }
         if let Some(i) = remove_idx {
             state.images.inputs.remove(i);
+            state.images.invalidate_cache();
         }
     }
     if run_all || retry || one.is_some() {
@@ -334,6 +403,7 @@ pub(super) fn render(
         }
         state.images.error = None;
         state.images.busy = true;
+        state.images.invalidate_cache();
         worker.send(WorkerCommand::ConvertImages {
             inputs,
             protected,

@@ -1373,3 +1373,249 @@ fn compression_retries_at_displayed_path_and_honors_completion_before_cancel() {
     assert_eq!(s.app.tasks[0].percent, 100.);
     assert_eq!(s.app.queue.summary, Some([1, 0, 0, 0]));
 }
+
+#[test]
+fn settings_refresh_rejects_stale_uuids_updates_off_view_and_avoids_per_frame_scans() {
+    let mut s = Screen::new();
+    s.app.navigate(AppView::Settings);
+    // First frame dispatches one ListPlugins + one QueryShellMenu.
+    s.frame(vec![]);
+    let mut cmds = Vec::new();
+    while let Ok(cmd) = s.commands.try_recv() {
+        cmds.push(cmd);
+    }
+    let plugin_req = cmds
+        .iter()
+        .find_map(|c| match c {
+            WorkerCommand::ListPlugins { request, .. } => Some(*request),
+            _ => None,
+        })
+        .expect("expected ListPlugins on entering Settings");
+    let menu_req = cmds
+        .iter()
+        .find_map(|c| match c {
+            WorkerCommand::QueryShellMenu { request } => Some(*request),
+            _ => None,
+        })
+        .expect("expected QueryShellMenu on entering Settings");
+
+    // 60 consecutive Settings frames must emit ZERO additional plugin or shell menu scans.
+    for _ in 0..60 {
+        s.frame(vec![]);
+    }
+    assert!(
+        s.commands.try_recv().is_err(),
+        "60 consecutive Settings frames should not dispatch any scan commands"
+    );
+
+    // Stale responses with mismatched Uuid must be ignored.
+    let stale_id = Uuid::new_v4();
+    s.app.receive(UiEvent::PluginsListed {
+        request: stale_id,
+        plugins_dir: PathBuf::from("/stale/plugins"),
+        statuses: Vec::new(),
+    });
+    s.app.receive(UiEvent::ShellMenuQueried {
+        request: stale_id,
+        registered: true,
+    });
+    assert_ne!(s.app.settings.plugins_dir, PathBuf::from("/stale/plugins"));
+    assert!(!s.app.settings.shell_menu_registered);
+
+    // Valid responses apply even when another view is active.
+    s.app.navigate(AppView::Convert);
+    s.app.receive(UiEvent::PluginsListed {
+        request: plugin_req,
+        plugins_dir: PathBuf::from("/fresh/plugins"),
+        statuses: Vec::new(),
+    });
+    s.app.receive(UiEvent::ShellMenuQueried {
+        request: menu_req,
+        registered: true,
+    });
+    assert_eq!(s.app.settings.plugins_dir, PathBuf::from("/fresh/plugins"));
+    assert!(s.app.settings.shell_menu_registered);
+
+    // Status messages for shell menu and plugin mutations in EN and ZH.
+    s.app.register_shell_menu(&s.worker);
+    let WorkerCommand::RegisterShellMenu { request } = s.commands.try_recv().unwrap() else {
+        panic!("expected RegisterShellMenu")
+    };
+    s.app.receive(UiEvent::ShellMenuRegistered {
+        request,
+        result: Ok(32),
+        registered: true,
+    });
+    assert_eq!(
+        s.app.status_message,
+        "Registered context menu for 32 extensions."
+    );
+
+    s.app.settings.lang = Lang::ZhCn;
+    s.app.unregister_shell_menu(&s.worker);
+    let WorkerCommand::UnregisterShellMenu { request } = s.commands.try_recv().unwrap() else {
+        panic!("expected UnregisterShellMenu")
+    };
+    s.app.receive(UiEvent::ShellMenuUnregistered {
+        request,
+        result: Ok(32),
+        registered: false,
+    });
+    assert!(!s.app.settings.shell_menu_registered);
+    assert_eq!(s.app.status_message, "已为 32 种扩展名移除右键菜单。");
+
+    s.app.receive(UiEvent::PluginInstalled {
+        result: Ok("gifski".into()),
+        plugins_dir: PathBuf::from("/fresh/plugins"),
+        statuses: Vec::new(),
+    });
+    assert_eq!(s.app.status_message, "插件已安装: gifski");
+}
+
+#[test]
+fn convert_and_images_preview_caches_reuse_on_idle_and_invalidate_on_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Screen::new();
+    s.app.settings.output_dir = dir.path().display().to_string();
+    s.app.settings.collision_policy = mc_core::CollisionPolicy::AutoRename;
+    s.app.add_files(vec![
+        dir.path().join("a/clip.mkv"),
+        dir.path().join("b/clip.mkv"),
+    ]);
+
+    let out = s.frame(vec![]);
+    let texts: Vec<String> = out
+        .shapes
+        .iter()
+        .filter_map(|sh| match &sh.shape {
+            Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("Ready conflicts: 1")),
+        "expected Convert conflict count label, got: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("clip_converted (1).mp4")),
+        "expected Convert AutoRename preview path"
+    );
+    let initial_count = s.app.queue.preview_computations;
+    assert_eq!(initial_count, 1);
+
+    // Consecutive idle frames must reuse cached preview.
+    for _ in 0..10 {
+        s.frame(vec![]);
+    }
+    assert_eq!(s.app.queue.preview_computations, initial_count);
+
+    // Changing collision policy invalidates and recomputes immediately.
+    s.app.settings.collision_policy = mc_core::CollisionPolicy::Skip;
+    s.frame(vec![]);
+    assert_eq!(s.app.queue.preview_computations, initial_count + 1);
+
+    // Images view: duplicate stems show conflict count and AutoRename preview, cached on idle.
+    s.app.settings.collision_policy = mc_core::CollisionPolicy::AutoRename;
+    s.app.navigate(AppView::Images);
+    s.app.images.output_dir = dir.path().display().to_string();
+    s.app.images.inputs = vec![
+        ImageItem::from(dir.path().join("a/photo.png")),
+        ImageItem::from(dir.path().join("b/photo.png")),
+    ];
+    s.app.images.invalidate_cache();
+    let img_out = s.frame(vec![]);
+    let img_texts: Vec<String> = img_out
+        .shapes
+        .iter()
+        .filter_map(|sh| match &sh.shape {
+            Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        img_texts
+            .iter()
+            .any(|t| t.contains("Conflicts if converting all: 1")),
+        "expected Images conflict count label, got: {img_texts:?}"
+    );
+    assert!(
+        img_texts.iter().any(|t| t.contains("photo (1).webp")),
+        "expected Images AutoRename preview path"
+    );
+    let img_initial = s.app.images.preview_computations;
+    assert_eq!(img_initial, 1);
+    for _ in 0..10 {
+        s.frame(vec![]);
+    }
+    assert_eq!(s.app.images.preview_computations, img_initial);
+
+    // Changing output format invalidates and recomputes immediately.
+    s.app.images.format = mc_media_tools::OutputImageFormat::Png;
+    s.frame(vec![]);
+    assert_eq!(s.app.images.preview_computations, img_initial + 1);
+}
+
+#[test]
+fn large_queues_virtualize_rows_and_preset_modal_caches_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Screen::new();
+    s.app.settings.output_dir = dir.path().display().to_string();
+    let files: Vec<PathBuf> = (0..250)
+        .map(|i| dir.path().join(format!("video_{i:04}.mkv")))
+        .collect();
+    s.app.add_files(files);
+
+    let out = s.frame(vec![]);
+    let rendered_rows = out
+        .shapes
+        .iter()
+        .filter(|sh| matches!(&sh.shape, Shape::Text(t) if t.galley.text().contains("video_")))
+        .count();
+    assert!(
+        rendered_rows > 0 && rendered_rows < 60,
+        "expected virtualized Convert queue to render only visible rows, rendered {rendered_rows}"
+    );
+
+    // Open preset confirmation modal on the 250-item queue.
+    let pid = s.app.catalog.presets[0].id.clone();
+    s.app.queue.preset = Some((None, pid));
+    s.frame(vec![]);
+    let cache_ptr = s
+        .app
+        .queue
+        .preset_preview
+        .as_ref()
+        .expect("preset preview cache should be populated")
+        .rows
+        .as_ptr();
+    assert_eq!(s.app.queue.preset_preview.as_ref().unwrap().rows.len(), 250);
+    // Subsequent frames while modal stays open reuse the exact cached Vec without rebuilding.
+    for _ in 0..5 {
+        s.frame(vec![]);
+    }
+    assert_eq!(
+        s.app.queue.preset_preview.as_ref().unwrap().rows.as_ptr(),
+        cache_ptr
+    );
+    s.click("Cancel");
+    assert!(s.app.queue.preset.is_none());
+    assert!(s.app.queue.preset_preview.is_none());
+
+    // Large Images queue also virtualizes rows.
+    s.app.navigate(AppView::Images);
+    s.app.images.output_dir = dir.path().display().to_string();
+    s.app.images.inputs = (0..250)
+        .map(|i| ImageItem::from(dir.path().join(format!("img_{i:04}.png"))))
+        .collect();
+    s.app.images.invalidate_cache();
+    let img_out = s.frame(vec![]);
+    let img_rendered = img_out
+        .shapes
+        .iter()
+        .filter(|sh| matches!(&sh.shape, Shape::Text(t) if t.galley.text().contains("img_")))
+        .count();
+    assert!(
+        img_rendered > 0 && img_rendered < 60,
+        "expected virtualized Images queue to render only visible rows, rendered {img_rendered}"
+    );
+}

@@ -1,12 +1,15 @@
 //! One name allocator for the queue, previews and standalone GUI exporters.
 use mc_core::CollisionPolicy;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    ffi::{OsStr, OsString},
     fs, io,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 use tempfile::TempPath;
+
+type CursorKey = (PathBuf, OsString, OsString);
 
 fn parent(path: &Path) -> &Path {
     path.parent()
@@ -14,47 +17,153 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn key(path: &Path) -> PathBuf {
-    let dir = parent(path);
-    let path = dir
-        .canonicalize()
-        .unwrap_or_else(|_| dir.into())
-        .join(path.file_name().unwrap_or_default());
+fn normalize_path(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     let path = PathBuf::from(path.to_string_lossy().replace('/', "\\").to_lowercase());
     path
+}
+
+fn normalize_component(s: &OsStr) -> OsString {
+    #[cfg(windows)]
+    {
+        OsString::from(s.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        s.to_os_string()
+    }
+}
+
+fn key_in_dir(canonical_dir: &Path, file_name: &OsStr) -> PathBuf {
+    normalize_path(canonical_dir.join(file_name))
+}
+
+fn key(path: &Path) -> PathBuf {
+    let dir = parent(path);
+    let canonical_dir = dir.canonicalize().unwrap_or_else(|_| dir.into());
+    key_in_dir(&canonical_dir, path.file_name().unwrap_or_default())
 }
 
 pub fn same_path(a: &Path, b: &Path) -> bool {
     key(a) == key(b) || same_file::is_same_file(a, b).unwrap_or(false)
 }
 
+/// Pre-indexed set of protected input/result paths for O(1) `Overwrite` checks
+/// with hard-link alias protection.
+#[derive(Default)]
+pub struct ProtectedPaths {
+    keys: HashSet<PathBuf>,
+    handles: HashSet<same_file::Handle>,
+}
+
+impl ProtectedPaths {
+    pub fn from_paths(paths: &[PathBuf]) -> Self {
+        let mut dir_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let mut keys = HashSet::with_capacity(paths.len());
+        let mut handles = HashSet::with_capacity(paths.len());
+        for p in paths {
+            let dir = parent(p);
+            let canonical_dir = if let Some(cached) = dir_cache.get(dir) {
+                cached.clone()
+            } else {
+                let c = dir.canonicalize().unwrap_or_else(|_| dir.into());
+                dir_cache.insert(dir.to_path_buf(), c.clone());
+                c
+            };
+            keys.insert(key_in_dir(
+                &canonical_dir,
+                p.file_name().unwrap_or_default(),
+            ));
+            if let Ok(handle) = same_file::Handle::from_path(p) {
+                handles.insert(handle);
+            }
+        }
+        Self { keys, handles }
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        if self.keys.is_empty() && self.handles.is_empty() {
+            return false;
+        }
+        if self.keys.contains(&key(path)) {
+            return true;
+        }
+        if !self.handles.is_empty() {
+            if let Ok(handle) = same_file::Handle::from_path(path) {
+                if self.handles.contains(&handle) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 #[derive(Default, Clone)]
-pub struct OutputPlan(HashSet<PathBuf>);
+pub struct OutputPlan {
+    reserved: HashSet<PathBuf>,
+    canonical_dirs: HashMap<PathBuf, PathBuf>,
+    next_suffix: HashMap<CursorKey, usize>,
+}
+
+struct Allocated {
+    path: PathBuf,
+    reserved_key: PathBuf,
+    cursor_key: CursorKey,
+    suffix_index: usize,
+}
 
 impl OutputPlan {
-    /// `None` always means an intentional skip, never a naming error.
-    pub fn allocate(
+    fn resolve_canonical_dir(&mut self, dir: &Path) -> PathBuf {
+        if let Some(cached) = self.canonical_dirs.get(dir) {
+            return cached.clone();
+        }
+        match dir.canonicalize() {
+            Ok(canonical) => {
+                self.canonical_dirs
+                    .insert(dir.to_path_buf(), canonical.clone());
+                canonical
+            }
+            Err(_) => dir.to_path_buf(),
+        }
+    }
+
+    fn allocate_with_meta(
         &mut self,
         desired: &Path,
         policy: CollisionPolicy,
-    ) -> io::Result<Option<PathBuf>> {
+    ) -> io::Result<Option<Allocated>> {
         let stem = desired
             .file_stem()
             .ok_or_else(|| io::Error::other("missing output name"))?;
+        let ext = desired.extension();
+        let dir = parent(desired);
+        let canonical_dir = self.resolve_canonical_dir(dir);
+        let cursor_key: CursorKey = (
+            normalize_path(canonical_dir.clone()),
+            normalize_component(stem),
+            normalize_component(ext.unwrap_or_default()),
+        );
+
+        let start = if policy == CollisionPolicy::AutoRename {
+            self.next_suffix.get(&cursor_key).copied().unwrap_or(0)
+        } else {
+            0
+        };
+
         let mut path = desired.to_owned();
-        for i in 0..10_000 {
+        for i in start..10_000 {
             if i != 0 {
                 let mut name = stem.to_os_string();
                 name.push(format!(" ({i})"));
-                if let Some(ext) = desired.extension() {
+                if let Some(ext) = ext {
                     name.push(".");
                     name.push(ext);
                 }
                 path.set_file_name(name);
             }
-            let k = key(&path);
-            let busy = self.0.contains(&k);
+            let k = key_in_dir(&canonical_dir, path.file_name().unwrap_or_default());
+            let busy = self.reserved.contains(&k);
             if busy || path.try_exists()? || path.is_symlink() {
                 match policy {
                     CollisionPolicy::AutoRename => continue,
@@ -68,10 +177,34 @@ impl OutputPlan {
                     CollisionPolicy::Overwrite => {}
                 }
             }
-            self.0.insert(k);
-            return Ok(Some(path));
+            self.reserved.insert(k.clone());
+            if policy == CollisionPolicy::AutoRename {
+                self.next_suffix.insert(cursor_key.clone(), i + 1);
+            }
+            return Ok(Some(Allocated {
+                path,
+                reserved_key: k,
+                cursor_key,
+                suffix_index: i,
+            }));
         }
         Err(io::Error::other("no available output name"))
+    }
+
+    fn release(&mut self, reserved_key: &Path, cursor_key: &CursorKey, suffix_index: usize) {
+        self.reserved.remove(reserved_key);
+        if let Some(cur) = self.next_suffix.get_mut(cursor_key) {
+            *cur = (*cur).min(suffix_index);
+        }
+    }
+
+    /// `None` always means an intentional skip, never a naming error.
+    pub fn allocate(
+        &mut self,
+        desired: &Path,
+        policy: CollisionPolicy,
+    ) -> io::Result<Option<PathBuf>> {
+        Ok(self.allocate_with_meta(desired, policy)?.map(|a| a.path))
     }
 }
 
@@ -89,13 +222,15 @@ pub struct OutputFile {
     requested: PathBuf,
     target: PathBuf,
     reserved: PathBuf,
+    cursor_key: CursorKey,
+    suffix_index: usize,
     policy: CollisionPolicy,
     temp: Option<TempPath>,
 }
 
 impl Drop for OutputFile {
     fn drop(&mut self) {
-        reservations().0.remove(&self.reserved);
+        reservations().release(&self.reserved, &self.cursor_key, self.suffix_index);
     }
 }
 
@@ -114,15 +249,37 @@ impl OutputFile {
                 "output matches input or protected result; choose another file",
             ));
         }
+        Self::reserve_unchecked(desired, policy)
+    }
+
+    pub fn reserve_with_protected(
+        desired: &Path,
+        protected: &ProtectedPaths,
+        policy: CollisionPolicy,
+    ) -> io::Result<Option<Self>> {
+        if desired.file_name().is_none() || desired.is_dir() {
+            return Err(io::Error::other("choose an output file"));
+        }
+        if policy == CollisionPolicy::Overwrite && protected.contains(desired) {
+            return Err(io::Error::other(
+                "output matches input or protected result; choose another file",
+            ));
+        }
+        Self::reserve_unchecked(desired, policy)
+    }
+
+    fn reserve_unchecked(desired: &Path, policy: CollisionPolicy) -> io::Result<Option<Self>> {
         let dir = parent(desired);
         fs::create_dir_all(dir)?;
-        let Some(target) = reservations().allocate(desired, policy)? else {
+        let Some(allocated) = reservations().allocate_with_meta(desired, policy)? else {
             return Ok(None);
         };
         let mut output = Self {
             requested: desired.into(),
-            reserved: key(&target),
-            target,
+            reserved: allocated.reserved_key,
+            cursor_key: allocated.cursor_key,
+            suffix_index: allocated.suffix_index,
+            target: allocated.path,
             policy,
             temp: None,
         };
@@ -163,11 +320,13 @@ impl OutputFile {
                     temp = e.path;
                     let mut plan = reservations();
                     let next = plan
-                        .allocate(&self.requested, self.policy)?
+                        .allocate_with_meta(&self.requested, self.policy)?
                         .ok_or_else(|| io::Error::other("name conflict"))?;
-                    plan.0.remove(&self.reserved);
-                    self.reserved = key(&next);
-                    self.target = next;
+                    plan.release(&self.reserved, &self.cursor_key, self.suffix_index);
+                    self.reserved = next.reserved_key;
+                    self.cursor_key = next.cursor_key;
+                    self.suffix_index = next.suffix_index;
+                    self.target = next.path;
                 }
                 Err(e) => return Err(e.error),
             }
@@ -231,5 +390,83 @@ mod tests {
                 if policy == Skip { 1 } else { 2 }
             );
         }
+    }
+
+    #[test]
+    fn suffix_cursor_reuses_freed_name_after_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reuse.mp4");
+        let first = OutputFile::reserve(&path, &[], AutoRename)
+            .unwrap()
+            .unwrap();
+        let second = OutputFile::reserve(&path, &[], AutoRename)
+            .unwrap()
+            .unwrap();
+        let third = OutputFile::reserve(&path, &[], AutoRename)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.target(), path);
+        assert_eq!(second.target(), dir.path().join("reuse (1).mp4"));
+        assert_eq!(third.target(), dir.path().join("reuse (2).mp4"));
+
+        // Drop the middle reservation and verify the next allocation reuses "reuse (1).mp4".
+        drop(second);
+        let reused = OutputFile::reserve(&path, &[], AutoRename)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.target(), dir.path().join("reuse (1).mp4"));
+
+        // Next allocation should advance past the still-held "reuse (2).mp4".
+        let fourth = OutputFile::reserve(&path, &[], AutoRename)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fourth.target(), dir.path().join("reuse (3).mp4"));
+    }
+
+    #[test]
+    fn linearized_auto_rename_200_collisions_produces_exact_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let desired = dir.path().join("clip.mp4");
+        let mut plan = OutputPlan::default();
+        let mut results = Vec::with_capacity(200);
+        for _ in 0..200 {
+            results.push(plan.allocate(&desired, AutoRename).unwrap().unwrap());
+        }
+        assert_eq!(results[0], desired);
+        for (i, p) in results.iter().enumerate().skip(1) {
+            assert_eq!(p, &dir.path().join(format!("clip ({i}).mp4")));
+        }
+    }
+
+    #[test]
+    fn protected_paths_rejects_hard_link_aliases_and_exact_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sources = Vec::new();
+        for i in 0..200 {
+            let p = dir.path().join(format!("src_{i}.mp4"));
+            if i == 0 {
+                fs::write(&p, b"original").unwrap();
+            }
+            sources.push(p);
+        }
+        let alias = dir.path().join("hardlink_alias.mp4");
+        fs::hard_link(&sources[0], &alias).unwrap();
+
+        let protected = ProtectedPaths::from_paths(&sources);
+        assert!(protected.contains(&sources[0]));
+        assert!(protected.contains(&sources[199]));
+        assert!(protected.contains(&alias));
+        assert!(!protected.contains(&dir.path().join("unrelated.mp4")));
+
+        assert!(OutputFile::reserve_with_protected(&alias, &protected, Overwrite).is_err());
+        assert!(OutputFile::reserve_with_protected(&sources[0], &protected, Overwrite).is_err());
+        let ok = OutputFile::reserve_with_protected(
+            &dir.path().join("unrelated.mp4"),
+            &protected,
+            Overwrite,
+        )
+        .unwrap();
+        assert!(ok.is_some());
+        assert_eq!(fs::read(&sources[0]).unwrap(), b"original");
     }
 }

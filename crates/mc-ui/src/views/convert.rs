@@ -1,50 +1,123 @@
 //! Fixed batch controls above an independently scrollable, searchable queue.
 use super::{
     accent_button, card_frame, diagnostic, named, open_folder_in_os, policy_label,
-    reveal_file_in_os, skipped, status_badge, tracks::TrackPicker,
+    preview_output_paths, reveal_file_in_os, skipped, status_badge, tracks::TrackPicker,
 };
 use crate::{
     i18n::tr,
-    state::{AppState, StreamProbe, UiTaskItem},
+    state::{AppState, StreamProbe, PREVIEW_REFRESH_INTERVAL},
     theme::SemanticPalette,
     worker::{WorkerBridge, WorkerCommand},
 };
 use eframe::egui::{self, Ui};
-use mc_core::{CollisionPolicy, TaskState};
-use mc_queue::OutputPlan;
-use std::path::{Path, PathBuf};
+use mc_core::TaskState;
+use std::path::Path;
+use std::time::Instant;
 
-fn preview(state: &AppState) -> (usize, Vec<PathBuf>) {
-    let mut plan = OutputPlan::default();
-    let mut conflicts = 0;
-    let paths = state
-        .tasks
-        .iter()
-        .map(|t| {
-            let path = &t.output_path;
-            if t.state == TaskState::Idle {
-                if let Ok(Some(next)) = plan.allocate(path, CollisionPolicy::AutoRename) {
-                    if next != *path {
-                        conflicts += 1;
-                    }
-                    if state.settings.collision_policy == CollisionPolicy::AutoRename {
-                        return next;
-                    }
-                }
-            }
-            path.clone()
-        })
-        .collect();
-    (conflicts, paths)
+const QUEUE_ROW_HEIGHT: f32 = 118.0;
+const VIRTUALIZE_THRESHOLD: usize = 32;
+
+fn ensure_preview(state: &mut AppState) {
+    let now = Instant::now();
+    let expired = state
+        .queue
+        .preview_refreshed_at
+        .is_none_or(|t| now.duration_since(t) >= PREVIEW_REFRESH_INTERVAL);
+    let stale = !state.queue.preview_valid
+        || state.queue.cached_policy != state.settings.collision_policy
+        || state.queue.cached_task_len != state.tasks.len()
+        || expired;
+    if !stale {
+        return;
+    }
+    let policy = state.settings.collision_policy;
+    let preview = preview_output_paths(
+        state
+            .tasks
+            .iter()
+            .map(|t| (t.output_path.clone(), t.state == TaskState::Idle)),
+        policy,
+    );
+    state.queue.cached_preview = preview;
+    state.queue.cached_policy = policy;
+    state.queue.cached_task_len = state.tasks.len();
+    state.queue.preview_valid = true;
+    state.queue.preview_refreshed_at = Some(now);
+    state.queue.preview_computations += 1;
+    // Preview paths can affect search filter matching.
+    state.queue.projection_valid = false;
 }
 
-fn matches_filter(t: &UiTaskItem, path: &Path, q: &str, failed: bool) -> bool {
-    (!failed || t.state == TaskState::Failed)
-        && (q.is_empty()
-            || t.inputs
+fn ensure_projections(state: &mut AppState) {
+    let search_changed = state.queue.cached_search != state.queue.search
+        || state.queue.cached_failed_only != state.queue.failed_only;
+    let tasks_changed =
+        !state.queue.projection_valid || state.queue.cached_input_labels.len() != state.tasks.len();
+    if !search_changed && !tasks_changed {
+        return;
+    }
+    if search_changed {
+        state.queue.cached_search = state.queue.search.clone();
+        state.queue.cached_search_lower = state.queue.search.trim().to_lowercase();
+        state.queue.cached_failed_only = state.queue.failed_only;
+    }
+    if tasks_changed {
+        let mut ready = 0;
+        let mut failed = 0;
+        let mut finished = 0;
+        state.queue.cached_input_labels.clear();
+        state.queue.cached_input_labels.reserve(state.tasks.len());
+        state.queue.cached_input_haystacks.clear();
+        state
+            .queue
+            .cached_input_haystacks
+            .reserve(state.tasks.len());
+        for t in &state.tasks {
+            match t.state {
+                TaskState::Idle => ready += 1,
+                TaskState::Failed => failed += 1,
+                TaskState::Finished => finished += 1,
+                _ => {}
+            }
+            let input = t
+                .inputs
                 .iter()
-                .any(|p| p.to_string_lossy().to_lowercase().contains(q))
-            || path.to_string_lossy().to_lowercase().contains(q))
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let haystack = input.to_lowercase();
+            state.queue.cached_input_labels.push(input);
+            state.queue.cached_input_haystacks.push(haystack);
+        }
+        state.queue.cached_ready_count = ready;
+        state.queue.cached_failed_count = failed;
+        state.queue.cached_finished_count = finished;
+        state.queue.projection_valid = true;
+    }
+
+    let q = &state.queue.cached_search_lower;
+    let failed_only = state.queue.cached_failed_only;
+    let paths = &state.queue.cached_preview.1;
+    state.queue.cached_filtered_indices.clear();
+    for (i, t) in state.tasks.iter().enumerate() {
+        if failed_only && t.state != TaskState::Failed {
+            continue;
+        }
+        if !q.is_empty() {
+            let input_match = state
+                .queue
+                .cached_input_haystacks
+                .get(i)
+                .is_some_and(|h| h.contains(q.as_str()));
+            let path_match = paths
+                .get(i)
+                .is_some_and(|p| p.to_string_lossy().to_lowercase().contains(q.as_str()));
+            if !input_match && !path_match {
+                continue;
+            }
+        }
+        state.queue.cached_filtered_indices.push(i);
+    }
 }
 
 pub(super) fn render(
@@ -54,10 +127,13 @@ pub(super) fn render(
     p: &SemanticPalette,
 ) {
     use TaskState::*;
+    ensure_preview(state);
+    ensure_projections(state);
     let l = state.settings.lang;
     let inactive = state.queue.run.is_none();
-    let ready = state.tasks.iter().filter(|t| t.state == Idle).count();
-    let failed = state.tasks.iter().filter(|t| t.state == Failed).count();
+    let ready = state.queue.cached_ready_count;
+    let failed = state.queue.cached_failed_count;
+    let has_finished = state.queue.cached_finished_count > 0;
     let mut submit = None;
     let open = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::O));
     ui.horizontal_wrapped(|ui| {
@@ -155,8 +231,8 @@ pub(super) fn render(
             }
         });
     }
-    let (conflicts, paths) = preview(state);
-    let before = state.tasks.len();
+    ensure_preview(state);
+    let conflicts = state.queue.cached_preview.0;
     ui.horizontal_wrapped(|ui| {
         ui.label(format!(
             "{}: {} · {}: {conflicts}",
@@ -216,7 +292,7 @@ pub(super) fn render(
         let clear_done = tr(l, "action.clear_done");
         if named(
             ui.add_enabled(
-                !state.queue.clearing && state.tasks.iter().any(|t| t.state == Finished),
+                !state.queue.clearing && has_finished,
                 egui::Button::new(clear_done),
             ),
             clear_done,
@@ -302,6 +378,7 @@ pub(super) fn render(
                                 t.state = Cancelling;
                             }
                         }
+                        state.queue.invalidate_all();
                         worker.send(WorkerCommand::CancelAll);
                     } else {
                         state.remove_matching(|_| true);
@@ -349,13 +426,9 @@ pub(super) fn render(
         ));
     }
     ui.separator();
-    let paths = if before != state.tasks.len() {
-        preview(state).1
-    } else {
-        paths
-    };
-    let q = state.queue.search.trim().to_lowercase();
-    if was_filtered && q.is_empty() && !state.queue.failed_only {
+    ensure_preview(state);
+    ensure_projections(state);
+    if was_filtered && state.queue.cached_search_lower.is_empty() && !state.queue.failed_only {
         state.queue.scroll_to = state.queue.first_visible;
     }
     let scroll_to = state.queue.scroll_to.take();
@@ -363,28 +436,59 @@ pub(super) fn render(
     let mut remove = None;
     let mut cancel = None;
     let mut edit = None;
-    egui::ScrollArea::vertical()
+    let mut open_preset = None;
+    let mut first_visible = None;
+    let mut requeued = false;
+
+    let total_rows = state.queue.cached_filtered_indices.len();
+    let row_spacing = ui.spacing().item_spacing.y;
+    let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt("queue_rows")
         // Reveal a focused control or a requested task on the next frame.
         .animated(false)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let mut visible = 0;
-            for (i, t) in state.tasks.iter_mut().enumerate() {
+        .auto_shrink([false, false]);
+    let virtualize = total_rows > VIRTUALIZE_THRESHOLD;
+    if virtualize {
+        if let Some(target_id) = scroll_to {
+            if let Some(pos) = state
+                .queue
+                .cached_filtered_indices
+                .iter()
+                .position(|&idx| state.tasks[idx].id == target_id)
+            {
+                scroll_area = scroll_area
+                    .vertical_scroll_offset(pos as f32 * (QUEUE_ROW_HEIGHT + row_spacing));
+            }
+        }
+    }
+
+    if total_rows == 0 {
+        scroll_area.show(ui, |ui| {
+            ui.label(l.text(
+                "没有匹配任务。请清除筛选。",
+                "No matching tasks. Clear filters to see all tasks.",
+            ));
+        });
+    } else {
+        let clearing = state.queue.clearing;
+        let AppState {
+            tasks,
+            queue,
+            catalog,
+            ..
+        } = state;
+        let filtered = &queue.cached_filtered_indices;
+        let paths = &queue.cached_preview.1;
+        let input_labels = &queue.cached_input_labels;
+        let mut render_rows = |ui: &mut Ui, row_range: std::ops::Range<usize>| {
+            for vis_idx in row_range {
+                let i = filtered[vis_idx];
+                let t = &mut tasks[i];
                 let path = &paths[i];
-                if !matches_filter(t, path, &q, state.queue.failed_only) {
-                    continue;
-                }
-                visible += 1;
+                let input = &input_labels[i];
                 ui.push_id(t.id, |ui| {
                     let card = card_frame(p, 10).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        let input = t
-                            .inputs
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(" · ");
                         let name = format!("{}. {}", i + 1, input);
                         ui.add(egui::Label::new(egui::RichText::new(&name).strong()).wrap());
                         ui.add(
@@ -408,7 +512,7 @@ pub(super) fn render(
                                     .selected_text(&selected)
                                     .width(150.)
                                     .show_ui(ui, |ui| {
-                                        for pr in &state.catalog.presets {
+                                        for pr in &catalog.presets {
                                             ui.selectable_value(
                                                 &mut selected,
                                                 pr.id.clone(),
@@ -422,7 +526,7 @@ pub(super) fn render(
                                     &selected,
                                 );
                                 if selected != t.preset_id {
-                                    state.queue.preset = Some((Some(t.id), selected));
+                                    open_preset = Some((Some(t.id), selected));
                                 }
                                 if named(
                                     ui.button(tr(l, "action.edit")),
@@ -448,7 +552,7 @@ pub(super) fn render(
                                 if named(ui.button(text), format!("{text} {name}")).clicked() {
                                     cancel = Some((t.id, true));
                                 }
-                            } else if t.state != Cancelling && !state.queue.clearing {
+                            } else if t.state != Cancelling && !clearing {
                                 if named(
                                     ui.button(tr(l, "action.remove")),
                                     format!("{} {name}", tr(l, "action.remove")),
@@ -468,6 +572,7 @@ pub(super) fn render(
                                     t.state = Idle;
                                     t.percent = 0.;
                                     t.error = None;
+                                    requeued = true;
                                 }
                             }
                             if matches!(t.state, Finished | Skipped)
@@ -499,7 +604,7 @@ pub(super) fn render(
                         }
                         if t.can_edit() {
                             if let (Some(input), Ok(pr)) =
-                                (t.inputs.first(), state.catalog.get(&t.preset_id))
+                                (t.inputs.first(), catalog.get(&t.preset_id))
                             {
                                 if let Some(s) =
                                     t.edit.scale.as_ref().or(pr.scale.as_ref()).filter(|_| {
@@ -578,22 +683,28 @@ pub(super) fn render(
                             diagnostic(ui, l, e);
                         }
                     });
-                    if state.queue.first_visible.is_none() && ui.is_rect_visible(card.response.rect)
-                    {
-                        state.queue.first_visible = Some(t.id);
+                    if first_visible.is_none() && ui.is_rect_visible(card.response.rect) {
+                        first_visible = Some(t.id);
                     }
                     if scroll_to == Some(t.id) {
                         card.response.scroll_to_me(Some(egui::Align::Min));
                     }
                 });
             }
-            if visible == 0 {
-                ui.label(l.text(
-                    "没有匹配任务。请清除筛选。",
-                    "No matching tasks. Clear filters to see all tasks.",
-                ));
-            }
-        });
+        };
+        if virtualize {
+            scroll_area.show_rows(ui, QUEUE_ROW_HEIGHT, total_rows, render_rows);
+        } else {
+            scroll_area.show(ui, |ui| render_rows(ui, 0..total_rows));
+        }
+    }
+    state.queue.first_visible = first_visible;
+    if let Some(preset) = open_preset {
+        state.queue.preset = Some(preset);
+    }
+    if requeued {
+        state.queue.invalidate_all();
+    }
     if let Some(id) = remove {
         state.remove_matching(|t| t.id == id);
     }

@@ -461,6 +461,6 @@ impl PresetCatalog {
                 ALLOW_LOSSLESS_KEEP_SOURCE,
             ),
         ];
-        Self { presets }
+        Self::from_presets(presets)
     }
 }

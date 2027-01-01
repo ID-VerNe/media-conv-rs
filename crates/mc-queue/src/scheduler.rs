@@ -1,6 +1,7 @@
 use crate::persistence::{load_queue_file, save_queue_file, QueueError};
 use crate::{
-    compute_batch_stats, open_folder, BatchStats, OutputFile, QueueEvent, SchedulerConfig,
+    compute_batch_stats, open_folder, BatchStats, OutputFile, ProtectedPaths, QueueEvent,
+    SchedulerConfig,
 };
 use mc_core::{
     os::unix_now_secs, CollisionPolicy, ConversionTask, EncodingState, HistoryEntry, HwAccelKind,
@@ -202,10 +203,15 @@ impl BatchScheduler {
         };
         let permits = Arc::new(Semaphore::new(concurrency));
         let snapshot = self.list_tasks().await;
-        let sources: Vec<_> = snapshot
-            .iter()
-            .flat_map(ConversionTask::source_paths)
-            .collect();
+        let protected = if self.config.collision_policy == CollisionPolicy::Overwrite {
+            let sources: Vec<_> = snapshot
+                .iter()
+                .flat_map(ConversionTask::source_paths)
+                .collect();
+            ProtectedPaths::from_paths(&sources)
+        } else {
+            ProtectedPaths::default()
+        };
         let mut handles = Vec::new();
         for job in snapshot
             .iter()
@@ -226,9 +232,9 @@ impl BatchScheduler {
                 if t.state != Waiting {
                     break;
                 }
-                let output = match OutputFile::reserve(
+                let output = match OutputFile::reserve_with_protected(
                     &t.output_path,
-                    &sources,
+                    &protected,
                     self.config.collision_policy,
                 ) {
                     Ok(Some(output)) => output,

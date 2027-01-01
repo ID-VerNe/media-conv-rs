@@ -2,6 +2,10 @@
 
 use crate::error::MediaToolError;
 use crate::exec::{ffmpeg_base_args, run_command};
+use mc_core::os::{
+    ffmpeg_local_path, ffmpeg_local_path_lossy, normalize_leading_dash_path,
+    normalize_leading_dash_path_lossy,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -21,14 +25,19 @@ pub struct MediaTags {
 
 /// Read container tags via `ffprobe -show_format -print_format json`.
 pub async fn read_metadata(ffprobe: &str, input: &Path) -> Result<MediaTags, MediaToolError> {
+    let local_input =
+        ffmpeg_local_path(input).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
     let args = vec![
         "-v".into(),
         "error".into(),
+        "-protocol_whitelist".into(),
+        "file".into(),
         "-print_format".into(),
         "json".into(),
         "-show_entries".into(),
         "format_tags".into(),
-        input.to_string_lossy().into_owned(),
+        "-i".into(),
+        local_input,
     ];
     let out = run_command(ffprobe, &args).await?;
     parse_tags_json(&out.stdout)
@@ -72,10 +81,16 @@ pub async fn write_metadata_ffmpeg(
     output: &Path,
     tags: &MediaTags,
 ) -> Result<(), MediaToolError> {
+    let local_input =
+        ffmpeg_local_path(input).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
+    let local_output =
+        ffmpeg_local_path(output).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
     let mut args = ffmpeg_base_args();
     args.extend([
+        "-protocol_whitelist".into(),
+        "file".into(),
         "-i".into(),
-        input.to_string_lossy().into_owned(),
+        local_input,
         "-map".into(),
         "0".into(),
         "-c".into(),
@@ -99,7 +114,7 @@ pub async fn write_metadata_ffmpeg(
     for (k, v) in &tags.extra {
         args.extend(["-metadata".into(), format!("{k}={v}")]);
     }
-    args.push(output.to_string_lossy().into_owned());
+    args.push(local_output);
 
     run_command(ffmpeg, &args).await.map(|_| ())
 }
@@ -107,7 +122,7 @@ pub async fn write_metadata_ffmpeg(
 /// Build direct `AtomicParsley` arguments (replacing `cdid3mgr.exe`'s unsafe
 /// `cmd /c` delegation with direct `Command::arg` invocation).
 pub fn build_atomic_parsley_args(input: &Path, tags: &MediaTags, overwrite: bool) -> Vec<String> {
-    let mut args = vec![input.to_string_lossy().into_owned()];
+    let mut args = vec![normalize_leading_dash_path_lossy(input)];
     if overwrite {
         args.push("--overWrite".into());
     }
@@ -142,6 +157,7 @@ pub async fn write_metadata_atomic_parsley(
     tags: &MediaTags,
     overwrite: bool,
 ) -> Result<(), MediaToolError> {
+    normalize_leading_dash_path(input).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
     let args = build_atomic_parsley_args(input, tags, overwrite);
     run_command(bin, &args).await.map(|_| ())
 }
@@ -150,14 +166,16 @@ pub async fn write_metadata_atomic_parsley(
 pub fn build_extract_cover_art_args(input: &Path, output: &Path) -> Vec<String> {
     let mut args = ffmpeg_base_args();
     args.extend([
+        "-protocol_whitelist".into(),
+        "file".into(),
         "-i".into(),
-        input.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(input),
         "-map".into(),
         "0:v:0".into(),
         "-an".into(),
         "-c:v".into(),
         "copy".into(),
-        output.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(output),
     ]);
     args
 }
@@ -168,6 +186,8 @@ pub async fn extract_cover_art(
     input: &Path,
     output: &Path,
 ) -> Result<(), MediaToolError> {
+    ffmpeg_local_path(input).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
+    ffmpeg_local_path(output).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
     let args = build_extract_cover_art_args(input, output);
     run_command(ffmpeg, &args).await.map(|_| ())
 }
@@ -176,10 +196,14 @@ pub async fn extract_cover_art(
 pub fn build_embed_cover_art_args(input: &Path, cover: &Path, output: &Path) -> Vec<String> {
     let mut args = ffmpeg_base_args();
     args.extend([
+        "-protocol_whitelist".into(),
+        "file".into(),
         "-i".into(),
-        input.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(input),
+        "-protocol_whitelist".into(),
+        "file".into(),
         "-i".into(),
-        cover.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(cover),
         "-map".into(),
         "0".into(),
         "-map".into(),
@@ -188,7 +212,7 @@ pub fn build_embed_cover_art_args(input: &Path, cover: &Path, output: &Path) -> 
         "copy".into(),
         "-disposition:v:0".into(),
         "attached_pic".into(),
-        output.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(output),
     ]);
     args
 }
@@ -200,6 +224,9 @@ pub async fn embed_cover_art(
     cover: &Path,
     output: &Path,
 ) -> Result<(), MediaToolError> {
+    ffmpeg_local_path(input).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
+    ffmpeg_local_path(cover).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
+    ffmpeg_local_path(output).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
     let args = build_embed_cover_art_args(input, cover, output);
     run_command(ffmpeg, &args).await.map(|_| ())
 }
@@ -259,5 +286,25 @@ mod tests {
         );
         assert!(em.contains(&"attached_pic".to_string()));
         assert!(em.contains(&"1".to_string()));
+        assert!(em.windows(2).any(|w| w == ["-protocol_whitelist", "file"]));
+        assert!(em.windows(2).any(|w| w == ["-i", "file:a.mp3"]));
+        assert!(em.windows(2).any(|w| w == ["-i", "file:cover.jpg"]));
+        assert_eq!(em.last().map(String::as_str), Some("file:out.mp3"));
+    }
+
+    #[test]
+    fn atomic_parsley_and_cover_art_guard_leading_dash_and_url_paths() {
+        let ap = build_atomic_parsley_args(Path::new("--help"), &MediaTags::default(), false);
+        assert_eq!(ap[0], "./--help");
+
+        let ex = build_extract_cover_art_args(
+            Path::new("http://127.0.0.1:1/a.mp3"),
+            Path::new("-cover.jpg"),
+        );
+        assert!(ex.windows(2).any(|w| w == ["-protocol_whitelist", "file"]));
+        assert!(ex
+            .windows(2)
+            .any(|w| w == ["-i", "file:http://127.0.0.1:1/a.mp3"]));
+        assert_eq!(ex.last().map(String::as_str), Some("file:./-cover.jpg"));
     }
 }

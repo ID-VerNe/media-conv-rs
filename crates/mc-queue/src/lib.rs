@@ -15,7 +15,7 @@ mod stats;
 pub use config::SchedulerConfig;
 pub use events::QueueEvent;
 pub use os::{cancel_shutdown_command_args, open_folder, reveal_in_folder, shutdown_command_args};
-pub use part_file::{same_path, OutputFile, OutputPlan};
+pub use part_file::{same_path, OutputFile, OutputPlan, ProtectedPaths};
 pub use persistence::QueueError;
 pub use scheduler::BatchScheduler;
 pub use stats::{compute_batch_stats, BatchStats};
