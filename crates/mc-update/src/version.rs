@@ -5,10 +5,15 @@
 
 /// Returns the version compiled into this binary.
 pub fn current_version() -> &'static str {
-    option_env!("MC_RELEASE_VERSION")
+    resolve_version(option_env!("MC_RELEASE_VERSION"), env!("CARGO_PKG_VERSION"))
+}
+
+/// Resolves an optional injected release version, falling back to `fallback` when unset or blank.
+pub fn resolve_version<'a>(override_version: Option<&'a str>, fallback: &'a str) -> &'a str {
+    override_version
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .unwrap_or(fallback)
 }
 
 /// Numeric three-part version (`year.MMdd.HHmmss` for timestamp releases, or `major.minor.patch`).
@@ -68,9 +73,62 @@ pub fn windows_pe_version(version: &str) -> [u16; 4] {
     ]
 }
 
+/// Parses an explicit four-field Windows PE version (`a.b.c.d`, each `0..=65535`).
+pub fn parse_windows_pe_version(raw: &str) -> Option<[u16; 4]> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = [0u16; 4];
+    let mut count = 0usize;
+    for piece in trimmed.split('.') {
+        if count >= 4 || piece.is_empty() {
+            return None;
+        }
+        parts[count] = piece.parse::<u16>().ok()?;
+        count += 1;
+    }
+    if count == 4 {
+        Some(parts)
+    } else {
+        None
+    }
+}
+
+/// Resolves Windows PE version fields from `MC_WINDOWS_VERSION`, falling back to
+/// `MC_RELEASE_VERSION` (via [`windows_pe_version`]) and finally `CARGO_PKG_VERSION`.
+pub fn resolve_windows_pe_version(
+    windows_version: Option<&str>,
+    release_version: Option<&str>,
+    pkg_version: &str,
+) -> [u16; 4] {
+    if let Some(parts) = windows_version.and_then(parse_windows_pe_version) {
+        return parts;
+    }
+    if let Some(release) = release_version.map(str::trim).filter(|v| !v.is_empty()) {
+        return windows_pe_version(release);
+    }
+    windows_pe_version(pkg_version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_injected_or_fallback_version() {
+        assert_eq!(
+            resolve_version(Some("2027.0101.000000"), "0.1.0"),
+            "2027.0101.000000"
+        );
+        assert_eq!(
+            resolve_version(Some("  2027.0101.000000  "), "0.1.0"),
+            "2027.0101.000000"
+        );
+        assert_eq!(resolve_version(Some(""), "0.1.0"), "0.1.0");
+        assert_eq!(resolve_version(Some("   "), "0.1.0"), "0.1.0");
+        assert_eq!(resolve_version(None, "0.1.0"), "0.1.0");
+    }
 
     #[test]
     fn parses_calver_and_semver() {
@@ -108,5 +166,37 @@ mod tests {
             [2026, 1229, 2218, 0]
         );
         assert_eq!(windows_pe_version("0.1.0"), [0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn parses_and_resolves_windows_pe_version_with_fallbacks() {
+        assert_eq!(
+            parse_windows_pe_version("2027.0101.0818.0"),
+            Some([2027, 101, 818, 0])
+        );
+        assert_eq!(parse_windows_pe_version("2027.0101.0818"), None);
+        assert_eq!(parse_windows_pe_version("2027.0101.70000.0"), None);
+        assert_eq!(parse_windows_pe_version(""), None);
+
+        assert_eq!(
+            resolve_windows_pe_version(Some("2027.0101.0818.0"), Some("2026.1229.221849"), "0.1.0"),
+            [2027, 101, 818, 0]
+        );
+        assert_eq!(
+            resolve_windows_pe_version(None, Some("2027.0101.081826"), "0.1.0"),
+            [2027, 101, 818, 0]
+        );
+        assert_eq!(
+            resolve_windows_pe_version(Some("invalid"), Some("2027.0101.081826"), "0.1.0"),
+            [2027, 101, 818, 0]
+        );
+        assert_eq!(
+            resolve_windows_pe_version(None, None, "0.1.0"),
+            [0, 1, 0, 0]
+        );
+        assert_eq!(
+            resolve_windows_pe_version(Some(""), Some("  "), "0.1.0"),
+            [0, 1, 0, 0]
+        );
     }
 }

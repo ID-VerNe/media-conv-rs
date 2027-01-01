@@ -3,6 +3,7 @@ name = "mc-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "media-conv"
@@ -15,7 +16,11 @@ mc-ffmpeg = { path = "../mc-ffmpeg" }
 mc-media-tools = { path = "../mc-media-tools" }
 mc-plugins = { path = "../mc-plugins" }
 mc-queue = { path = "../mc-queue" }
+mc-update = { path = "../mc-update" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

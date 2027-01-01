@@ -516,7 +516,7 @@ pub(super) fn render(
                                                         t.edit
                                                             .streams
                                                             .video_index
-                                                            .map_or(true, |idx| idx == v.index)
+                                                            .is_none_or(|idx| idx == v.index)
                                                     })
                                                     .map(|v| format!("{}×{}", v.width, v.height)),
                                                 _ => None,
