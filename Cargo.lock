@@ -1791,6 +1791,7 @@ dependencies = [
  "mc-plugins",
  "mc-presets",
  "mc-queue",
+ "mc-update",
  "serde",
  "serde_json",
  "tokio",

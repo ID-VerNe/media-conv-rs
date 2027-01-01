@@ -336,4 +336,184 @@ mod tests {
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
+
+    #[cfg(unix)]
+    fn write_exec_script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paused_first_task_does_not_block_later_waiting_tasks() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ffprobe = write_exec_script(
+            dir.path(),
+            "fake-ffprobe.sh",
+            r#"echo '{"format":{"duration":"1.0"},"streams":[]}'"#,
+        );
+        let ffmpeg = write_exec_script(
+            dir.path(),
+            "fake-ffmpeg.sh",
+            r#"
+# Last argument is the output temp path (with optional file: prefix); write non-empty bytes so commit succeeds.
+for last; do :; done
+last="${last#file:}"
+sleep 0.05
+printf 'ok' > "$last"
+exit 0
+"#,
+        );
+
+        let cfg = SchedulerConfig {
+            max_concurrency: 2,
+            ffmpeg_bin: ffmpeg.to_string_lossy().into_owned(),
+            ffprobe_bin: ffprobe.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let sched = BatchScheduler::new(cfg, HardwareCaps::default());
+
+        let mut t1 = make_task("t1");
+        t1.inputs = vec![dir.path().join("in1.mp4")];
+        t1.output_path = dir.path().join("out1.mp4");
+        let mut t2 = make_task("t2");
+        t2.inputs = vec![dir.path().join("in2.mp4")];
+        t2.output_path = dir.path().join("out2.mp4");
+        let mut t3 = make_task("t3");
+        t3.inputs = vec![dir.path().join("in3.mp4")];
+        t3.output_path = dir.path().join("out3.mp4");
+
+        let id1 = sched.enqueue(t1).await;
+        let id2 = sched.enqueue(t2).await;
+        let id3 = sched.enqueue(t3).await;
+
+        assert!(sched.pause_task(id1).await);
+
+        let mut events = sched.subscribe();
+        let run = tokio::spawn({
+            let s = sched.clone();
+            async move { s.run_all().await }
+        });
+
+        // Tasks 2 and 3 must finish without waiting for paused task 1.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let list = sched.list_tasks().await;
+                let s2 = list.iter().find(|t| t.id == id2).unwrap().state;
+                let s3 = list.iter().find(|t| t.id == id3).unwrap().state;
+                if s2 == TaskState::Finished && s3 == TaskState::Finished {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("waiting tasks 2 and 3 should finish while task 1 is paused");
+
+        // Task 1 is still paused and run_all has not exited yet.
+        assert!(!run.is_finished());
+        assert_eq!(sched.stats().await.paused, 1);
+
+        // Resuming task 1 lets run_all finish and emit BatchCompleted.
+        assert!(sched.resume_task(id1).await);
+        let result = tokio::time::timeout(Duration::from_secs(3), run)
+            .await
+            .expect("batch should complete after resuming task 1")
+            .unwrap();
+        assert_eq!(result, (3, 0, 0));
+
+        let mut saw_batch_completed = false;
+        while let Ok(ev) = events.try_recv() {
+            if matches!(
+                ev,
+                QueueEvent::BatchCompleted {
+                    succeeded: 3,
+                    failed: 0,
+                    skipped: 0,
+                    cancelled: 0,
+                }
+            ) {
+                saw_batch_completed = true;
+            }
+        }
+        assert!(saw_batch_completed, "expected BatchCompleted event");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_commands_respond_promptly_during_concurrent_dispatch_and_commit() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ffprobe = write_exec_script(
+            dir.path(),
+            "fake-ffprobe-ctrl.sh",
+            r#"echo '{"format":{"duration":"1.0"},"streams":[]}'"#,
+        );
+        let ffmpeg = write_exec_script(
+            dir.path(),
+            "fake-ffmpeg-ctrl.sh",
+            r#"
+for last; do :; done
+last="${last#file:}"
+sleep 0.25
+printf 'ok' > "$last"
+exit 0
+"#,
+        );
+
+        let cfg = SchedulerConfig {
+            max_concurrency: 2,
+            ffmpeg_bin: ffmpeg.to_string_lossy().into_owned(),
+            ffprobe_bin: ffprobe.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let sched = BatchScheduler::new(cfg, HardwareCaps::default());
+
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let mut t = make_task(&format!("ctrl_{i}"));
+            t.inputs = vec![dir.path().join(format!("in_{i}.mp4"))];
+            t.output_path = dir.path().join(format!("out_{i}.mp4"));
+            ids.push(sched.enqueue(t).await);
+        }
+
+        let run = tokio::spawn({
+            let s = sched.clone();
+            async move { s.run_all().await }
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let t0 = Instant::now();
+        let list = sched.list_tasks().await;
+        assert_eq!(list.len(), 4);
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "list_tasks stalled for {:?}",
+            t0.elapsed()
+        );
+
+        let t1 = Instant::now();
+        assert!(sched.cancel_task(ids[3]).await);
+        assert!(
+            t1.elapsed() < Duration::from_millis(100),
+            "cancel_task stalled for {:?}",
+            t1.elapsed()
+        );
+
+        let (ok, failed, skipped) = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((ok, failed, skipped), (3, 0, 0));
+        assert_eq!(sched.stats().await.cancelled, 1);
+    }
 }

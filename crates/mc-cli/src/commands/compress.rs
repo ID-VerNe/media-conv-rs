@@ -5,12 +5,17 @@ use crate::commands::print_progress;
 use anyhow::{bail, Context, Result};
 use mc_core::ConversionTask;
 use mc_ffmpeg::{
-    estimate_bitrate_for_target_size, estimate_output_size_bytes, probe_hardware_caps, probe_media,
-    run_ffmpeg, run_ffmpeg_two_pass,
+    estimate_bitrate_for_target_size, estimate_output_size_bytes, load_or_probe_hw_caps,
+    probe_media, run_ffmpeg, run_ffmpeg_two_pass, task_needs_hw_caps, HardwareCaps,
 };
 use mc_presets::PresetCatalog;
+use mc_update::StoragePaths;
 use std::path::PathBuf;
 use std::time::Duration;
+
+fn compress_needs_hw_caps(two_pass: bool, task: &ConversionTask) -> bool {
+    !two_pass && task_needs_hw_caps(task)
+}
 
 pub async fn cmd_compress(args: &[String]) -> Result<()> {
     let input = PathBuf::from(require_arg(args, 0, "<input>")?);
@@ -61,7 +66,12 @@ pub async fn cmd_compress(args: &[String]) -> Result<()> {
         "target={target_mb:.2} MiB | duration={duration:.2}s | video={video_kbps} kbps | audio={audio_kbps} kbps | est={estimated_mb:.2} MiB ({estimated_bytes} B) | two_pass={two_pass}"
     );
 
-    let caps = probe_hardware_caps("ffmpeg", Duration::from_secs(4)).await;
+    let caps = if compress_needs_hw_caps(two_pass, &task) {
+        let cache = StoragePaths::default_paths().hw_probe_cache_file();
+        load_or_probe_hw_caps("ffmpeg", &cache, Duration::from_secs(4)).await
+    } else {
+        HardwareCaps::default()
+    };
     if two_pass {
         run_ffmpeg_two_pass("ffmpeg", &task, &caps, video_kbps, print_progress).await?;
     } else {
@@ -73,4 +83,28 @@ pub async fn cmd_compress(args: &[String]) -> Result<()> {
         eprintln!("skipped existing output");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_core::HwAccelKind;
+
+    #[test]
+    fn compress_skips_hw_probe_for_two_pass_and_software_presets() {
+        let catalog = PresetCatalog::builtin();
+        let h264_preset = catalog.get("mp4-h264-1080p").unwrap();
+        let mut task = ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            h264_preset.output.clone(),
+        );
+        task.output.hw_accel = HwAccelKind::Auto;
+
+        assert!(compress_needs_hw_caps(false, &task));
+        assert!(!compress_needs_hw_caps(true, &task));
+
+        task.output.hw_accel = HwAccelKind::Software;
+        assert!(!compress_needs_hw_caps(false, &task));
+    }
 }

@@ -216,6 +216,93 @@ fn reservations() -> std::sync::MutexGuard<'static, OutputPlan> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Allocate a destination path and reserve its canonical key in `ACTIVE`.
+/// Parent canonicalization is hoisted outside the loop, filesystem existence
+/// checks run without holding `ACTIVE`, and `ACTIVE` is locked only for
+/// in-memory `HashSet` checks/inserts/removals.
+fn allocate_global(
+    desired: &Path,
+    policy: CollisionPolicy,
+    replace_reserved: Option<(&Path, &CursorKey, usize)>,
+) -> io::Result<Option<Allocated>> {
+    let stem = desired
+        .file_stem()
+        .ok_or_else(|| io::Error::other("missing output name"))?;
+    let ext = desired.extension();
+    let dir = parent(desired);
+    let canonical_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let cursor_key: CursorKey = (
+        normalize_path(canonical_dir.clone()),
+        normalize_component(stem),
+        normalize_component(ext.unwrap_or_default()),
+    );
+    let start = if policy == CollisionPolicy::AutoRename {
+        reservations()
+            .next_suffix
+            .get(&cursor_key)
+            .copied()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut path = desired.to_owned();
+    for i in start..10_000 {
+        if i != 0 {
+            let mut name = stem.to_os_string();
+            name.push(format!(" ({i})"));
+            if let Some(ext) = ext {
+                name.push(".");
+                name.push(ext);
+            }
+            path.set_file_name(name);
+        }
+        let exists_on_disk = path.try_exists()? || path.is_symlink();
+        if exists_on_disk {
+            match policy {
+                CollisionPolicy::AutoRename => continue,
+                CollisionPolicy::Skip => return Ok(None),
+                CollisionPolicy::Overwrite => {}
+            }
+        }
+        let k = key_in_dir(&canonical_dir, path.file_name().unwrap_or_default());
+        let claimed = {
+            let mut plan = reservations();
+            if plan.reserved.contains(&k) {
+                false
+            } else {
+                if let Some((old_key, old_cursor, old_suffix)) = replace_reserved {
+                    plan.release(old_key, old_cursor, old_suffix);
+                }
+                plan.reserved.insert(k.clone());
+                if policy == CollisionPolicy::AutoRename {
+                    let entry = plan.next_suffix.entry(cursor_key.clone()).or_insert(0);
+                    *entry = (*entry).max(i + 1);
+                }
+                true
+            }
+        };
+        if claimed {
+            return Ok(Some(Allocated {
+                path,
+                reserved_key: k,
+                cursor_key,
+                suffix_index: i,
+            }));
+        }
+        match policy {
+            CollisionPolicy::AutoRename => continue,
+            CollisionPolicy::Skip => return Ok(None),
+            CollisionPolicy::Overwrite => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "output in use",
+                ));
+            }
+        }
+    }
+    Err(io::Error::other("no available output name"))
+}
+
 /// Both the reservation and the exclusively created temporary file are scoped
 /// to this handle. Never give an encoder the destination path.
 pub struct OutputFile {
@@ -271,7 +358,7 @@ impl OutputFile {
     fn reserve_unchecked(desired: &Path, policy: CollisionPolicy) -> io::Result<Option<Self>> {
         let dir = parent(desired);
         fs::create_dir_all(dir)?;
-        let Some(allocated) = reservations().allocate_with_meta(desired, policy)? else {
+        let Some(allocated) = allocate_global(desired, policy, None)? else {
             return Ok(None);
         };
         let mut output = Self {
@@ -318,11 +405,12 @@ impl OutputFile {
                         return Ok(None);
                     }
                     temp = e.path;
-                    let mut plan = reservations();
-                    let next = plan
-                        .allocate_with_meta(&self.requested, self.policy)?
-                        .ok_or_else(|| io::Error::other("name conflict"))?;
-                    plan.release(&self.reserved, &self.cursor_key, self.suffix_index);
+                    let next = allocate_global(
+                        &self.requested,
+                        self.policy,
+                        Some((&self.reserved, &self.cursor_key, self.suffix_index)),
+                    )?
+                    .ok_or_else(|| io::Error::other("name conflict"))?;
                     self.reserved = next.reserved_key;
                     self.cursor_key = next.cursor_key;
                     self.suffix_index = next.suffix_index;
@@ -388,6 +476,34 @@ mod tests {
             assert_eq!(
                 fs::read_dir(dir.path()).unwrap().count(),
                 if policy == Skip { 1 } else { 2 }
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_reservations_across_distinct_directories_do_not_collide() {
+        let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let barrier = std::sync::Barrier::new(dirs.len());
+        std::thread::scope(|s| {
+            for (idx, dir) in dirs.iter().enumerate() {
+                let path = dir.path().join("output.mp4");
+                let barrier = &barrier;
+                s.spawn(move || {
+                    barrier.wait();
+                    let out = OutputFile::reserve(&path, &[], AutoRename)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(out.target(), path);
+                    fs::write(out.path(), [idx as u8]).unwrap();
+                    let committed = out.commit().unwrap().unwrap();
+                    assert_eq!(committed, path);
+                });
+            }
+        });
+        for (idx, dir) in dirs.iter().enumerate() {
+            assert_eq!(
+                fs::read(dir.path().join("output.mp4")).unwrap(),
+                [idx as u8]
             );
         }
     }

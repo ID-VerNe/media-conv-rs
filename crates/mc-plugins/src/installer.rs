@@ -102,7 +102,10 @@ pub(crate) async fn install_from_local_file(
 ) -> Result<InstalledPluginRecord, PluginError> {
     let spec = find_spec(id).ok_or_else(|| PluginError::UnknownPlugin(id.to_string()))?;
     let final_dir = validated_plugin_dir(plugins_root, &spec.id)?;
-    let actual_sha = sha256::sha256_file(source_path)?;
+    let source_for_hash = source_path.to_path_buf();
+    let actual_sha = tokio::task::spawn_blocking(move || sha256::sha256_file(&source_for_hash))
+        .await
+        .map_err(|e| PluginError::Io(std::io::Error::other(e.to_string())))??;
 
     if let Some(expected) = expected_sha256 {
         match normalize_expected_sha256(expected) {
@@ -134,11 +137,16 @@ pub(crate) async fn install_from_local_file(
             tokio::fs::copy(source_path, staging_dir.join(target_name)).await?;
         }
 
-        let found = find_binary_recursive(&staging_dir, &spec.binary_name).ok_or_else(|| {
-            PluginError::BinaryNotFound {
-                binary: spec.binary_name.clone(),
-                path: source_path.to_path_buf(),
-            }
+        let staging_for_find = staging_dir.clone();
+        let binary_name = spec.binary_name.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            find_binary_recursive(&staging_for_find, &binary_name)
+        })
+        .await
+        .map_err(|e| PluginError::Io(std::io::Error::other(e.to_string())))?
+        .ok_or_else(|| PluginError::BinaryNotFound {
+            binary: spec.binary_name.clone(),
+            path: source_path.to_path_buf(),
         })?;
         let rel = found
             .strip_prefix(&staging_dir)
@@ -162,7 +170,7 @@ pub(crate) async fn install_from_local_file(
             });
         }
 
-        if final_dir.exists() {
+        if tokio::fs::try_exists(&final_dir).await? {
             let backup = temp_entry_path(plugins_root, "backup", &spec.id, None);
             let _ = tokio::fs::rename(&final_dir, &backup).await;
             if let Err(e) = tokio::fs::rename(&staging_dir, &final_dir).await {
@@ -187,9 +195,16 @@ pub(crate) async fn install_from_local_file(
             installed_at_unix: mc_core::os::unix_now_secs(),
         };
 
-        let mut reg = registry::load_registry(registry_file);
-        reg.installed.insert(spec.id.clone(), record.clone());
-        registry::save_registry(registry_file, &reg)?;
+        let reg_path = registry_file.to_path_buf();
+        let plugin_id = spec.id.clone();
+        let record_for_reg = record.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut reg = registry::load_registry(&reg_path);
+            reg.installed.insert(plugin_id, record_for_reg);
+            registry::save_registry(&reg_path, &reg)
+        })
+        .await
+        .map_err(|e| PluginError::Io(std::io::Error::other(e.to_string())))??;
         Ok(record)
     }
     .await;

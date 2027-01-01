@@ -3,10 +3,28 @@
 
 use mc_core::{ConversionTask, HwAccelKind, VideoCodec};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+const MAX_CONCURRENT_HW_PROBES: usize = 4;
+
+const HW_PROBE_CANDIDATES: [(&str, &str); 9] = [
+    ("h264", "h264_nvenc"),
+    ("h264", "h264_qsv"),
+    ("h264", "h264_amf"),
+    ("hevc", "hevc_nvenc"),
+    ("hevc", "hevc_qsv"),
+    ("hevc", "hevc_amf"),
+    ("av1", "av1_nvenc"),
+    ("av1", "av1_qsv"),
+    ("av1", "av1_amf"),
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwareCaps {
@@ -86,27 +104,110 @@ impl HardwareCaps {
     }
 }
 
+/// Returns `true` when the task can benefit from hardware encoder capability probing.
+/// Returns `false` for software-only tasks or codecs without hardware encoders.
+pub fn task_needs_hw_caps(task: &ConversionTask) -> bool {
+    task.output.hw_accel != HwAccelKind::Software
+        && matches!(
+            task.output.video_codec,
+            VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Av1
+        )
+}
+
+fn parse_compiled_video_encoders(stdout: &str) -> Option<HashSet<String>> {
+    let mut encoders = HashSet::new();
+    let mut saw_separator = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed == "------" {
+            saw_separator = true;
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(flags) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if flags.len() == 6 && flags.starts_with('V') && !name.starts_with('=') {
+            encoders.insert(name.to_string());
+        }
+    }
+    if encoders.is_empty() && !saw_separator {
+        None
+    } else {
+        Some(encoders)
+    }
+}
+
+/// Query compiled video encoders via `ffmpeg -hide_banner -encoders` with timeout.
+/// Returns `None` on failure, timeout, or unrecognized output so callers fall back
+/// to probing all candidate encoders.
+async fn list_compiled_encoders(ffmpeg: &str, timeout: Duration) -> Option<HashSet<String>> {
+    let fut = Command::new(ffmpeg)
+        .kill_on_drop(true)
+        .args(["-hide_banner", "-encoders"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_compiled_video_encoders(&stdout)
+        }
+        _ => None,
+    }
+}
+
 /// Probe hardware encoders using isolated 1-frame null encodes with timeout,
 /// replacing UniConverter's `cmdCheckATI.exe` / `cmdCheckHEVC.exe` crash guards.
 pub async fn probe_hardware_caps(ffmpeg: &str, per_probe_timeout: Duration) -> HardwareCaps {
+    let compiled = list_compiled_encoders(ffmpeg, per_probe_timeout).await;
+    let candidates: Vec<(usize, &'static str)> = HW_PROBE_CANDIDATES
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, encoder))| {
+            compiled
+                .as_ref()
+                .is_none_or(|available| available.contains(*encoder))
+        })
+        .map(|(idx, (_, encoder))| (idx, *encoder))
+        .collect();
+
+    if candidates.is_empty() {
+        return HardwareCaps::default();
+    }
+
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HW_PROBES));
+    let mut join_set = JoinSet::new();
+
+    for (idx, encoder) in candidates {
+        let sem = Arc::clone(&semaphore);
+        let ffmpeg_bin = ffmpeg.to_string();
+        join_set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (idx, false);
+            };
+            let ok = probe_single_encoder(&ffmpeg_bin, encoder, per_probe_timeout).await;
+            (idx, ok)
+        });
+    }
+
+    let mut results = [false; HW_PROBE_CANDIDATES.len()];
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((idx, ok)) = res {
+            results[idx] = ok;
+        }
+    }
+
     let mut caps = HardwareCaps::default();
-    let checks: [(&str, &str); 9] = [
-        ("h264", "h264_nvenc"),
-        ("h264", "h264_qsv"),
-        ("h264", "h264_amf"),
-        ("hevc", "hevc_nvenc"),
-        ("hevc", "hevc_qsv"),
-        ("hevc", "hevc_amf"),
-        ("av1", "av1_nvenc"),
-        ("av1", "av1_qsv"),
-        ("av1", "av1_amf"),
-    ];
-    for (family, encoder) in checks {
-        if probe_single_encoder(ffmpeg, encoder, per_probe_timeout).await {
-            match family {
-                "h264" => caps.h264.push(encoder.to_string()),
-                "hevc" => caps.hevc.push(encoder.to_string()),
-                "av1" => caps.av1.push(encoder.to_string()),
+    for (idx, (family, encoder)) in HW_PROBE_CANDIDATES.iter().enumerate() {
+        if results[idx] {
+            match *family {
+                "h264" => caps.h264.push((*encoder).to_string()),
+                "hevc" => caps.hevc.push((*encoder).to_string()),
+                "av1" => caps.av1.push((*encoder).to_string()),
                 _ => {}
             }
         }
@@ -117,6 +218,7 @@ pub async fn probe_hardware_caps(ffmpeg: &str, per_probe_timeout: Duration) -> H
 /// Read the first line of `ffmpeg -version` with timeout.
 pub async fn probe_ffmpeg_version(ffmpeg: &str, timeout: Duration) -> Option<String> {
     let fut = Command::new(ffmpeg)
+        .kill_on_drop(true)
         .arg("-version")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -131,19 +233,20 @@ pub async fn probe_ffmpeg_version(ffmpeg: &str, timeout: Duration) -> Option<Str
     }
 }
 
-/// Load cached `HardwareCaps` from `cache_path` when the stored FFmpeg version
-/// string matches the current binary; otherwise re-probe and update the cache.
-pub async fn load_or_probe_hw_caps(
+async fn load_or_probe_hw_caps_impl(
     ffmpeg: &str,
     cache_path: &Path,
     timeout: Duration,
+    force_refresh: bool,
 ) -> HardwareCaps {
     let current_version = probe_ffmpeg_version(ffmpeg, timeout).await;
-    if let Some(ref ver) = current_version {
-        if let Ok(bytes) = tokio::fs::read(cache_path).await {
-            if let Ok(cached) = serde_json::from_slice::<CachedHardwareCaps>(&bytes) {
-                if cached.ffmpeg_version == *ver {
-                    return cached.caps;
+    if !force_refresh {
+        if let Some(ref ver) = current_version {
+            if let Ok(bytes) = tokio::fs::read(cache_path).await {
+                if let Ok(cached) = serde_json::from_slice::<CachedHardwareCaps>(&bytes) {
+                    if cached.ffmpeg_version == *ver {
+                        return cached.caps;
+                    }
                 }
             }
         }
@@ -165,8 +268,29 @@ pub async fn load_or_probe_hw_caps(
     caps
 }
 
+/// Load cached `HardwareCaps` from `cache_path` when the stored FFmpeg version
+/// string matches the current binary; otherwise re-probe and update the cache.
+pub async fn load_or_probe_hw_caps(
+    ffmpeg: &str,
+    cache_path: &Path,
+    timeout: Duration,
+) -> HardwareCaps {
+    load_or_probe_hw_caps_impl(ffmpeg, cache_path, timeout, false).await
+}
+
+/// Force a live hardware encoder probe and overwrite `cache_path` when the
+/// current FFmpeg version can be read.
+pub async fn probe_and_cache_hw_caps(
+    ffmpeg: &str,
+    cache_path: &Path,
+    timeout: Duration,
+) -> HardwareCaps {
+    load_or_probe_hw_caps_impl(ffmpeg, cache_path, timeout, true).await
+}
+
 async fn probe_single_encoder(ffmpeg: &str, encoder: &str, timeout: Duration) -> bool {
     let fut = Command::new(ffmpeg)
+        .kill_on_drop(true)
         .args([
             "-v",
             "error",
@@ -379,5 +503,218 @@ mod tests {
         assert!(got.h264.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_needs_hw_caps_covers_all_codecs_and_hw_accel_kinds() {
+        let codecs = [
+            (VideoCodec::H264, true),
+            (VideoCodec::Hevc, true),
+            (VideoCodec::Av1, true),
+            (VideoCodec::Vp9, false),
+            (VideoCodec::ProRes, false),
+            (VideoCodec::Copy, false),
+            (VideoCodec::None, false),
+        ];
+        let accels = [
+            (HwAccelKind::Auto, true),
+            (HwAccelKind::Nvenc, true),
+            (HwAccelKind::Qsv, true),
+            (HwAccelKind::Amf, true),
+            (HwAccelKind::Software, false),
+        ];
+        for (codec, codec_eligible) in codecs {
+            for (accel, accel_eligible) in accels {
+                let mut task = dummy_task();
+                task.output.video_codec = codec;
+                task.output.hw_accel = accel;
+                assert_eq!(
+                    task_needs_hw_caps(&task),
+                    codec_eligible && accel_eligible,
+                    "codec={codec:?}, accel={accel:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_compiled_video_encoders_handles_ffmpeg_output_and_fallback() {
+        let sample = "\
+Encoders:
+ V..... = Video
+ A..... = Audio
+ ------
+ V....D libx264              libx264 H.264
+ V....D h264_nvenc           NVIDIA NVENC H.264 encoder
+ V..... hevc_qsv             HEVC (Intel Quick Sync Video)
+ A....D aac                  AAC
+";
+        let set = parse_compiled_video_encoders(sample).expect("should parse video encoders");
+        assert!(set.contains("libx264"));
+        assert!(set.contains("h264_nvenc"));
+        assert!(set.contains("hevc_qsv"));
+        assert!(!set.contains("aac"));
+        assert!(!set.contains("="));
+
+        assert!(parse_compiled_video_encoders("").is_none());
+        assert!(parse_compiled_video_encoders("not an encoder list").is_none());
+
+        let empty_with_sep = "Encoders:\n ------\n A....D aac\n";
+        let empty_set = parse_compiled_video_encoders(empty_with_sep).expect("separator present");
+        assert!(empty_set.is_empty());
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parallel_probe_is_faster_than_sequential_and_preserves_vendor_order() {
+        let dir = tempfile::tempdir().unwrap();
+        // Stub sleeps 50ms per invocation; -encoders fails so all 9 candidates are probed
+        // concurrently (bounded by 4). Reverse delays ensure amf finishes before nvenc.
+        let stub = write_exec_script(
+            dir.path(),
+            "fake-ffmpeg-order.sh",
+            r#"
+case "$*" in
+  *"-encoders"*) exit 1 ;;
+  *"_nvenc"*) sleep 0.06; exit 0 ;;
+  *"_qsv"*)   sleep 0.04; exit 0 ;;
+  *"_amf"*)   sleep 0.02; exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+
+        let started = std::time::Instant::now();
+        let caps = probe_hardware_caps(stub.to_str().unwrap(), Duration::from_secs(2)).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(caps.h264, vec!["h264_nvenc", "h264_qsv", "h264_amf"]);
+        assert_eq!(caps.hevc, vec!["hevc_nvenc", "hevc_qsv", "hevc_amf"]);
+        assert_eq!(caps.av1, vec!["av1_nvenc", "av1_qsv", "av1_amf"]);
+        // Sequential would take >= 360ms; bounded parallel (limit 4) should finish well under 300ms.
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "expected parallel probe under 300ms, got {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prefilter_skips_uncompiled_encoders_and_cache_avoids_reprobing() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("calls.log");
+        let stub = write_exec_script(
+            dir.path(),
+            "fake-ffmpeg-prefilter.sh",
+            &format!(
+                r#"
+echo "$@" >> "{}"
+case "$*" in
+  *"-version"*) echo "ffmpeg version 7.0-test"; exit 0 ;;
+  *"-encoders"*)
+    echo "Encoders:"
+    echo " V..... = Video"
+    echo " ------"
+    echo " V....D h264_qsv Intel QSV"
+    echo " V....D av1_nvenc NVIDIA AV1"
+    exit 0 ;;
+  *"h264_qsv"*|*"av1_nvenc"*) exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+                log_file.display()
+            ),
+        );
+
+        let cache = dir.path().join("hw-probe.json");
+        let caps =
+            load_or_probe_hw_caps(stub.to_str().unwrap(), &cache, Duration::from_secs(2)).await;
+        assert_eq!(caps.h264, vec!["h264_qsv"]);
+        assert!(caps.hevc.is_empty());
+        assert_eq!(caps.av1, vec!["av1_nvenc"]);
+
+        let calls = std::fs::read_to_string(&log_file).unwrap();
+        // 1 version + 1 encoders + 2 compiled candidates = 4 calls total (not 9 candidates!)
+        assert_eq!(calls.lines().count(), 4, "calls:\n{calls}");
+
+        // Warm cache hit should only run -version (1 additional call, 0 encoder probes).
+        let cached =
+            load_or_probe_hw_caps(stub.to_str().unwrap(), &cache, Duration::from_secs(2)).await;
+        assert_eq!(cached, caps);
+        let calls_after_warm = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            calls_after_warm.lines().count(),
+            5,
+            "calls:\n{calls_after_warm}"
+        );
+
+        // Force refresh bypasses cache read and re-probes + updates cache.
+        let refreshed =
+            probe_and_cache_hw_caps(stub.to_str().unwrap(), &cache, Duration::from_secs(2)).await;
+        assert_eq!(refreshed, caps);
+        let calls_after_refresh = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(
+            calls_after_refresh.lines().count(),
+            9,
+            "calls:\n{calls_after_refresh}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_probe_terminates_child_process_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let stub = write_exec_script(
+            dir.path(),
+            "fake-ffmpeg-hang.sh",
+            &format!(
+                r#"
+case "$*" in
+  *"-encoders"*)
+    echo " ------"
+    echo " V....D h264_nvenc NVIDIA"
+    exit 0 ;;
+  *)
+    echo $$ > "{}"
+    exec sleep 30 ;;
+esac
+"#,
+                pid_file.display()
+            ),
+        );
+
+        let caps = probe_hardware_caps(stub.to_str().unwrap(), Duration::from_millis(120)).await;
+        assert!(caps.h264.is_empty());
+
+        // Give OS a brief moment to reap the killed child process.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+            let pid = pid_str.trim();
+            if !pid.is_empty() {
+                let alive = std::process::Command::new("kill")
+                    .args(["-0", pid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                assert!(
+                    !alive,
+                    "timed-out probe child pid {pid} should be terminated"
+                );
+            }
+        }
     }
 }

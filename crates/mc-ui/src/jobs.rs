@@ -8,9 +8,18 @@ use uuid::Uuid;
 
 impl AppState {
     pub fn probe_tools(&mut self, worker: &WorkerBridge) {
+        self.probe_tools_inner(worker, false);
+    }
+    pub fn refresh_tools(&mut self, worker: &WorkerBridge) {
+        self.probe_tools_inner(worker, true);
+    }
+    fn probe_tools_inner(&mut self, worker: &WorkerBridge, force_refresh: bool) {
         let request = Uuid::new_v4();
         self.settings.request = Some(request);
-        worker.send(WorkerCommand::ProbeTools(request));
+        worker.send(WorkerCommand::ProbeTools {
+            request,
+            force_refresh,
+        });
     }
     pub fn refresh_plugins(&mut self, worker: &WorkerBridge) {
         let request = Uuid::new_v4();

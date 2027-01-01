@@ -31,8 +31,8 @@ pub use filters::{
     AudioFxOptions, DrawTextSpec,
 };
 pub use hw_caps::{
-    load_or_probe_hw_caps, probe_ffmpeg_version, probe_hardware_caps, select_hwaccel_decode,
-    task_requires_cpu_filters, HardwareCaps,
+    load_or_probe_hw_caps, probe_and_cache_hw_caps, probe_ffmpeg_version, probe_hardware_caps,
+    select_hwaccel_decode, task_needs_hw_caps, task_requires_cpu_filters, HardwareCaps,
 };
 pub use probe::{parse_ffprobe_json, probe_media};
 pub use progress::ProgressParser;

@@ -86,21 +86,10 @@ pub fn build_two_pass_args(
     args
 }
 
-fn cleanup_passlogs(passlog_prefix: &Path) {
-    let Some(parent) = passlog_prefix.parent() else {
-        return;
-    };
-    let Some(prefix_name) = passlog_prefix.file_name().and_then(|n| n.to_str()) else {
-        return;
-    };
-    if let Ok(entries) = std::fs::read_dir(parent) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if s.starts_with(prefix_name) && (s.contains(".log") || s.contains(".mbtree")) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
+fn remove_temp_dir_async(temp_dir: tempfile::TempDir) -> impl std::future::Future<Output = ()> {
+    let path = temp_dir.keep();
+    async move {
+        let _ = tokio::fs::remove_dir_all(&path).await;
     }
 }
 
@@ -207,8 +196,12 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
     mut on_progress: F,
 ) -> Result<(), FfmpegError> {
     validate_task_args(task)?;
-    let passlog_prefix: PathBuf =
-        std::env::temp_dir().join(format!("mc-2pass-{}-{}", task.id, Uuid::new_v4()));
+    let prefix = format!("mc-2pass-{}-", task.id);
+    let temp_dir =
+        tokio::task::spawn_blocking(move || tempfile::Builder::new().prefix(&prefix).tempdir())
+            .await
+            .map_err(std::io::Error::other)??;
+    let passlog_prefix: PathBuf = temp_dir.path().join("passlog");
 
     let pass1_args = build_two_pass_args(task, caps, target_bitrate_kbps, 1, &passlog_prefix);
     let pass1_res = run_pass(
@@ -225,7 +218,7 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
     .await;
 
     if let Err(err) = pass1_res {
-        cleanup_passlogs(&passlog_prefix);
+        remove_temp_dir_async(temp_dir).await;
         return Err(err);
     }
 
@@ -243,7 +236,7 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
     )
     .await;
 
-    cleanup_passlogs(&passlog_prefix);
+    remove_temp_dir_async(temp_dir).await;
     pass2_res
 }
 
@@ -337,5 +330,97 @@ mod tests {
         assert!(p2.windows(2).any(|w| w == ["-pass", "2"]));
         assert!(p2.windows(2).any(|w| w == ["-c:a", "aac"]));
         assert_eq!(p2.last().map(String::as_str), Some("file:out.mp4"));
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_pass_isolates_and_cleans_temp_dir_on_error_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorded_passlog = dir.path().join("passlog_path.txt");
+
+        // Create an unrelated file in std::env::temp_dir() to ensure it is untouched.
+        let task = sample_task();
+        let unrelated = std::env::temp_dir().join(format!("mc-2pass-{}-unrelated.log", task.id));
+        std::fs::write(&unrelated, b"keep-me").unwrap();
+
+        // Stub records the -passlogfile argument, writes fake passlog files next to it, then fails.
+        let fail_stub = write_exec_script(
+            dir.path(),
+            "fake-ffmpeg-2pass-fail.sh",
+            &format!(
+                r#"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-passlogfile" ]; then
+    echo "$arg" > "{}"
+    touch "${{arg}}-0.log" "${{arg}}-0.log.mbtree"
+  fi
+  prev="$arg"
+done
+exit 1
+"#,
+                recorded_passlog.display()
+            ),
+        );
+
+        let (_tx, rx) = watch::channel(false);
+        let res = run_two_pass_cancellable(
+            fail_stub.to_str().unwrap(),
+            &task,
+            &HardwareCaps::default(),
+            1500,
+            rx,
+            |_| {},
+        )
+        .await;
+        assert!(matches!(res, Err(FfmpegError::EncodeFailed { .. })));
+
+        let passlog_path =
+            PathBuf::from(std::fs::read_to_string(&recorded_passlog).unwrap().trim());
+        let passlog_dir = passlog_path.parent().unwrap();
+        assert!(
+            passlog_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("mc-2pass-{}-", task.id)),
+            "expected isolated mc-2pass temp dir, got {}",
+            passlog_dir.display()
+        );
+        assert!(
+            !passlog_dir.exists(),
+            "isolated passlog directory should be removed after error"
+        );
+        assert!(
+            unrelated.exists(),
+            "unrelated file in shared temp_dir should remain untouched"
+        );
+
+        // Pre-cancelled run should also clean up its isolated temp dir immediately.
+        let (cancel_tx, cancel_rx) = watch::channel(true);
+        let _ = cancel_tx;
+        let res = run_two_pass_cancellable(
+            fail_stub.to_str().unwrap(),
+            &task,
+            &HardwareCaps::default(),
+            1500,
+            cancel_rx,
+            |_| {},
+        )
+        .await;
+        assert!(matches!(res, Err(FfmpegError::Cancelled)));
+
+        let _ = std::fs::remove_file(&unrelated);
     }
 }
