@@ -178,26 +178,30 @@ pub(super) fn render(
             .labelled_by(caption.id),
             label,
         );
+        if !inactive {
+            ui.colored_label(
+                p.status_warning,
+                l.text(
+                    "批量队列运行期间并发数已锁定",
+                    "Concurrency is locked while the batch queue is running",
+                ),
+            );
+        }
     });
     ui.horizontal(|ui| {
         let label = tr(l, "convert.output_dir");
         let caption = ui.label(label);
         let width = (ui.available_width() - 212.).max(100.);
-        let input = super::text_field(ui, &mut state.settings.output_dir, width, label)
-            .labelled_by(caption.id);
-        let browse = named(
-            ui.button(tr(l, "action.browse")),
-            format!("{} {label}", tr(l, "action.browse")),
+        let input = super::path_picker_controls(
+            ui,
+            l,
+            label,
+            caption.id,
+            &mut state.settings.output_dir,
+            width,
+            super::Picker::Folder,
         );
-        let mut changed = input.changed();
-        if browse.clicked() {
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                state.settings.output_dir = dir.display().to_string();
-                changed = true;
-            }
-            browse.request_focus();
-        }
-        if changed {
+        if input.changed() {
             state.queue.pending_dir = ready > 0;
         }
         let folder = tr(l, "action.open_folder");

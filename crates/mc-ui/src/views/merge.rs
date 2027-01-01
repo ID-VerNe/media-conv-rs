@@ -26,13 +26,13 @@ pub(super) fn render(
         if browse.clicked() {
             if let Some(files) = rfd::FileDialog::new().pick_files() {
                 state.merge.inputs.extend(files);
-                state.queue.last_single.remove(&state.view);
+                state.queue.standalone_last.remove(&state.view);
             }
             browse.request_focus();
         }
         if ui.button(tr(lang, "action.clear_all")).clicked() {
             state.merge.inputs.clear();
-            state.queue.last_single.remove(&state.view);
+            state.queue.standalone_last.remove(&state.view);
         }
     });
 
@@ -112,13 +112,13 @@ pub(super) fn render(
         || remove_idx.is_some()
         || old_output != state.merge.output_path
     {
-        state.queue.last_single.remove(&state.view);
+        state.queue.standalone_last.remove(&state.view);
     }
     super::destination(ui, state, &state.merge.output_path);
     ui.add_space(6.0);
     if ui
         .add_enabled(
-            state.queue.run.is_none()
+            state.queue.standalone_active.is_none()
                 && state.merge.inputs.len() >= 2
                 && !state.merge.output_path.trim().is_empty(),
             accent_button(tr(lang, "action.run"), palette),
@@ -147,5 +147,8 @@ pub(super) fn render(
         task.inputs = state.merge.inputs.clone();
         task.source = TaskSource::Merge;
         state.start_single(worker, task);
+    }
+    if state.queue.standalone_active.is_some() {
+        super::standalone_busy_notice(ui, state, worker, palette);
     }
 }

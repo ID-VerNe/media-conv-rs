@@ -48,10 +48,17 @@ pub enum WorkerCommand {
         config: SchedulerConfig,
         caps: HardwareCaps,
     },
+    RunStandalone {
+        run: Uuid,
+        task: Box<ConversionTask>,
+        config: SchedulerConfig,
+        caps: HardwareCaps,
+    },
     PauseAll,
     ResumeAll,
     CancelAll,
     CancelTask(Uuid),
+    CancelStandalone(Uuid),
     ProbeStreams {
         request: Uuid,
         input: PathBuf,
@@ -109,6 +116,8 @@ pub type Published = Result<Option<PathBuf>, String>;
 pub enum UiEvent {
     Queue(Uuid, QueueEvent),
     BatchEnded(Uuid, Vec<ConversionTask>),
+    Standalone(Uuid, QueueEvent),
+    StandaloneEnded(Uuid, Box<ConversionTask>),
     StreamsProbed {
         request: Uuid,
         result: Result<MediaInfo, String>,
@@ -158,7 +167,11 @@ struct EventSender {
 }
 impl EventSender {
     fn send(&self, event: UiEvent) {
-        let is_progress = matches!(event, UiEvent::Queue(_, QueueEvent::Progress(_)));
+        let is_progress = matches!(
+            event,
+            UiEvent::Queue(_, QueueEvent::Progress(_))
+                | UiEvent::Standalone(_, QueueEvent::Progress(_))
+        );
         if self.tx.send(event).is_ok() {
             if is_progress {
                 self.ctx.request_repaint_after(PROGRESS_REPAINT_INTERVAL);
@@ -223,6 +236,7 @@ fn dispatch(commands: Receiver<WorkerCommand>, events: EventSender) {
         .build()
         .expect("UI worker runtime");
     let mut active: Option<ActiveBatch> = None;
+    let mut active_standalone: Option<ActiveBatch> = None;
     for cmd in commands {
         match cmd {
             RunBatch {
@@ -270,6 +284,51 @@ fn dispatch(commands: Receiver<WorkerCommand>, events: EventSender) {
                     handle,
                 });
             }
+            RunStandalone {
+                run,
+                mut task,
+                mut config,
+                caps,
+            } => {
+                if let Some(slot) = &active_standalone {
+                    if slot.id == run {
+                        continue;
+                    }
+                    if !slot.handle.is_finished()
+                        && rt
+                            .block_on(slot.scheduler.list_tasks())
+                            .iter()
+                            .any(|t| !t.state.is_terminal())
+                    {
+                        task.state = mc_core::TaskState::Failed;
+                        task.last_error = Some("queue busy".into());
+                        events.send(UiEvent::StandaloneEnded(run, task));
+                        continue;
+                    }
+                }
+                if let Some(slot) = active_standalone.take() {
+                    let _ = rt.block_on(slot.handle);
+                }
+                config.max_concurrency = 1;
+                let scheduler = BatchScheduler::new(config, caps);
+                rt.block_on(async {
+                    scheduler.enqueue(*task).await;
+                });
+                let sub = scheduler.subscribe();
+                let handle = rt.spawn(run_standalone(run, scheduler.clone(), sub, events.clone()));
+                active_standalone = Some(ActiveBatch {
+                    id: run,
+                    scheduler,
+                    handle,
+                });
+            }
+            CancelStandalone(run) => {
+                if let Some(slot) = &active_standalone {
+                    if slot.id == run {
+                        rt.block_on(slot.scheduler.cancel_all());
+                    }
+                }
+            }
             PauseAll | ResumeAll | CancelAll | CancelTask(_) => {
                 let Some(batch) = &active else { continue };
                 let scheduler = &batch.scheduler;
@@ -292,6 +351,33 @@ fn dispatch(commands: Receiver<WorkerCommand>, events: EventSender) {
     if let Some(batch) = active {
         rt.block_on(batch.scheduler.cancel_all());
         let _ = rt.block_on(batch.handle);
+    }
+    if let Some(slot) = active_standalone {
+        rt.block_on(slot.scheduler.cancel_all());
+        let _ = rt.block_on(slot.handle);
+    }
+}
+
+async fn run_standalone(
+    run: Uuid,
+    runner: BatchScheduler,
+    mut sub: tokio::sync::broadcast::Receiver<QueueEvent>,
+    tx: EventSender,
+) {
+    let batch = runner.run_all();
+    tokio::pin!(batch);
+    loop {
+        tokio::select! {
+            event = sub.recv() => {
+                if let Ok(event) = event {
+                    tx.send(UiEvent::Standalone(run, event));
+                }
+            }
+            _ = &mut batch => break,
+        }
+    }
+    if let Some(job) = runner.list_tasks().await.into_iter().next() {
+        tx.send(UiEvent::StandaloneEnded(run, Box::new(job)));
     }
 }
 

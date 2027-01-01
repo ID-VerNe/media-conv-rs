@@ -2,11 +2,11 @@
 
 use super::{accent_button, card_frame, path_picker_row};
 use crate::i18n::tr;
-use crate::state::{AppState, CompressMode, StreamProbe};
+use crate::state::{AppState, CompressBlocker, CompressMode, StreamProbe};
 use crate::theme::SemanticPalette;
 use crate::worker::WorkerBridge;
 use eframe::egui::{self, Ui};
-use mc_core::{AudioCodec, ConversionTask, OutputSpec, TaskSource, VideoCodec};
+use mc_core::{ConversionTask, HwAccelKind, TaskSource};
 use std::path::PathBuf;
 
 pub(super) fn render(
@@ -29,7 +29,7 @@ pub(super) fn render(
             super::Picker::Open,
         );
         if previous != state.compress.input_path {
-            state.queue.last_single.remove(&state.view);
+            state.queue.standalone_last.remove(&state.view);
             state.compress.probe = StreamProbe::Idle;
             state.compress.duration_secs = 0.;
             state.compress.output_path.clear();
@@ -48,7 +48,7 @@ pub(super) fn render(
             super::Picker::Save,
         );
         if previous_output != state.compress.output_path {
-            state.queue.last_single.remove(&state.view);
+            state.queue.standalone_last.remove(&state.view);
         }
         let manual = match &state.compress.probe {
             StreamProbe::Loading(_) => {
@@ -122,15 +122,17 @@ pub(super) fn render(
                 );
             }
             CompressMode::TargetBitrate => {
-                super::named(
-                    ui.add(
-                        egui::DragValue::new(&mut state.compress.video_bitrate_kbps)
-                            .range(100..=50_000)
-                            .suffix(" kbps"),
-                    ),
-                    tr(lang, "compress.bitrate"),
-                );
-                ui.label(tr(lang, "compress.bitrate"));
+                ui.horizontal(|ui| {
+                    ui.label(tr(lang, "compress.bitrate"));
+                    super::named(
+                        ui.add(
+                            egui::DragValue::new(&mut state.compress.video_bitrate_kbps)
+                                .range(100..=50_000)
+                                .suffix(" kbps"),
+                        ),
+                        tr(lang, "compress.bitrate"),
+                    );
+                });
             }
             CompressMode::TargetSizeMb => {
                 ui.horizontal(|ui| {
@@ -165,99 +167,84 @@ pub(super) fn render(
 
         let crf = state.compress.mode == CompressMode::Crf;
         if crf {
-            state.compress.two_pass = false;
             ui.label(lang.text(
                 "大小取决于内容。恒定质量只使用单遍编码。",
                 "Size depends on the content. CRF uses one pass.",
             ));
         }
-        ui.add_enabled(
+        let mut two_pass_display = !crf && state.compress.two_pass;
+        let two_pass_resp = ui.add_enabled(
             !crf,
-            egui::Checkbox::new(&mut state.compress.two_pass, tr(lang, "compress.two_pass")),
+            egui::Checkbox::new(&mut two_pass_display, tr(lang, "compress.two_pass")),
         );
-        let mut ready = matches!(
-            state.compress.probe,
-            StreamProbe::Ready(_) | StreamProbe::Failed(_)
-        );
+        if !crf && two_pass_resp.changed() {
+            state.compress.two_pass = two_pass_display;
+        }
+        if state.settings.hw_accel != HwAccelKind::Software
+            && state.compress.forces_software_encoding()
+        {
+            ui.colored_label(
+                palette.status_warning,
+                lang.text(
+                    "当前压缩设置（恒定质量、两遍编码或 WebM）将使用软件编码。",
+                    "Current compression settings (CRF, two-pass, or WebM) use software encoding.",
+                ),
+            );
+        }
         if !crf && state.compress.duration_secs > 0. {
+            let mut size_ok = true;
             if state.compress.mode == CompressMode::TargetSizeMb {
                 let (min, max) = state.compress.size_bounds();
-                if !(min..=max).contains(&state.compress.target_size_mb) {
-                    ready = false;
-                    ui.colored_label(
-                        palette.status_warning,
-                        format!(
-                            "{}: {:.2}–{:.2} MiB",
-                            lang.text("当前时长支持的目标范围", "Target range for this duration"),
-                            (min * 100.).ceil() / 100.,
-                            (max * 100.).floor() / 100.
-                        ),
-                    );
-                } else {
+                if (min..=max).contains(&state.compress.target_size_mb) {
                     ui.label(format!(
                         "{}: {} kbps",
                         tr(lang, "compress.estimated_br"),
                         state.compress.estimated_bitrate_kbps()
                     ));
+                } else {
+                    size_ok = false;
                 }
             }
-            if ready {
+            if size_ok {
                 ui.label(format!(
                     "{}: {:.2} MiB",
                     tr(lang, "compress.estimated_size"),
                     state.compress.estimated_output_size_mb()
                 ));
             }
-        } else if state.compress.mode == CompressMode::TargetSizeMb {
-            ready = false;
         }
         super::destination(ui, state, &state.compress.output_path);
+
+        let blocker = state
+            .compress
+            .readiness_blocker(state.queue.standalone_active.is_some());
+        if let Some(b) = blocker {
+            if b == CompressBlocker::Busy {
+                super::standalone_busy_notice(ui, state, worker, palette);
+            } else {
+                let color = if b.is_danger(&state.compress) {
+                    palette.status_danger
+                } else {
+                    palette.status_warning
+                };
+                ui.colored_label(color, b.message(&state.compress, lang));
+            }
+        }
 
         ui.add_space(10.0);
         if ui
             .add_enabled(
-                ready && state.queue.run.is_none() && !state.compress.output_path.trim().is_empty(),
+                blocker.is_none(),
                 accent_button(tr(lang, "action.run"), palette),
             )
             .clicked()
         {
             let input = state.compress.input_path.trim().to_string();
             let output = state.compress.output_path.trim().to_string();
-            if !input.is_empty() && !output.is_empty() {
-                let (crf, br) = match state.compress.mode {
-                    CompressMode::Crf => (Some(state.compress.crf), None),
-                    CompressMode::TargetBitrate => (None, Some(state.compress.video_bitrate_kbps)),
-                    CompressMode::TargetSizeMb => {
-                        (None, Some(state.compress.estimated_bitrate_kbps()))
-                    }
-                };
-                let mut task = ConversionTask::new(
-                    PathBuf::from(&input),
-                    PathBuf::from(&output),
-                    OutputSpec {
-                        container: "mp4".into(),
-                        video_codec: VideoCodec::H264,
-                        audio_codec: if state.compress.audio_rate() > 0 {
-                            AudioCodec::Aac
-                        } else {
-                            AudioCodec::None
-                        },
-                        crf,
-                        video_bitrate_kbps: br,
-                        audio_bitrate_kbps: Some(state.compress.audio_bitrate_kbps),
-                        sample_rate_hz: Some(48_000),
-                        channels: Some(2),
-                        fps: None,
-                        pixel_format: Some("yuv420p".into()),
-                        faststart: true,
-                        hw_accel: if crf.is_some() {
-                            mc_core::HwAccelKind::Software
-                        } else {
-                            state.settings.hw_accel
-                        },
-                        encoder_preset: Some("medium".into()),
-                    },
-                );
+            if let Ok(spec) = state.compress.build_output_spec(state.settings.hw_accel) {
+                let br = spec.video_bitrate_kbps;
+                let mut task =
+                    ConversionTask::new(PathBuf::from(&input), PathBuf::from(&output), spec);
                 task.source = TaskSource::Compress;
                 task.two_pass = state.compress.two_pass && br.is_some();
                 if state.compress.duration_secs > 0. {

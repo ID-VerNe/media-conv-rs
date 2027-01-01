@@ -22,7 +22,8 @@ pub use gif::{
     video_to_gif_auto, video_to_gif_ffmpeg, GifOptions,
 };
 pub use image_convert::{
-    build_image_convert_args, convert_image, ImageConvertOptions, OutputImageFormat,
+    build_image_convert_args, convert_image, ImageConvertOptions, ImageResizeMode,
+    OutputImageFormat,
 };
 pub use image_tools::{
     build_dcraw_emu_args, build_svgconverter_args, decode_raw_dcraw_emu, raster_to_svg_converter,

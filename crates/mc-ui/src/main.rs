@@ -1,6 +1,7 @@
 //! `media-conv-gui` — pure-Rust desktop GUI built with `eframe`/`egui` + `rfd`.
 
 mod i18n;
+mod ipc;
 mod jobs;
 mod state;
 mod theme;
@@ -11,64 +12,63 @@ mod worker;
 
 use eframe::egui;
 use state::AppState;
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use theme::ThemeMode;
 use worker::WorkerBridge;
 
 struct MediaConvApp {
     state: AppState,
     worker: WorkerBridge,
+    ipc_rx: Option<Receiver<Vec<PathBuf>>>,
     applied_theme: Option<ThemeMode>,
     closing: bool,
 }
 
 impl MediaConvApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        startup_files: Vec<PathBuf>,
+        ipc_server: Option<ipc::IpcServer>,
+    ) -> Self {
         install_cjk_fallback_fonts(&cc.egui_ctx);
         let mut state = AppState::default();
         state.load_config();
-        let startup_files: Vec<std::path::PathBuf> = std::env::args()
-            .skip(1)
-            .filter(|a| !a.starts_with('-'))
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_file())
-            .collect();
-        if !startup_files.is_empty() {
-            let mut images = Vec::new();
-            let mut media = Vec::new();
-            for f in startup_files {
-                let ext = f.extension().and_then(|e| e.to_str()).unwrap_or_default();
-                if mc_core::shell_menu::is_image_ext(ext) {
-                    images.push(f);
-                } else {
-                    media.push(f);
-                }
-            }
-            if !media.is_empty() {
-                state.add_files(media);
-                state.view = state::AppView::Convert;
-            } else if !images.is_empty() {
-                state.images.inputs = images.into_iter().map(Into::into).collect();
-                state.view = state::AppView::Images;
-            }
-        }
+        state.ingest_external_files(startup_files);
         let palette = state.settings.theme.palette();
         palette.apply(&cc.egui_ctx, state.settings.theme);
 
         let worker = WorkerBridge::spawn(cc.egui_ctx.clone());
         state.probe_tools(&worker);
         state.refresh_settings(&worker);
+        let ipc_rx = ipc_server.map(|srv| srv.start(cc.egui_ctx.clone()));
 
         Self {
             applied_theme: Some(state.settings.theme),
             closing: false,
             state,
             worker,
+            ipc_rx,
         }
     }
 
     fn drain_worker_events(&mut self) {
         for ev in self.worker.drain() {
             self.state.receive(ev);
+        }
+    }
+
+    fn drain_ipc_files(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.ipc_rx else { return };
+        let mut incoming = Vec::new();
+        while let Ok(batch) = rx.try_recv() {
+            incoming.extend(batch.into_iter().filter(|p| p.is_file()));
+        }
+        if !incoming.is_empty() {
+            self.state.ingest_external_files(incoming);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
         }
     }
 
@@ -93,7 +93,10 @@ impl MediaConvApp {
                     }
                 }
                 state::AppView::Merge => {
-                    self.state.queue.last_single.remove(&state::AppView::Merge);
+                    self.state
+                        .queue
+                        .standalone_last
+                        .remove(&state::AppView::Merge);
                     self.state.merge.inputs.extend(dropped);
                 }
                 _ => {
@@ -109,15 +112,18 @@ impl MediaConvApp {
 impl eframe::App for MediaConvApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
+        self.drain_ipc_files(ctx);
         // Keep the runtime alive until cancellation has reaped child processes
         // and released temporary files. Let short, non-queue exports finish.
         let writing = self.state.queue.run.is_some()
+            || self.state.queue.standalone_active.is_some()
             || self.state.images.busy
             || !self.state.exporting.is_empty();
         if writing && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.closing {
                 self.worker.send(worker::WorkerCommand::CancelAll);
+                self.state.cancel_standalone(&self.worker);
                 self.closing = true;
             }
         }
@@ -185,6 +191,19 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let startup_files: Vec<PathBuf> = args
+        .iter()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
+
+    let ipc_server = match ipc::acquire_or_forward(&startup_files) {
+        ipc::InstanceRole::Primary(server) => Some(server),
+        ipc::InstanceRole::Forwarded => return Ok(()),
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 720.0])
@@ -193,9 +212,17 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let mut startup_files = Some(startup_files);
+    let mut ipc_server = ipc_server;
     eframe::run_native(
         "Media Converter",
         options,
-        Box::new(|cc| Ok(Box::new(MediaConvApp::new(cc)))),
+        Box::new(move |cc| {
+            Ok(Box::new(MediaConvApp::new(
+                cc,
+                startup_files.take().unwrap_or_default(),
+                ipc_server.take(),
+            )))
+        }),
     )
 }

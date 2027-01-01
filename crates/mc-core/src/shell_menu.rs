@@ -67,6 +67,44 @@ pub fn registry_key_path(ext: &str) -> String {
     format!(r"HKCU\Software\Classes\SystemFileAssociations\{norm}\shell\{MENU_KEY_NAME}")
 }
 
+/// Validate that `exe_path` is an absolute path to an existing GUI executable
+/// and does not point to the `media-conv` CLI binary.
+pub fn validate_gui_exe_path(exe_path: &Path) -> io::Result<()> {
+    if !exe_path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "GUI executable path must be absolute: {}",
+                exe_path.display()
+            ),
+        ));
+    }
+    if !exe_path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "GUI executable not found: {} (pass --exe with the path to media-conv-gui.exe)",
+                exe_path.display()
+            ),
+        ));
+    }
+    let stem = exe_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if stem == "media-conv" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to register CLI executable `{}`; use `media-conv-gui` instead",
+                exe_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Returns the quoted `"%1"` command string for Windows Explorer.
 pub fn command_for(exe_path: &Path) -> String {
     format!("\"{}\" \"%1\"", exe_path.to_string_lossy())
@@ -80,6 +118,7 @@ fn run_reg(args: &[&str]) -> io::Result<std::process::Output> {
 /// Register the HKCU context menu on all supported image, video, and audio extensions.
 #[cfg(target_os = "windows")]
 pub fn register_context_menu(exe_path: &Path) -> io::Result<usize> {
+    validate_gui_exe_path(exe_path)?;
     let cmd = command_for(exe_path);
     let icon = exe_path.to_string_lossy().into_owned();
     let mut written = 0usize;
@@ -274,5 +313,43 @@ mod tests {
             registry_key_path("MP4"),
             r"HKCU\Software\Classes\SystemFileAssociations\.mp4\shell\MediaConvRs"
         );
+    }
+
+    #[test]
+    fn validate_gui_exe_path_rejects_relative_missing_and_cli_binary() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc-core-shell-menu-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Relative path rejected
+        let rel_err = validate_gui_exe_path(Path::new("media-conv-gui.exe")).unwrap_err();
+        assert_eq!(rel_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Missing file rejected
+        let missing = dir.join("media-conv-gui.exe");
+        let missing_err = validate_gui_exe_path(&missing).unwrap_err();
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+
+        // CLI binary rejected (with and without .exe)
+        let cli_exe = dir.join("media-conv.exe");
+        std::fs::write(&cli_exe, b"cli").unwrap();
+        let cli_err = validate_gui_exe_path(&cli_exe).unwrap_err();
+        assert_eq!(cli_err.kind(), io::ErrorKind::InvalidInput);
+
+        let cli_unix = dir.join("media-conv");
+        std::fs::write(&cli_unix, b"cli").unwrap();
+        let cli_unix_err = validate_gui_exe_path(&cli_unix).unwrap_err();
+        assert_eq!(cli_unix_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Valid GUI binary accepted
+        let gui_exe = dir.join("media-conv-gui.exe");
+        std::fs::write(&gui_exe, b"gui").unwrap();
+        validate_gui_exe_path(&gui_exe).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
