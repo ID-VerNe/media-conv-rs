@@ -8,9 +8,9 @@ use mc_ffmpeg::{
     run_audio_mix, run_silence_remove, HardwareCaps,
 };
 use mc_media_tools::{
-    convert_image, extract_frames, find_tool_in_path, generate_waveform_auto, probe_tools,
-    read_metadata, video_to_gif_auto, write_metadata_ffmpeg, GifOptions, ImageConvertOptions,
-    MediaTags, WaveformOptions,
+    convert_image, embed_cover_art, extract_cover_art, extract_frames, find_tool_in_path,
+    generate_waveform_auto, probe_tools, read_metadata, video_to_gif_auto, write_metadata_ffmpeg,
+    GifOptions, ImageConvertOptions, MediaTagEdits, MediaTags, WaveformOptions,
 };
 use mc_queue::{BatchScheduler, OutputFile, ProtectedPaths, QueueEvent, SchedulerConfig};
 use mc_update::{
@@ -38,7 +38,14 @@ pub enum Export {
         bgm_vol: f64,
     },
     Silence(f64, f64),
-    Metadata(MediaTags),
+    Metadata {
+        edits: MediaTagEdits,
+        strip_all: bool,
+    },
+    ExtractCoverArt,
+    EmbedCoverArt {
+        cover: PathBuf,
+    },
 }
 
 pub enum WorkerCommand {
@@ -658,8 +665,10 @@ pub fn image_target(dir: &Path, path: &Path, ext: &str) -> PathBuf {
 
 async fn export(input: &Path, output: &Path, kind: Export, policy: CollisionPolicy) -> Published {
     let mut sources = vec![input.to_owned()];
-    if let Export::Mix { bgm, .. } = &kind {
-        sources.push(bgm.clone());
+    match &kind {
+        Export::Mix { bgm, .. } => sources.push(bgm.clone()),
+        Export::EmbedCoverArt { cover } => sources.push(cover.clone()),
+        _ => {}
     }
     if let Export::Frames(format, fps) = kind {
         std::fs::create_dir_all(output).map_err(message)?;
@@ -720,7 +729,15 @@ async fn export(input: &Path, output: &Path, kind: Export, policy: CollisionPoli
         Export::Silence(db, duration) => run_silence_remove("ffmpeg", input, path, db, duration)
             .await
             .map_err(message)?,
-        Export::Metadata(tags) => write_metadata_ffmpeg("ffmpeg", input, path, &tags)
+        Export::Metadata { edits, strip_all } => {
+            write_metadata_ffmpeg("ffmpeg", input, path, &edits, strip_all)
+                .await
+                .map_err(message)?
+        }
+        Export::ExtractCoverArt => extract_cover_art("ffmpeg", input, path)
+            .await
+            .map_err(message)?,
+        Export::EmbedCoverArt { cover } => embed_cover_art("ffmpeg", input, &cover, path)
             .await
             .map_err(message)?,
         Export::Frames(..) => unreachable!(),
@@ -894,7 +911,10 @@ mod tests {
                     bgm_vol: 0.5,
                 },
                 "silence.wav" => Export::Silence(-40., 0.5),
-                _ => Export::Metadata(tags.clone()),
+                _ => Export::Metadata {
+                    edits: MediaTagEdits::from_tags(&tags),
+                    strip_all: false,
+                },
             };
             let out = root.join(name);
             fs::write(&out, b"original").unwrap();
@@ -934,9 +954,17 @@ mod tests {
             .is_some());
         assert_eq!(fs::read_dir(&frames).unwrap().count(), 4);
         let before = fs::read(&src).unwrap();
-        assert!(export(&src, &src, Export::Metadata(tags), Overwrite)
-            .await
-            .is_err());
+        assert!(export(
+            &src,
+            &src,
+            Export::Metadata {
+                edits: MediaTagEdits::from_tags(&tags),
+                strip_all: false,
+            },
+            Overwrite,
+        )
+        .await
+        .is_err());
         assert_eq!(fs::read(&src).unwrap(), before);
         assert!(!fs::read_dir(root).unwrap().any(|p| p
             .unwrap()
