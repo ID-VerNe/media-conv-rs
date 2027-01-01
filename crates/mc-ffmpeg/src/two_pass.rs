@@ -45,6 +45,22 @@ pub fn estimate_output_size_bytes(duration_secs: f64, video_kbps: u32, audio_kbp
     (payload_bytes / 0.95).round().max(0.0) as u64
 }
 
+/// Returns `true` for containers whose FFmpeg muxer defaults to constant frame
+/// rate (`cfr`). Because Pass 1 writes to `-f null` (which defaults to `vfr`),
+/// explicitly passing `-fps_mode cfr` on Pass 1 keeps frame duplication/dropping
+/// identical between Pass 1 and Pass 2 (preventing `Incomplete MB-tree stats file`
+/// errors on inputs with negative audio start timestamps).
+fn container_defaults_to_cfr(container: &str) -> bool {
+    matches!(
+        container
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str(),
+        "mp4" | "mov" | "m4v" | "avi" | "flv" | "3gp"
+    )
+}
+
 /// Platform null sink path for FFmpeg first-pass encoding.
 pub fn null_sink() -> &'static str {
     if cfg!(windows) {
@@ -122,6 +138,9 @@ pub(crate) fn build_two_pass_args_with_options(
             && task.edit.watermark.is_none()
         {
             args.extend(["-map".to_string(), "0:V:0?".to_string()]);
+        }
+        if container_defaults_to_cfr(&pass_task.output.container) {
+            args.extend(["-fps_mode".to_string(), "cfr".to_string()]);
         }
         args.extend([
             "-sn".to_string(),
@@ -339,7 +358,15 @@ mod tests {
         assert!(p2.windows(2).any(|w| w == ["-b:v", "1500k"]));
         assert!(p2.windows(2).any(|w| w == ["-pass", "2"]));
         assert!(p2.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(!p2.iter().any(|a| a == "-fps_mode"));
         assert_eq!(p2.last().map(String::as_str), Some("file:out.mp4"));
+
+        assert!(p1.windows(2).any(|w| w == ["-fps_mode", "cfr"]));
+        let mut mkv_task = sample_task();
+        mkv_task.output.container = "mkv".into();
+        mkv_task.output_path = PathBuf::from("out.mkv");
+        let mkv_p1 = build_two_pass_args(&mkv_task, &HardwareCaps::default(), 1500, 1, prefix);
+        assert!(!mkv_p1.iter().any(|a| a == "-fps_mode"));
     }
 
     #[cfg(unix)]
