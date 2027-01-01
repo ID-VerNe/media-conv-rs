@@ -16,6 +16,8 @@ pub enum FfmpegError {
     },
     #[error("ffprobe failed (exit={code:?}): {stderr}")]
     ProbeFailed { code: Option<i32>, stderr: String },
+    #[error("invalid stream selection: {0}")]
+    InvalidStreams(String),
     #[error("ffmpeg failed (exit={code:?}): {stderr}")]
     EncodeFailed { code: Option<i32>, stderr: String },
     #[error("failed to parse ffprobe JSON: {0}")]
@@ -35,9 +37,12 @@ impl FfmpegError {
             FfmpegError::Cancelled => EncodingState::Cancelled,
             FfmpegError::Timeout(_) => EncodingState::Timeout,
             FfmpegError::Io(_) | FfmpegError::Spawn { .. } => EncodingState::IoError,
-            FfmpegError::ProbeFailed { stderr, .. }
-            | FfmpegError::EncodeFailed { stderr, .. } => classify_ffmpeg_error(stderr),
-            FfmpegError::Json(_) => EncodingState::UnsupportedFormat,
+            FfmpegError::ProbeFailed { stderr, .. } | FfmpegError::EncodeFailed { stderr, .. } => {
+                classify_ffmpeg_error(stderr)
+            }
+            FfmpegError::Json(_) | FfmpegError::InvalidStreams(_) => {
+                EncodingState::UnsupportedFormat
+            }
         }
     }
 }

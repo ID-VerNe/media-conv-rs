@@ -8,20 +8,15 @@ use uuid::Uuid;
 
 /// Hardware acceleration preference matching `GraphicAccelerateCheck.AccelerateType`
 /// modernized for FFmpeg (`nvenc` / `qsv` / `amf` / software fallback).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HwAccelKind {
+    #[default]
     Auto,
     Nvenc,
     Qsv,
     Amf,
     Software,
-}
-
-impl Default for HwAccelKind {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 /// Detected video codec family for fallback selection and lossless-copy checks.
@@ -77,6 +72,16 @@ pub struct OutputSpec {
     pub hw_accel: HwAccelKind,
     /// Preset speed hint (e.g. `fast`, `medium`, `slow`).
     pub encoder_preset: Option<String>,
+}
+
+impl OutputSpec {
+    /// These elementary stream and audio file formats accept one audio track.
+    pub fn single_audio_track(&self) -> bool {
+        matches!(
+            self.container.to_ascii_lowercase().as_str(),
+            "mp3" | "flac" | "wav" | "ac3" | "aac"
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,7 +145,8 @@ pub struct ProgressUpdate {
     pub eta_secs: Option<f64>,
 }
 
-/// Explicit stream mapping for multi-track video/audio/subtitle selection.
+/// Absolute ffprobe indices in the first input, in the requested output order.
+/// An entirely empty selection leaves FFmpeg's automatic stream selection intact.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamSelection {
     pub video_index: Option<u32>,
@@ -148,6 +154,14 @@ pub struct StreamSelection {
     pub audio_indices: Vec<u32>,
     #[serde(default)]
     pub subtitle_indices: Vec<u32>,
+}
+
+impl StreamSelection {
+    pub fn is_empty(&self) -> bool {
+        self.video_index.is_none()
+            && self.audio_indices.is_empty()
+            && self.subtitle_indices.is_empty()
+    }
 }
 
 /// Supported target formats for batch image conversion.

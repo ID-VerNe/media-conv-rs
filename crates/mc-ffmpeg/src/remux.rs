@@ -31,7 +31,10 @@ pub fn can_lossless_remux(info: &MediaInfo, target_container: &str) -> RemuxDeci
     let src_is_ts_or_flv = src_fmt.contains("mpegts")
         || src_fmt.contains("flv")
         || src_fmt.contains("aac")
-        || matches!(src_ext.as_deref(), Some("ts" | "m2ts" | "mts" | "flv" | "aac"));
+        || matches!(
+            src_ext.as_deref(),
+            Some("ts" | "m2ts" | "mts" | "flv" | "aac")
+        );
     let src_is_mp4_family = src_fmt.contains("mp4")
         || src_fmt.contains("mov")
         || src_fmt.contains("m4a")
@@ -82,14 +85,24 @@ pub fn can_lossless_remux(info: &MediaInfo, target_container: &str) -> RemuxDeci
             let is_pcm = ac.starts_with("pcm_");
             let ok = match target.as_str() {
                 "mp4" | "m4v" => {
-                    matches!(ac.as_str(), "aac" | "ac3" | "eac3" | "mp3" | "opus" | "flac" | "alac")
-                        || is_pcm
+                    matches!(
+                        ac.as_str(),
+                        "aac" | "ac3" | "eac3" | "mp3" | "opus" | "flac" | "alac"
+                    ) || is_pcm
                 }
                 "mov" => matches!(ac.as_str(), "aac" | "ac3" | "alac" | "mp3") || is_pcm,
                 "mkv" => {
                     matches!(
                         ac.as_str(),
-                        "aac" | "ac3" | "eac3" | "mp3" | "opus" | "flac" | "vorbis" | "alac" | "dts"
+                        "aac"
+                            | "ac3"
+                            | "eac3"
+                            | "mp3"
+                            | "opus"
+                            | "flac"
+                            | "vorbis"
+                            | "alac"
+                            | "dts"
                     ) || is_pcm
                 }
                 "avi" => matches!(ac.as_str(), "mp3" | "ac3") || is_pcm,
@@ -134,7 +147,11 @@ pub fn can_lossless_remux(info: &MediaInfo, target_container: &str) -> RemuxDeci
 
 /// Estimate target video bitrate (kbps) to fit a desired output file size in MiB,
 /// reserving 5% overhead for container muxing (per spec §7.2).
-pub fn estimate_bitrate_for_target_size(duration_secs: f64, target_mb: f64, audio_kbps: u32) -> u32 {
+pub fn estimate_bitrate_for_target_size(
+    duration_secs: f64,
+    target_mb: f64,
+    audio_kbps: u32,
+) -> u32 {
     if !duration_secs.is_finite()
         || duration_secs <= 0.0
         || !target_mb.is_finite()

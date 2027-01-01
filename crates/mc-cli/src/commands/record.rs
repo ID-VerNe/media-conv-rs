@@ -8,8 +8,8 @@ use tokio::process::Command;
 
 pub async fn cmd_record(args: &[String]) -> Result<()> {
     let output = PathBuf::from(require_arg(args, 0, "<output>")?);
-    let duration_secs: u32 = parse_opt(args, "--duration")?
-        .context("missing required --duration <s>")?;
+    let duration_secs: u32 =
+        parse_opt(args, "--duration")?.context("missing required --duration <s>")?;
     if duration_secs == 0 {
         bail!("--duration must be > 0");
     }

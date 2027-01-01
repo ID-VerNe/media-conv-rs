@@ -8,5 +8,7 @@ pub mod catalog;
 pub mod model;
 pub mod validator;
 
-pub use model::{ConstraintIssue, IssueSeverity, Preset, PresetCatalog, PresetCategory, PresetError};
+pub use model::{
+    ConstraintIssue, IssueSeverity, Preset, PresetCatalog, PresetCategory, PresetError,
+};
 pub use validator::validate_preset;

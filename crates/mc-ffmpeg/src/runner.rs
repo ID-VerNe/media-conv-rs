@@ -49,7 +49,12 @@ where
         let p = std::env::temp_dir().join(format!("mc-concat-{}.txt", task.id));
         let mut body = String::new();
         for input in &task.inputs {
-            let escaped = input.to_string_lossy().replace('\'', "'\\''");
+            let path = if input.is_absolute() {
+                input.clone()
+            } else {
+                std::env::current_dir()?.join(input)
+            };
+            let escaped = path.to_string_lossy().replace('\'', "'\\''");
             body.push_str(&format!("file '{escaped}'\n"));
         }
         tokio::fs::write(&p, body).await?;
@@ -59,22 +64,41 @@ where
     };
 
     let args = build_ffmpeg_args(task, caps, force_software, concat_file.as_deref());
-    let mut child = Command::new(ffmpeg)
+    let spawn = Command::new(ffmpeg)
+        .kill_on_drop(true)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|source| FfmpegError::Spawn {
-            program: ffmpeg.to_string(),
-            source,
-        })?;
+        .spawn();
+    let mut child = match spawn {
+        Ok(child) => child,
+        Err(source) => {
+            if let Some(path) = concat_file {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            return Err(FfmpegError::Spawn {
+                program: ffmpeg.to_string(),
+                source,
+            });
+        }
+    };
 
     let mut stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let mut parser = ProgressParser::new(task.id, task.duration_secs);
+    let source_interval = match &task.edit.trim {
+        Some(trim) => trim
+            .end_secs
+            .or(task.duration_secs)
+            .map(|end| end - trim.start_secs),
+        None => task.duration_secs,
+    };
+    let duration = source_interval
+        .map(|d| d / task.edit.speed.unwrap_or(1.))
+        .filter(|d| d.is_finite() && *d > 0.);
+    let mut parser = ProgressParser::new(task.id, duration);
     let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel();
     let stdout_task = tokio::spawn(async move {
         if let Some(out) = stdout {

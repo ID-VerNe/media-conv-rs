@@ -2,15 +2,18 @@
 
 use crate::i18n::Lang;
 use crate::theme::ThemeMode;
+use crate::worker::Published;
 use mc_core::{
-    CollisionPolicy, ConversionTask, CropSpec, EditSpec, HwAccelKind, PostQueueAction, RotateMode,
-    ScaleSpec, SubtitleSpec, TaskSource, TaskState, TrimSpec, WatermarkSpec,
+    AudioCodec, CollisionPolicy, ConversionTask, CropSpec, EditSpec, HwAccelKind, MediaInfo,
+    OutputSpec, PostQueueAction, RotateMode, ScaleSpec, StreamSelection, SubtitleSpec, TaskSource,
+    TaskState, TrimSpec, VideoCodec, WatermarkSpec,
 };
 use mc_ffmpeg::HardwareCaps;
 use mc_media_tools::{GifOptions, MediaTags, OutputImageFormat, WaveformOptions};
-use mc_presets::{PresetCatalog, PresetCategory};
+use mc_presets::{Preset, PresetCatalog, PresetCategory};
 use mc_update::{StoragePaths, TransactionalFileSaver};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,6 +57,74 @@ impl AppView {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+pub enum StreamProbe {
+    #[default]
+    Idle,
+    Loading(Uuid),
+    Ready(MediaInfo),
+    Failed(String),
+}
+
+pub fn adapt_tracks(streams: &mut StreamSelection, strip_audio: &mut bool, output: &OutputSpec) {
+    if output.video_codec == VideoCodec::None {
+        streams.video_index = None;
+        streams.subtitle_indices.clear();
+        *strip_audio = false;
+    }
+    if output.audio_codec == AudioCodec::None || *strip_audio {
+        streams.audio_indices.clear();
+    } else if output.single_audio_track() {
+        streams.audio_indices.truncate(1);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SavedTracks {
+    pub original: StreamSelection,
+    strip_audio: bool,
+    single_audio: bool,
+}
+
+fn switch_tracks(
+    saved: &mut Option<SavedTracks>,
+    streams: &mut StreamSelection,
+    strip: &mut bool,
+    output: &OutputSpec,
+) {
+    let limited = output.video_codec == VideoCodec::None
+        || output.single_audio_track()
+        || output.audio_codec == AudioCodec::None;
+    if !limited {
+        if let Some(previous) = saved.take() {
+            *streams = previous.original;
+            *strip = previous.strip_audio;
+        }
+    } else if let Some(previous) = saved {
+        // Quick Edit runs on every frame. Restore the full audio order only
+        // when leaving a single-track format, never while the user is editing.
+        if previous.single_audio && !output.single_audio_track() {
+            streams
+                .audio_indices
+                .clone_from(&previous.original.audio_indices);
+        }
+        previous.single_audio = output.single_audio_track();
+    } else {
+        let original = streams.clone();
+        let strip_audio = *strip;
+        adapt_tracks(streams, strip, output);
+        if original != *streams || strip_audio != *strip {
+            *saved = Some(SavedTracks {
+                original,
+                strip_audio,
+                single_audio: output.single_audio_track(),
+            });
+        }
+        return;
+    }
+    adapt_tracks(streams, strip, output);
+}
+
 #[derive(Debug, Clone)]
 pub struct UiTaskItem {
     pub id: Uuid,
@@ -66,27 +137,34 @@ pub struct UiTaskItem {
     pub eta_secs: Option<f64>,
     pub error: Option<String>,
     pub edit: EditSpec,
+    pub stream_probe: StreamProbe,
     pub source: TaskSource,
+    pub standalone: Option<ConversionTask>,
+    pub saved_tracks: Option<SavedTracks>,
+    pub crop_to_fill: bool,
 }
 
 impl UiTaskItem {
-    pub fn display_name(&self) -> String {
-        if self.inputs.len() > 1 {
-            format!("{} files -> {}", self.inputs.len(), self.output_name())
-        } else {
-            self.inputs
-                .first()
-                .and_then(|p| p.file_name())
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "unnamed".into())
-        }
+    pub fn can_edit(&self) -> bool {
+        self.standalone.is_none()
+            && matches!(
+                self.state,
+                TaskState::Idle | TaskState::Failed | TaskState::Cancelled | TaskState::Skipped
+            )
     }
 
-    pub fn output_name(&self) -> String {
-        self.output_path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "output".into())
+    pub fn set_preset(&mut self, preset: &Preset) {
+        if !self.can_edit() {
+            return;
+        }
+        self.preset_id = preset.id.clone();
+        self.output_path.set_extension(&preset.output.container);
+        switch_tracks(
+            &mut self.saved_tracks,
+            &mut self.edit.streams,
+            &mut self.edit.strip_audio,
+            &preset.output,
+        );
     }
 }
 
@@ -99,6 +177,7 @@ pub enum CompressMode {
 
 #[derive(Debug, Clone)]
 pub struct CompressState {
+    pub probe: StreamProbe,
     pub input_path: String,
     pub output_path: String,
     pub mode: CompressMode,
@@ -119,7 +198,8 @@ impl Default for CompressState {
             crf: 26,
             video_bitrate_kbps: 2500,
             target_size_mb: 25.0,
-            duration_secs: 60.0,
+            duration_secs: 0.0,
+            probe: StreamProbe::Idle,
             audio_bitrate_kbps: 128,
             two_pass: false,
         }
@@ -127,11 +207,26 @@ impl Default for CompressState {
 }
 
 impl CompressState {
+    pub fn size_bounds(&self) -> (f64, f64) {
+        let mib = |kbps| {
+            mc_ffmpeg::estimate_output_size_bytes(self.duration_secs, kbps, self.audio_rate())
+                as f64
+                / 1048576.
+        };
+        (mib(100), mib(50_000))
+    }
+    pub fn audio_rate(&self) -> u32 {
+        if matches!(&self.probe,StreamProbe::Ready(i) if i.audio_streams.is_empty()) {
+            0
+        } else {
+            self.audio_bitrate_kbps
+        }
+    }
     pub fn estimated_bitrate_kbps(&self) -> u32 {
         mc_ffmpeg::estimate_bitrate_for_target_size(
             self.duration_secs,
             self.target_size_mb,
-            self.audio_bitrate_kbps,
+            self.audio_rate(),
         )
     }
 
@@ -139,12 +234,12 @@ impl CompressState {
         let video_kbps = match self.mode {
             CompressMode::TargetSizeMb => self.estimated_bitrate_kbps(),
             CompressMode::TargetBitrate => self.video_bitrate_kbps,
-            CompressMode::Crf => self.video_bitrate_kbps,
+            CompressMode::Crf => return 0.,
         };
         let bytes = mc_ffmpeg::estimate_output_size_bytes(
             self.duration_secs,
             video_kbps,
-            self.audio_bitrate_kbps,
+            self.audio_rate(),
         );
         bytes as f64 / (1024.0 * 1024.0)
     }
@@ -158,6 +253,11 @@ pub struct MergeState {
 
 #[derive(Debug, Clone)]
 pub struct QuickEditState {
+    pub origin: Option<Uuid>,
+    pub source_info: StreamProbe,
+    pub saved_tracks: Option<SavedTracks>,
+    pub crop_to_fill: bool,
+    pub changed_source: bool,
     pub input_path: String,
     pub output_path: String,
     pub trim_start: String,
@@ -173,13 +273,18 @@ pub struct QuickEditState {
     pub strip_audio: bool,
     pub watermark_path: String,
     pub thumb_timestamp: String,
-    pub audio_stream_idx: String,
-    pub sub_stream_idx: String,
+    pub streams: StreamSelection,
+    pub stream_probe: StreamProbe,
 }
 
 impl Default for QuickEditState {
     fn default() -> Self {
         Self {
+            origin: None,
+            source_info: StreamProbe::Idle,
+            saved_tracks: None,
+            crop_to_fill: false,
+            changed_source: false,
             input_path: String::new(),
             output_path: String::new(),
             trim_start: "0".into(),
@@ -195,16 +300,117 @@ impl Default for QuickEditState {
             strip_audio: false,
             watermark_path: String::new(),
             thumb_timestamp: "1.0".into(),
-            audio_stream_idx: String::new(),
-            sub_stream_idx: String::new(),
+            streams: StreamSelection::default(),
+            stream_probe: StreamProbe::Idle,
         }
     }
 }
 
 impl QuickEditState {
-    pub fn to_edit_spec(&self) -> EditSpec {
-        let start = self.trim_start.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
-        let end = self.trim_end.trim().parse::<f64>().ok();
+    /// Quick Edit uses H.264/AAC by default. Audio files and WebM need their
+    /// own encoders, including when opened from a queue item with that preset.
+    pub fn prepare_output(&mut self, catalog: &PresetCatalog, hw_accel: HwAccelKind) -> OutputSpec {
+        let container = Path::new(self.output_path.trim())
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mp4")
+            .to_ascii_lowercase();
+        let output = if let Some(preset) = catalog.presets.iter().find(|p| {
+            p.output.container == container
+                && (p.category == PresetCategory::Audio || p.id == "webm-vp9")
+        }) {
+            preset.output.clone()
+        } else {
+            OutputSpec {
+                container,
+                video_codec: VideoCodec::H264,
+                audio_codec: AudioCodec::Aac,
+                crf: Some(22),
+                video_bitrate_kbps: None,
+                audio_bitrate_kbps: Some(192),
+                sample_rate_hz: Some(48_000),
+                channels: Some(2),
+                fps: None,
+                pixel_format: Some("yuv420p".into()),
+                faststart: true,
+                hw_accel,
+                encoder_preset: Some("medium".into()),
+            }
+        };
+        switch_tracks(
+            &mut self.saved_tracks,
+            &mut self.streams,
+            &mut self.strip_audio,
+            &output,
+        );
+        output
+    }
+
+    pub fn change_source(&mut self) {
+        let changed = self.origin.is_some()
+            || !self.output_path.is_empty()
+            || !self.subtitle_path.is_empty()
+            || !self.watermark_path.is_empty()
+            || self.changed_source;
+        let input_path = std::mem::take(&mut self.input_path);
+        *self = Self {
+            input_path,
+            changed_source: changed,
+            ..Self::default()
+        };
+    }
+
+    pub fn validate(
+        &self,
+        video: bool,
+        l: Lang,
+    ) -> Result<(EditSpec, Option<f64>), (&'static str, &'static str)> {
+        let info = match &self.source_info {
+            StreamProbe::Ready(info) => info,
+            _ => {
+                return Err((
+                    "input",
+                    l.text("请选择可读取的源文件。", "Choose a readable source file."),
+                ))
+            }
+        };
+        let seconds = |s: &str, field| {
+            if s.trim().is_empty() {
+                return Ok(None);
+            }
+            s.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.)
+                .map(Some)
+                .ok_or((
+                    field,
+                    l.text(
+                        "请输入非负秒数，或留空。",
+                        "Enter a non-negative time in seconds or leave blank.",
+                    ),
+                ))
+        };
+        let start = seconds(&self.trim_start, "start")?.unwrap_or(0.);
+        let end = seconds(&self.trim_end, "end")?;
+        if info.duration_secs.is_some_and(|d| start >= d) {
+            return Err((
+                "start",
+                l.text(
+                    "起点须早于片尾。",
+                    "Start must be before the end of the source.",
+                ),
+            ));
+        }
+        if end.is_some_and(|v| v <= start || info.duration_secs.is_some_and(|d| v > d)) {
+            return Err((
+                "end",
+                l.text(
+                    "终点须晚于起点且不超过片尾，留空保留到片尾。",
+                    "End must follow start and stay within the clip. Leave blank for the rest.",
+                ),
+            ));
+        }
         let trim = if start > 0.0 || end.is_some() {
             Some(TrimSpec {
                 start_secs: start,
@@ -214,10 +420,59 @@ impl QuickEditState {
             None
         };
 
-        let crop = parse_crop_str(&self.crop);
-
-        let w = self.scale_w.trim().parse::<u32>().ok();
-        let h = self.scale_h.trim().parse::<u32>().ok();
+        let crop = if video && !self.crop.trim().is_empty() {
+            let c = parse_crop_str(&self.crop).ok_or((
+                "crop",
+                l.text(
+                    "请按 x:y:宽:高 填写四个非负整数。",
+                    "Use four non-negative integers: x:y:width:height.",
+                ),
+            ))?;
+            let v = info
+                .video_streams
+                .iter()
+                .find(|v| self.streams.video_index.map_or(true, |i| i == v.index))
+                .ok_or(("crop", l.text("未找到视频轨道。", "No video track found.")))?;
+            let (w, h) = if matches!(self.rotate, RotateMode::Cw90 | RotateMode::Cw270) {
+                (v.height, v.width)
+            } else {
+                (v.width, v.height)
+            };
+            if c.width < 2
+                || c.height < 2
+                || c.width % 2 != 0
+                || c.height % 2 != 0
+                || c.x.checked_add(c.width).map_or(true, |x| x > w)
+                || c.y.checked_add(c.height).map_or(true, |y| y > h)
+            {
+                return Err((
+                    "crop",
+                    l.text(
+                        "宽高须为正偶数，裁切范围须在旋转后的画面内。",
+                        "Use positive even dimensions within the rotated frame.",
+                    ),
+                ));
+            }
+            Some(c)
+        } else {
+            None
+        };
+        let size = |s: &str, key| {
+            if !video || s.trim().is_empty() {
+                return Ok(None);
+            }
+            s.trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|v| (2..=16384).contains(v) && v % 2 == 0)
+                .map(Some)
+                .ok_or((key, l.text(
+                    "请输入 2–16384 的偶数，或留空按比例缩放。",
+                    "Use an even number from 2 to 16384, or leave blank to scale proportionally.",
+                )))
+        };
+        let w = size(&self.scale_w, "width")?;
+        let h = size(&self.scale_h, "height")?;
         let scale = if w.is_some() || h.is_some() {
             Some(ScaleSpec {
                 width: w,
@@ -228,7 +483,37 @@ impl QuickEditState {
             None
         };
 
-        let subtitle = if !self.subtitle_path.trim().is_empty() {
+        if !(0.25..=4.).contains(&self.speed) {
+            return Err((
+                "speed",
+                l.text("倍速范围为 0.25–4×。", "Use a speed of 0.25–4×."),
+            ));
+        }
+        if !(0.0..=3.).contains(&self.volume) {
+            return Err(("volume", l.text("音量范围为 0–3。", "Use a volume of 0–3.")));
+        }
+        if video
+            && (self.speed - 1.).abs() > 1e-3
+            && (!self.streams.subtitle_indices.is_empty() || !self.subtitle_path.trim().is_empty())
+        {
+            return Err((
+                "speed",
+                l.text(
+                    "变速无法同步所选字幕。恢复 1× 或取消字幕。",
+                    "Reset speed to 1× or remove the subtitles to keep them in sync.",
+                ),
+            ));
+        }
+        let subtitle = if video && !self.subtitle_path.trim().is_empty() {
+            if !Path::new(self.subtitle_path.trim()).is_file() {
+                return Err((
+                    "subtitle",
+                    l.text(
+                        "找不到字幕文件，请重新选择。",
+                        "Subtitle file missing. Choose another file.",
+                    ),
+                ));
+            }
             Some(SubtitleSpec {
                 path: PathBuf::from(self.subtitle_path.trim()),
                 burn_in: self.burn_sub,
@@ -237,7 +522,16 @@ impl QuickEditState {
             None
         };
 
-        let watermark = if !self.watermark_path.trim().is_empty() {
+        let watermark = if video && !self.watermark_path.trim().is_empty() {
+            if !Path::new(self.watermark_path.trim()).is_file() {
+                return Err((
+                    "watermark",
+                    l.text(
+                        "找不到水印图片，请重新选择。",
+                        "Watermark missing. Choose another image.",
+                    ),
+                ));
+            }
             Some(WatermarkSpec {
                 image_path: PathBuf::from(self.watermark_path.trim()),
                 x: 16,
@@ -248,25 +542,30 @@ impl QuickEditState {
             None
         };
 
-        EditSpec {
-            trim,
-            crop,
-            scale,
-            rotate: self.rotate,
-            speed: if (self.speed - 1.0).abs() > 1e-3 {
-                Some(self.speed)
-            } else {
-                None
+        let duration = end.or(info.duration_secs).map(|d| (d - start) / self.speed);
+        Ok((
+            EditSpec {
+                streams: self.streams.clone(),
+                trim,
+                crop,
+                scale,
+                rotate: if video { self.rotate } else { RotateMode::None },
+                speed: if (self.speed - 1.0).abs() > 1e-3 {
+                    Some(self.speed)
+                } else {
+                    None
+                },
+                volume: if (self.volume - 1.0).abs() > 1e-3 {
+                    Some(self.volume)
+                } else {
+                    None
+                },
+                subtitle,
+                watermark,
+                strip_audio: self.strip_audio,
             },
-            volume: if (self.volume - 1.0).abs() > 1e-3 {
-                Some(self.volume)
-            } else {
-                None
-            },
-            subtitle,
-            watermark,
-            strip_audio: self.strip_audio,
-        }
+            duration,
+        ))
     }
 }
 
@@ -299,7 +598,7 @@ pub enum ToolTab {
 pub struct GifToolState {
     pub active_tab: ToolTab,
     pub input_path: String,
-    pub output_path: String,
+    pub outputs: [String; 4],
     pub gif: GifOptions,
     pub waveform: WaveformOptions,
     pub frame_format: String,
@@ -317,7 +616,7 @@ impl Default for GifToolState {
         Self {
             active_tab: ToolTab::Gif,
             input_path: String::new(),
-            output_path: String::new(),
+            outputs: Default::default(),
             gif: GifOptions::default(),
             waveform: WaveformOptions::default(),
             frame_format: "png".into(),
@@ -333,8 +632,29 @@ impl Default for GifToolState {
 }
 
 #[derive(Debug, Clone)]
+pub struct ImageItem {
+    pub id: Uuid,
+    pub input: PathBuf,
+    pub pending: bool,
+    pub result: Option<Published>,
+}
+impl From<PathBuf> for ImageItem {
+    fn from(input: PathBuf) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            input,
+            pending: false,
+            result: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ImageToolState {
-    pub inputs: Vec<PathBuf>,
+    pub inputs: Vec<ImageItem>,
+    pub failed_only: bool,
+    pub busy: bool,
+    pub error: Option<String>,
     pub output_dir: String,
     pub format: OutputImageFormat,
     pub width: String,
@@ -351,6 +671,9 @@ impl Default for ImageToolState {
             .into_owned();
         Self {
             inputs: Vec::new(),
+            failed_only: false,
+            busy: false,
+            error: None,
             output_dir: default_dir,
             format: OutputImageFormat::Webp,
             width: String::new(),
@@ -363,6 +686,10 @@ impl Default for ImageToolState {
 
 #[derive(Debug, Clone, Default)]
 pub struct MetadataState {
+    pub request: Option<Uuid>,
+    pub source: Option<PathBuf>,
+    pub draft: Option<(PathBuf, MediaTags)>,
+    pub error: Option<String>,
     pub input_path: String,
     pub output_path: String,
     pub title: String,
@@ -375,6 +702,30 @@ pub struct MetadataState {
 }
 
 impl MetadataState {
+    pub fn detach(&mut self) {
+        if let Some(source) = self.source.take() {
+            self.draft = Some((source, self.to_tags()));
+        }
+        self.load_from_tags(&MediaTags::default());
+        self.request = None;
+        self.error = None;
+    }
+    pub fn finish(&mut self, id: Uuid, input: PathBuf, result: Result<MediaTags, String>) {
+        if self.request != Some(id) || Path::new(self.input_path.trim()) != input {
+            return;
+        }
+        self.request = None;
+        match result {
+            Ok(tags) => {
+                self.source = Some(input);
+                self.load_from_tags(&tags);
+            }
+            Err(e) => {
+                self.detach();
+                self.error = Some(e);
+            }
+        }
+    }
     pub fn load_from_tags(&mut self, tags: &MediaTags) {
         self.title = tags.title.clone().unwrap_or_default();
         self.artist = tags.artist.clone().unwrap_or_default();
@@ -411,11 +762,19 @@ impl MetadataState {
 pub struct ToolProbeEntry {
     pub name: String,
     pub available: bool,
-    pub detail: String,
+}
+
+impl ToolProbeEntry {
+    pub fn required(&self) -> bool {
+        matches!(self.name.as_str(), "ffmpeg" | "ffprobe")
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct SettingsState {
+    pub request: Option<Uuid>,
+    pub show_tools: bool,
+    pub saved: mc_core::AppConfig,
     pub theme: ThemeMode,
     pub lang: Lang,
     pub max_concurrency: usize,
@@ -425,7 +784,27 @@ pub struct SettingsState {
     pub output_dir: String,
     pub hw_caps: Option<HardwareCaps>,
     pub tools_status: Vec<ToolProbeEntry>,
-    pub update_status: Option<String>,
+    pub checking_update: bool,
+    pub update_status: Option<Result<(String, bool), String>>,
+}
+
+impl SettingsState {
+    pub fn config(&self) -> mc_core::AppConfig {
+        mc_core::AppConfig {
+            theme: match self.theme {
+                ThemeMode::Light => mc_core::ThemeMode::Light,
+                ThemeMode::Dark => mc_core::ThemeMode::Dark,
+            },
+            language: self.lang.code().to_string(),
+            max_concurrency: self.max_concurrency.clamp(1, 16),
+            default_output_dir: PathBuf::from(&self.output_dir),
+            collision_policy: self.collision_policy,
+            hw_accel: self.hw_accel,
+            post_action: self.post_action,
+            // The desktop form does not edit custom executable paths.
+            tools: self.saved.tools.clone(),
+        }
+    }
 }
 
 impl Default for SettingsState {
@@ -434,8 +813,11 @@ impl Default for SettingsState {
             .unwrap_or_else(|_| PathBuf::from("."))
             .to_string_lossy()
             .into_owned();
-        Self {
+        let mut settings = Self {
             theme: ThemeMode::Dark,
+            request: None,
+            show_tools: false,
+            saved: Default::default(),
             lang: Lang::ZhCn,
             max_concurrency: 2,
             hw_accel: HwAccelKind::Auto,
@@ -444,12 +826,36 @@ impl Default for SettingsState {
             output_dir: default_dir,
             hw_caps: None,
             tools_status: Vec::new(),
+            checking_update: false,
             update_status: None,
-        }
+        };
+        settings.saved = settings.config();
+        settings
     }
 }
 
+#[derive(Default)]
+pub struct QueueUi {
+    pub run: Option<Uuid>,
+    pub removing: HashSet<Uuid>,
+    pub clear_requested: bool,
+    pub clearing: bool,
+    pub removed: Vec<(usize, UiTaskItem)>,
+    pub search: String,
+    pub failed_only: bool,
+    pub pending_dir: bool,
+    pub preset: Option<(Option<Uuid>, String)>,
+    pub undo_preset: Option<(String, Vec<UiTaskItem>)>,
+    pub summary: Option<[usize; 4]>,
+    pub last_single: HashMap<AppView, Uuid>,
+    pub scroll_to: Option<Uuid>,
+    pub first_visible: Option<Uuid>,
+}
+
 pub struct AppState {
+    pub queue: QueueUi,
+    pub exporting: HashMap<AppView, Uuid>,
+    pub exported: HashMap<AppView, Published>,
     pub view: AppView,
     pub catalog: PresetCatalog,
     pub selected_preset_id: String,
@@ -477,6 +883,9 @@ impl Default for AppState {
             .unwrap_or_else(|| "mp4-h264-1080p".into());
         Self {
             view: AppView::Convert,
+            queue: QueueUi::default(),
+            exporting: Default::default(),
+            exported: Default::default(),
             catalog,
             selected_preset_inspect: Some(default_preset.clone()),
             selected_preset_id: default_preset,
@@ -497,11 +906,23 @@ impl Default for AppState {
 
 impl AppState {
     pub fn navigate(&mut self, view: AppView) {
+        self.status_message.clear();
         self.view = view;
     }
 
+    pub fn show_queue_task(&mut self, id: Uuid) {
+        self.queue.search.clear();
+        self.queue.failed_only = false;
+        self.queue.scroll_to = Some(id);
+        self.navigate(AppView::Convert);
+    }
+
     pub fn add_files(&mut self, paths: Vec<PathBuf>) {
-        let out_dir = PathBuf::from(&self.settings.output_dir);
+        if !paths.is_empty() {
+            self.queue.search.clear();
+            self.queue.failed_only = false;
+        }
+        let out_dir = PathBuf::from(self.settings.output_dir.trim());
         let ext = self
             .catalog
             .get(&self.selected_preset_id)
@@ -525,12 +946,31 @@ impl AppState {
                 eta_secs: None,
                 error: None,
                 edit: EditSpec::default(),
+                stream_probe: StreamProbe::Idle,
                 source: TaskSource::Add,
+                standalone: None,
+                saved_tracks: None,
+                crop_to_fill: false,
             });
         }
     }
 
+    pub fn update_ready_directory(&mut self) {
+        for row in self.tasks.iter_mut().filter(|t| t.state == TaskState::Idle) {
+            row.output_path = Path::new(self.settings.output_dir.trim())
+                .join(row.output_path.file_name().unwrap_or_default());
+        }
+        self.queue.pending_dir = false;
+    }
+
     pub fn build_conversion_task(&self, item: &UiTaskItem) -> Option<ConversionTask> {
+        if let Some(task) = &item.standalone {
+            let mut job = task.clone();
+            // Use the path shown on the row, including any previous allocation
+            // or directory change. The snapshot only owns the encoding options.
+            job.output_path = item.output_path.clone();
+            return Some(job);
+        }
         let preset = self.catalog.get(&item.preset_id).ok()?;
         let mut output = preset.output.clone();
         output.hw_accel = self.settings.hw_accel;
@@ -543,50 +983,144 @@ impl AppState {
         task.inputs = item.inputs.clone();
         task.preset_id = Some(item.preset_id.clone());
         task.edit = item.edit.clone();
+        preset.apply_to(&mut task);
+        task.output.hw_accel = self.settings.hw_accel;
+        task.crop_to_fill = item.crop_to_fill;
+        if task.output.video_codec == VideoCodec::None {
+            task.edit.subtitle = None;
+            task.edit.watermark = None;
+            task.edit.scale = None;
+            task.edit.crop = None;
+        }
         task.source = item.source;
         Some(task)
     }
 
-    pub fn remove_task(&mut self, id: Uuid) {
-        self.tasks.retain(|t| t.id != id);
+    pub fn remove_matching(&mut self, predicate: impl Fn(&UiTaskItem) -> bool) {
+        let mut removed = vec![];
+        let mut i = 0;
+        self.tasks.retain(|t| {
+            let remove = predicate(t) && (t.state.is_terminal() || t.state == TaskState::Idle);
+            if remove {
+                removed.push((i, t.clone()));
+            }
+            i += 1;
+            !remove
+        });
+        if !removed.is_empty() {
+            self.queue.removed = removed;
+        }
+    }
+    pub fn undo_remove(&mut self) {
+        for (i, mut t) in self.queue.removed.drain(..) {
+            if matches!(t.stream_probe, StreamProbe::Loading(_)) {
+                t.stream_probe = StreamProbe::Idle;
+            }
+            self.tasks.insert(i.min(self.tasks.len()), t);
+        }
     }
 
     pub fn clear_finished(&mut self) {
-        self.tasks.retain(|t| !t.state.is_terminal());
-    }
-
-    pub fn clear_all(&mut self) {
-        self.tasks.clear();
+        self.remove_matching(|t| t.state == TaskState::Finished);
     }
 
     pub fn apply_batch_preset(&mut self, preset_id: &str) {
+        let Ok(preset) = self.catalog.get(preset_id) else {
+            return;
+        };
         self.selected_preset_id = preset_id.to_string();
-        let ext = self
-            .catalog
-            .get(preset_id)
-            .map(|p| p.output.container.clone())
-            .unwrap_or_else(|_| "mp4".into());
         for t in &mut self.tasks {
-            if matches!(t.state, TaskState::Idle | TaskState::Waiting) {
-                t.preset_id = preset_id.to_string();
-                let mut new_out = t.output_path.clone();
-                new_out.set_extension(&ext);
-                t.output_path = new_out;
+            t.set_preset(preset);
+        }
+    }
+
+    pub fn finish_stream_probe(&mut self, request: Uuid, result: Result<MediaInfo, String>) {
+        if matches!(self.compress.probe,StreamProbe::Loading(id) if id==request) {
+            self.compress.duration_secs = result
+                .as_ref()
+                .ok()
+                .and_then(|i| i.duration_secs)
+                .unwrap_or(0.);
+            self.compress.probe = match result {
+                Ok(i) => StreamProbe::Ready(i),
+                Err(e) => StreamProbe::Failed(e),
+            };
+            return;
+        }
+        // A user can replace the input, close a picker or remove a task while
+        // ffprobe is running. Only the original, still-open picker may update.
+        let probes = std::iter::once(&mut self.quick_edit.stream_probe)
+            .chain(std::iter::once(&mut self.quick_edit.source_info))
+            .chain(self.tasks.iter_mut().map(|t| &mut t.stream_probe));
+        for probe in probes {
+            if matches!(probe, StreamProbe::Loading(id) if *id == request) {
+                *probe = match result {
+                    Ok(info) => StreamProbe::Ready(info),
+                    Err(message) => StreamProbe::Failed(message),
+                };
+                return;
             }
         }
     }
 
     pub fn open_task_in_quick_edit(&mut self, id: Uuid) {
         if let Some(t) = self.tasks.iter().find(|t| t.id == id) {
+            self.exported.remove(&AppView::QuickEdit);
+            self.queue.last_single.remove(&AppView::QuickEdit);
+            self.quick_edit = QuickEditState::default();
+            self.quick_edit.origin = Some(id);
+            self.quick_edit.saved_tracks = t.saved_tracks.clone();
+            self.quick_edit.crop_to_fill = t.crop_to_fill;
+            self.quick_edit.streams = t.edit.streams.clone();
+            if let StreamProbe::Ready(info) = &t.stream_probe {
+                self.quick_edit.stream_probe = StreamProbe::Ready(info.clone());
+                self.quick_edit.source_info = StreamProbe::Ready(info.clone());
+            }
             if let Some(first) = t.inputs.first() {
                 self.quick_edit.input_path = first.to_string_lossy().into_owned();
             }
-            self.quick_edit.output_path = t.output_path.to_string_lossy().into_owned();
+            let mut copy = t.output_path.clone();
+            let stem = copy.file_stem().unwrap_or_default().to_string_lossy();
+            copy.set_file_name(format!(
+                "{stem}_edit.{}",
+                t.output_path
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            ));
+            let mut plan = mc_queue::OutputPlan::default();
+            for row in &self.tasks {
+                let _ = plan.allocate(&row.output_path, CollisionPolicy::AutoRename);
+            }
+            self.quick_edit.output_path = plan
+                .allocate(&copy, CollisionPolicy::AutoRename)
+                .ok()
+                .flatten()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            if let Some(trim) = &t.edit.trim {
+                self.quick_edit.trim_start = trim.start_secs.to_string();
+                self.quick_edit.trim_end = trim.end_secs.map(|v| v.to_string()).unwrap_or_default();
+            }
+            if let Some(c) = &t.edit.crop {
+                self.quick_edit.crop = format!("{}:{}:{}:{}", c.x, c.y, c.width, c.height);
+            }
+            if let Some(s) = &t.edit.scale {
+                self.quick_edit.scale_w = s.width.map(|v| v.to_string()).unwrap_or_default();
+                self.quick_edit.scale_h = s.height.map(|v| v.to_string()).unwrap_or_default();
+            }
+            if let Some(w) = &t.edit.watermark {
+                self.quick_edit.watermark_path = w.image_path.display().to_string();
+            }
+            if let Some(s) = &t.edit.subtitle {
+                self.quick_edit.subtitle_path = s.path.display().to_string();
+                self.quick_edit.burn_sub = s.burn_in;
+            }
             self.quick_edit.rotate = t.edit.rotate;
             self.quick_edit.speed = t.edit.speed.unwrap_or(1.0);
             self.quick_edit.volume = t.edit.volume.unwrap_or(1.0);
             self.quick_edit.strip_audio = t.edit.strip_audio;
-            self.view = AppView::QuickEdit;
+            self.navigate(AppView::QuickEdit);
         }
     }
 
@@ -609,30 +1143,20 @@ impl AppState {
             Lang::ZhCn
         };
         self.settings.max_concurrency = cfg.max_concurrency.clamp(1, 16);
+        self.settings.saved.tools = cfg.tools;
         self.settings.hw_accel = cfg.hw_accel;
         self.settings.collision_policy = cfg.collision_policy;
         self.settings.post_action = cfg.post_action;
         if !cfg.default_output_dir.as_os_str().is_empty() {
             self.settings.output_dir = cfg.default_output_dir.to_string_lossy().into_owned();
         }
+        self.settings.saved = self.settings.config();
     }
 
     pub fn save_config(&self) -> Result<PathBuf, String> {
         let paths = StoragePaths::default_paths();
         let file = paths.config_file();
-        let cfg = mc_core::AppConfig {
-            theme: match self.settings.theme {
-                ThemeMode::Light => mc_core::ThemeMode::Light,
-                ThemeMode::Dark => mc_core::ThemeMode::Dark,
-            },
-            language: self.settings.lang.code().to_string(),
-            max_concurrency: self.settings.max_concurrency.clamp(1, 16),
-            default_output_dir: PathBuf::from(&self.settings.output_dir),
-            collision_policy: self.settings.collision_policy,
-            hw_accel: self.settings.hw_accel,
-            post_action: self.settings.post_action,
-            tools: mc_core::ToolPaths::default(),
-        };
+        let cfg = self.settings.config();
         let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
         TransactionalFileSaver::new()
             .write_text(&file, &json)
@@ -678,7 +1202,10 @@ mod tests {
         state.apply_batch_preset("lossless-mkv");
         assert_eq!(state.tasks[1].preset_id, "lossless-mkv");
         assert_eq!(
-            state.tasks[1].output_path.extension().and_then(|e| e.to_str()),
+            state.tasks[1]
+                .output_path
+                .extension()
+                .and_then(|e| e.to_str()),
             Some("mkv")
         );
         // Finished task is untouched
@@ -687,6 +1214,82 @@ mod tests {
         state.clear_finished();
         assert_eq!(state.tasks.len(), 1);
         assert_ne!(state.tasks[0].id, id0);
+    }
+
+    #[test]
+    fn selected_tracks_flow_to_queue_and_quick_edit_without_leaking_between_files() {
+        let mut state = AppState::default();
+        state.add_files(vec!["one.mkv".into(), "two.mkv".into()]);
+        let streams = StreamSelection {
+            video_index: Some(1),
+            audio_indices: vec![3, 2],
+            subtitle_indices: vec![4],
+        };
+        state.tasks[0].edit.streams = streams.clone();
+        let task = state.build_conversion_task(&state.tasks[0]).unwrap();
+        assert_eq!(task.edit.streams, streams);
+        state.open_task_in_quick_edit(task.id);
+        assert_eq!(state.quick_edit.streams, streams);
+        state.open_task_in_quick_edit(state.tasks[1].id);
+        assert!(state.quick_edit.streams.is_empty());
+
+        state.tasks[1].state = TaskState::Waiting;
+        let original_preset = state.tasks[1].preset_id.clone();
+        state.apply_batch_preset("mp3-320k");
+        assert_eq!(state.tasks[1].preset_id, original_preset);
+        let audio_only = &state.tasks[0].edit.streams;
+        assert_eq!(audio_only.audio_indices, [3]);
+        assert!(audio_only.subtitle_indices.is_empty());
+        assert_eq!(audio_only.video_index, None);
+        state.apply_batch_preset("mp4-h264-1080p");
+        assert_eq!(state.tasks[0].edit.streams, streams);
+    }
+
+    #[test]
+    fn quick_edit_uses_the_destination_format_for_track_limits_and_encoders() {
+        let catalog = PresetCatalog::builtin();
+        let mut edit = QuickEditState {
+            output_path: "sample.MP3".into(),
+            streams: StreamSelection {
+                video_index: Some(1),
+                audio_indices: vec![3, 2],
+                subtitle_indices: vec![4],
+            },
+            ..Default::default()
+        };
+        let audio = edit.prepare_output(&catalog, HwAccelKind::Auto);
+        assert_eq!(audio.audio_codec, AudioCodec::Mp3);
+        assert_eq!(audio.video_codec, VideoCodec::None);
+        assert_eq!(edit.streams.audio_indices, [3]);
+        assert!(edit.streams.subtitle_indices.is_empty());
+        assert_eq!(edit.streams.video_index, None);
+        edit.output_path = "video.webm".into();
+        let webm = edit.prepare_output(&catalog, HwAccelKind::Auto);
+        assert_eq!(webm.audio_codec, AudioCodec::Opus);
+        assert_eq!(webm.video_codec, VideoCodec::Vp9);
+        assert_eq!(edit.streams.audio_indices, [3, 2]);
+        assert_eq!(edit.streams.subtitle_indices, [4]);
+    }
+
+    #[test]
+    fn late_probe_cannot_replace_another_picker_or_a_new_input() {
+        let mut state = AppState::default();
+        state.add_files(vec!["sample.mkv".into()]);
+        let queue_id = Uuid::new_v4();
+        let edit_id = Uuid::new_v4();
+        state.tasks[0].stream_probe = StreamProbe::Loading(queue_id);
+        state.quick_edit.stream_probe = StreamProbe::Loading(edit_id);
+        state.quick_edit.streams.audio_indices = vec![1];
+        state.quick_edit.change_source();
+        state.finish_stream_probe(edit_id, Err("old file".into()));
+        assert!(matches!(state.quick_edit.stream_probe, StreamProbe::Idle));
+        assert!(state.quick_edit.streams.is_empty());
+        assert!(matches!(state.tasks[0].stream_probe, StreamProbe::Loading(id) if id == queue_id));
+        state.finish_stream_probe(queue_id, Err("probe error".into()));
+        assert!(matches!(
+            state.tasks[0].stream_probe,
+            StreamProbe::Failed(_)
+        ));
     }
 
     #[test]

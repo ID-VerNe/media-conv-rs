@@ -231,7 +231,8 @@ mod tests {
     use super::*;
 
     fn temp_test_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mc-update-{label}-{}", Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("mc-update-{label}-{}", Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -261,7 +262,9 @@ mod tests {
 
         let saver = TransactionalFileSaver::new();
         let file = paths.config_file();
-        saver.write_object(&file, &serde_json::json!({"ok": true})).unwrap();
+        saver
+            .write_object(&file, &serde_json::json!({"ok": true}))
+            .unwrap();
         let loaded: Option<serde_json::Value> = saver.read_object(&file).unwrap();
         assert_eq!(loaded, Some(serde_json::json!({"ok": true})));
 
@@ -271,17 +274,18 @@ mod tests {
     #[test]
     fn rename_atomic_retries_until_success() {
         let mut attempts = 0usize;
-        let res = rename_atomic_with_retry_impl(Path::new("a"), Path::new("b"), &[1, 1, 1], |_, _| {
-            attempts += 1;
-            if attempts < 3 {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "locked",
-                ))
-            } else {
-                Ok(())
-            }
-        });
+        let res =
+            rename_atomic_with_retry_impl(Path::new("a"), Path::new("b"), &[1, 1, 1], |_, _| {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "locked",
+                    ))
+                } else {
+                    Ok(())
+                }
+            });
         assert!(res.is_ok());
         assert_eq!(attempts, 3);
     }

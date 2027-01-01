@@ -65,11 +65,12 @@
 ## 4. P1：日常高频能力与桌面闭环
 
 ### 4.1 多音轨 / 多字幕流选择与无损提取
+- **已实现**：`EditSpec.streams` 已接入桌面端格式转换、快速编辑、CLI `convert` / `remux` 和批处理队列。详见 [选轨示例](../README.md#选择视频音轨和内嵌字幕)；实测命令为 `cargo test -p mc-cli --test stream_selection -- --ignored`。
 - **目标模块**：`mc-core` + `mc-ffmpeg` + `mc-cli` + `mc-ui`
 - **数据结构**：
   - `StreamSelection { video_index: Option<u32>, audio_indices: Vec<u32>, subtitle_indices: Vec<u32> }`（挂载至 `ConversionTask` 或 `EditSpec`，`Default` 为自动选主轨保持向后兼容）。
   - 注入 `-map 0:<idx>` 精确映射选定流；若指定音频/字幕无损提取，提供快捷函数与 CLI 子命令：
-    - `media-conv extract-audio <input> <output> [--stream <idx>]`
+    - `media-conv extract-audio <input> <output> [--stream <idx>] --copy`
     - `media-conv extract-sub <input> <output> [--stream <idx>]`
 
 ### 4.2 配置、自定义预设与转换历史自动持久化

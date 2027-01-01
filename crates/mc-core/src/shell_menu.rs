@@ -89,8 +89,29 @@ pub fn register_context_menu(exe_path: &Path) -> io::Result<usize> {
         let cmd_key = format!(r"{key}\command");
 
         for args in [
-            ["add", key.as_str(), "/ve", "/t", "REG_SZ", "/d", MENU_LABEL, "/f"].as_slice(),
-            ["add", key.as_str(), "/v", "Icon", "/t", "REG_SZ", "/d", icon.as_str(), "/f"].as_slice(),
+            [
+                "add",
+                key.as_str(),
+                "/ve",
+                "/t",
+                "REG_SZ",
+                "/d",
+                MENU_LABEL,
+                "/f",
+            ]
+            .as_slice(),
+            [
+                "add",
+                key.as_str(),
+                "/v",
+                "Icon",
+                "/t",
+                "REG_SZ",
+                "/d",
+                icon.as_str(),
+                "/f",
+            ]
+            .as_slice(),
             [
                 "add",
                 key.as_str(),
@@ -103,17 +124,24 @@ pub fn register_context_menu(exe_path: &Path) -> io::Result<usize> {
                 "/f",
             ]
             .as_slice(),
-            ["add", cmd_key.as_str(), "/ve", "/t", "REG_SZ", "/d", cmd.as_str(), "/f"].as_slice(),
+            [
+                "add",
+                cmd_key.as_str(),
+                "/ve",
+                "/t",
+                "REG_SZ",
+                "/d",
+                cmd.as_str(),
+                "/f",
+            ]
+            .as_slice(),
         ] {
             let out = run_reg(args)?;
             if !out.status.success() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!(
-                        "reg.exe failed for {ext}: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ),
-                ));
+                return Err(io::Error::other(format!(
+                    "reg.exe failed for {ext}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
             }
         }
         written += 1;

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 /// Estimate final output size in bytes from duration and bitrates (kbps),
@@ -43,6 +44,13 @@ pub fn build_two_pass_args(
     let mut pass_task = task.clone();
     pass_task.output.video_bitrate_kbps = Some(target_bitrate_kbps.max(100));
     pass_task.output.crf = None;
+    if pass == 1 {
+        pass_task.output.faststart = false;
+        pass_task.edit.strip_audio = true;
+        pass_task.edit.streams.audio_indices.clear();
+        pass_task.edit.streams.subtitle_indices.clear();
+        pass_task.edit.subtitle = pass_task.edit.subtitle.filter(|s| s.burn_in);
+    }
 
     let mut args = build_ffmpeg_args(&pass_task, caps, true, None);
     // Remove trailing output path so we can append pass flags + sink/output.
@@ -56,11 +64,16 @@ pub fn build_two_pass_args(
     ]);
 
     if pass == 1 {
-        // First pass discards audio and writes to the null muxer.
-        strip_audio_args(&mut args);
-        strip_flag_pair(&mut args, "-movflags");
+        // Dropping the selected audio/subtitles must not switch pass 1 back
+        // to FFmpeg's highest-resolution video instead of pass 2's first video.
+        if !task.edit.streams.is_empty()
+            && task.edit.streams.video_index.is_none()
+            && task.edit.watermark.is_none()
+        {
+            args.extend(["-map".to_string(), "0:V:0?".to_string()]);
+        }
         args.extend([
-            "-an".to_string(),
+            "-sn".to_string(),
             "-f".to_string(),
             "null".to_string(),
             null_sink().to_string(),
@@ -70,24 +83,6 @@ pub fn build_two_pass_args(
     }
 
     args
-}
-
-fn strip_flag_pair(args: &mut Vec<String>, flag: &str) {
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == flag && i + 1 < args.len() {
-            args.drain(i..i + 2);
-        } else {
-            i += 1;
-        }
-    }
-}
-
-fn strip_audio_args(args: &mut Vec<String>) {
-    for flag in ["-c:a", "-b:a", "-ar", "-ac", "-af", "-bsf:a"] {
-        strip_flag_pair(args, flag);
-    }
-    args.retain(|a| a != "-an");
 }
 
 fn cleanup_passlogs(passlog_prefix: &Path) {
@@ -113,12 +108,18 @@ async fn run_pass<F>(
     task_id: Uuid,
     duration_secs: Option<f64>,
     args: &[String],
+    mut cancel: watch::Receiver<bool>,
     mut on_progress: F,
 ) -> Result<(), FfmpegError>
 where
     F: FnMut(ProgressUpdate) + Send,
 {
+    if *cancel.borrow() {
+        return Err(FfmpegError::Cancelled);
+    }
     let mut child = Command::new(ffmpeg)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -157,12 +158,18 @@ where
         tail.into_string()
     });
 
-    while let Some(update) = prog_rx.recv().await {
+    let status = loop {
+        tokio::select! {
+            _=cancel.changed()=>{let _=child.kill().await;return Err(FfmpegError::Cancelled);},
+            Some(update)=prog_rx.recv()=>on_progress(update),
+            status=child.wait()=>break status?,
+        }
+    };
+    let _ = stdout_task.await;
+    while let Ok(update) = prog_rx.try_recv() {
         on_progress(update);
     }
-    let _ = stdout_task.await;
     let stderr_buf = stderr_task.await.unwrap_or_default();
-    let status = child.wait().await?;
 
     if !status.success() {
         return Err(FfmpegError::EncodeFailed {
@@ -181,19 +188,38 @@ pub async fn run_ffmpeg_two_pass<F>(
     task: &ConversionTask,
     caps: &HardwareCaps,
     target_bitrate_kbps: u32,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<(), FfmpegError>
 where
     F: FnMut(ProgressUpdate) + Send,
 {
+    let (_tx, rx) = watch::channel(false);
+    run_two_pass_cancellable(ffmpeg, task, caps, target_bitrate_kbps, rx, on_progress).await
+}
+
+pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
+    ffmpeg: &str,
+    task: &ConversionTask,
+    caps: &HardwareCaps,
+    target_bitrate_kbps: u32,
+    cancel: watch::Receiver<bool>,
+    mut on_progress: F,
+) -> Result<(), FfmpegError> {
     let passlog_prefix: PathBuf =
         std::env::temp_dir().join(format!("mc-2pass-{}-{}", task.id, Uuid::new_v4()));
 
     let pass1_args = build_two_pass_args(task, caps, target_bitrate_kbps, 1, &passlog_prefix);
-    let pass1_res = run_pass(ffmpeg, task.id, task.duration_secs, &pass1_args, |mut p| {
-        p.percent = (p.percent * 0.45).clamp(0.0, 45.0);
-        on_progress(p);
-    })
+    let pass1_res = run_pass(
+        ffmpeg,
+        task.id,
+        task.duration_secs,
+        &pass1_args,
+        cancel.clone(),
+        |mut p| {
+            p.percent = (p.percent * 0.45).clamp(0.0, 45.0);
+            on_progress(p);
+        },
+    )
     .await;
 
     if let Err(err) = pass1_res {
@@ -202,10 +228,17 @@ where
     }
 
     let pass2_args = build_two_pass_args(task, caps, target_bitrate_kbps, 2, &passlog_prefix);
-    let pass2_res = run_pass(ffmpeg, task.id, task.duration_secs, &pass2_args, |mut p| {
-        p.percent = (45.0 + p.percent * 0.55).clamp(45.0, 100.0);
-        on_progress(p);
-    })
+    let pass2_res = run_pass(
+        ffmpeg,
+        task.id,
+        task.duration_secs,
+        &pass2_args,
+        cancel,
+        |mut p| {
+            p.percent = (45.0 + p.percent * 0.55).clamp(45.0, 100.0);
+            on_progress(p);
+        },
+    )
     .await;
 
     cleanup_passlogs(&passlog_prefix);
@@ -252,6 +285,36 @@ mod tests {
             (bytes as f64 - expected).abs() / expected < 0.02,
             "bytes={bytes}, expected={expected}"
         );
+    }
+
+    #[test]
+    fn first_pass_maps_only_the_same_video_as_the_second_pass() {
+        let mut task = sample_task();
+        task.edit.streams.audio_indices = vec![3];
+        task.edit.streams.subtitle_indices = vec![4];
+        for (video, expected) in [(None, "0:V:0?"), (Some(1), "0:1")] {
+            task.edit.streams.video_index = video;
+            for pass in [1, 2] {
+                let args = build_two_pass_args(
+                    &task,
+                    &HardwareCaps::default(),
+                    1500,
+                    pass,
+                    Path::new("log"),
+                );
+                let maps: Vec<_> = args
+                    .windows(2)
+                    .filter(|w| w[0] == "-map")
+                    .map(|w| w[1].as_str())
+                    .collect();
+                if pass == 1 {
+                    assert_eq!(maps, [expected]);
+                    assert!(!args.iter().any(|a| a == "-c:s" || a == "-movflags"));
+                } else {
+                    assert_eq!(maps, [expected, "0:3", "0:4"]);
+                }
+            }
+        }
     }
 
     #[test]

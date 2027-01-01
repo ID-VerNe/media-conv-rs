@@ -3,6 +3,12 @@
 use crate::model::{Preset, PresetCatalog, PresetCategory};
 use mc_core::{AudioCodec, HwAccelKind, OutputSpec, ScaleSpec, VideoCodec};
 
+// (support_lossless, keep_source_params) for the built-in catalog.
+const FIXED: (bool, bool) = (false, false);
+const KEEP_SOURCE: (bool, bool) = (false, true);
+const ALLOW_LOSSLESS: (bool, bool) = (true, false);
+const ALLOW_LOSSLESS_KEEP_SOURCE: (bool, bool) = (true, true);
+
 fn preset(
     id: &str,
     name: &str,
@@ -10,8 +16,7 @@ fn preset(
     description: &str,
     output: OutputSpec,
     scale: Option<ScaleSpec>,
-    support_lossless: bool,
-    keep_source_params: bool,
+    (support_lossless, keep_source_params): (bool, bool),
 ) -> Preset {
     Preset {
         id: id.into(),
@@ -102,8 +107,7 @@ impl PresetCatalog {
                     encoder_preset: Some("medium".into()),
                 },
                 scale_spec(Some(1920), None),
-                true,
-                false,
+                ALLOW_LOSSLESS,
             ),
             preset(
                 "mp4-hevc-4k",
@@ -126,8 +130,7 @@ impl PresetCatalog {
                     encoder_preset: Some("medium".into()),
                 },
                 None,
-                false,
-                true,
+                KEEP_SOURCE,
             ),
             preset(
                 "mkv-av1",
@@ -150,8 +153,7 @@ impl PresetCatalog {
                     encoder_preset: None,
                 },
                 None,
-                false,
-                true,
+                KEEP_SOURCE,
             ),
             preset(
                 "mov-h264",
@@ -174,8 +176,7 @@ impl PresetCatalog {
                     encoder_preset: Some("medium".into()),
                 },
                 None,
-                true,
-                true,
+                ALLOW_LOSSLESS_KEEP_SOURCE,
             ),
             preset(
                 "avi-h264",
@@ -198,8 +199,7 @@ impl PresetCatalog {
                     encoder_preset: Some("medium".into()),
                 },
                 None,
-                false,
-                true,
+                KEEP_SOURCE,
             ),
             preset(
                 "webm-vp9",
@@ -222,8 +222,7 @@ impl PresetCatalog {
                     encoder_preset: None,
                 },
                 None,
-                false,
-                false,
+                FIXED,
             ),
             preset(
                 "mov-prores-422",
@@ -246,8 +245,7 @@ impl PresetCatalog {
                     encoder_preset: None,
                 },
                 None,
-                false,
-                true,
+                KEEP_SOURCE,
             ),
             // --- Web ---
             preset(
@@ -271,8 +269,7 @@ impl PresetCatalog {
                     encoder_preset: Some("medium".into()),
                 },
                 scale_spec(Some(1920), Some(1080)),
-                false,
-                false,
+                FIXED,
             ),
             preset(
                 "tiktok-vertical",
@@ -295,8 +292,7 @@ impl PresetCatalog {
                     encoder_preset: Some("medium".into()),
                 },
                 scale_spec(Some(1080), Some(1920)),
-                false,
-                false,
+                FIXED,
             ),
             preset(
                 "discord-8mb",
@@ -319,8 +315,7 @@ impl PresetCatalog {
                     encoder_preset: Some("slow".into()),
                 },
                 scale_spec(Some(1280), Some(720)),
-                false,
-                false,
+                FIXED,
             ),
             // --- Audio ---
             preset(
@@ -328,20 +323,32 @@ impl PresetCatalog {
                 "MP3 320 kbps",
                 PresetCategory::Audio,
                 "通用高质量 MP3 音频",
-                audio_only("mp3", AudioCodec::Mp3, Some(320), Some(44_100), Some(2), false),
+                audio_only(
+                    "mp3",
+                    AudioCodec::Mp3,
+                    Some(320),
+                    Some(44_100),
+                    Some(2),
+                    false,
+                ),
                 None,
-                false,
-                false,
+                FIXED,
             ),
             preset(
                 "m4a-aac-256k",
                 "M4A AAC 256 kbps",
                 PresetCategory::Audio,
                 "Apple/移动端兼容 AAC 音频",
-                audio_only("m4a", AudioCodec::Aac, Some(256), Some(48_000), Some(2), true),
+                audio_only(
+                    "m4a",
+                    AudioCodec::Aac,
+                    Some(256),
+                    Some(48_000),
+                    Some(2),
+                    true,
+                ),
                 None,
-                false,
-                false,
+                FIXED,
             ),
             preset(
                 "flac-lossless",
@@ -350,48 +357,71 @@ impl PresetCatalog {
                 "无损压缩 FLAC 音频",
                 audio_only("flac", AudioCodec::Flac, None, None, None, false),
                 None,
-                true,
-                true,
+                ALLOW_LOSSLESS_KEEP_SOURCE,
             ),
             preset(
                 "wav-pcm16",
                 "WAV PCM 16-bit",
                 PresetCategory::Audio,
                 "未压缩 PCM 16-bit 音频",
-                audio_only("wav", AudioCodec::PcmS16le, None, Some(48_000), Some(2), false),
+                audio_only(
+                    "wav",
+                    AudioCodec::PcmS16le,
+                    None,
+                    Some(48_000),
+                    Some(2),
+                    false,
+                ),
                 None,
-                false,
-                false,
+                FIXED,
             ),
             preset(
                 "ogg-vorbis-192k",
                 "OGG Vorbis 192 kbps",
                 PresetCategory::Audio,
                 "开源有损 OGG Vorbis 音频",
-                audio_only("ogg", AudioCodec::Vorbis, Some(192), Some(48_000), Some(2), false),
+                audio_only(
+                    "ogg",
+                    AudioCodec::Vorbis,
+                    Some(192),
+                    Some(48_000),
+                    Some(2),
+                    false,
+                ),
                 None,
-                false,
-                false,
+                FIXED,
             ),
             preset(
                 "opus-128k",
                 "Opus 128 kbps",
                 PresetCategory::Audio,
                 "高效率语音/音乐 Opus 音频",
-                audio_only("opus", AudioCodec::Opus, Some(128), Some(48_000), Some(2), false),
+                audio_only(
+                    "opus",
+                    AudioCodec::Opus,
+                    Some(128),
+                    Some(48_000),
+                    Some(2),
+                    false,
+                ),
                 None,
-                false,
-                false,
+                FIXED,
             ),
             preset(
                 "ac3-384k",
                 "AC3 384 kbps",
                 PresetCategory::Audio,
                 "Dolby Digital (AC3) 音频",
-                audio_only("ac3", AudioCodec::Ac3, Some(384), Some(48_000), Some(6), false),
+                audio_only(
+                    "ac3",
+                    AudioCodec::Ac3,
+                    Some(384),
+                    Some(48_000),
+                    Some(6),
+                    false,
+                ),
                 None,
-                false,
-                false,
+                FIXED,
             ),
             // --- Lossless Remux ---
             preset(
@@ -401,8 +431,7 @@ impl PresetCatalog {
                 "无损流拷贝重封装为 MP4（-c copy）",
                 lossless_remux("mp4", true),
                 None,
-                true,
-                true,
+                ALLOW_LOSSLESS_KEEP_SOURCE,
             ),
             preset(
                 "lossless-mkv",
@@ -411,8 +440,7 @@ impl PresetCatalog {
                 "无损流拷贝重封装为 MKV（-c copy）",
                 lossless_remux("mkv", false),
                 None,
-                true,
-                true,
+                ALLOW_LOSSLESS_KEEP_SOURCE,
             ),
             preset(
                 "lossless-mov",
@@ -421,8 +449,7 @@ impl PresetCatalog {
                 "无损流拷贝重封装为 MOV（-c copy）",
                 lossless_remux("mov", true),
                 None,
-                true,
-                true,
+                ALLOW_LOSSLESS_KEEP_SOURCE,
             ),
             preset(
                 "lossless-ts",
@@ -431,8 +458,7 @@ impl PresetCatalog {
                 "无损流拷贝重封装为 MPEG-TS（-c copy）",
                 lossless_remux("ts", false),
                 None,
-                true,
-                true,
+                ALLOW_LOSSLESS_KEEP_SOURCE,
             ),
         ];
         Self { presets }

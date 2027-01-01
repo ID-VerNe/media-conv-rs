@@ -8,17 +8,12 @@
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Visuals};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
+    #[default]
     Dark,
     Light,
-}
-
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::Dark
-    }
 }
 
 impl ThemeMode {
@@ -67,14 +62,14 @@ impl SemanticPalette {
             border_subtle: Color32::from_rgb(0x3D, 0x3D, 0x52),
             text_primary: Color32::from_rgb(0xF2, 0xF2, 0xF7),
             text_secondary: Color32::from_rgb(0xC2, 0xC2, 0xD1),
-            text_muted: Color32::from_rgb(0x8E, 0x8E, 0xA3),
+            text_muted: Color32::from_rgb(0xAE, 0xAE, 0xC3),
             accent_primary: Color32::from_rgb(0x70, 0x3E, 0xFF),
             accent_hover: Color32::from_rgb(0x88, 0x5F, 0xFF),
             accent_text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             status_success: Color32::from_rgb(0x2E, 0xCC, 0x71),
             status_warning: Color32::from_rgb(0xF5, 0x9E, 0x0B),
-            status_danger: Color32::from_rgb(0xEF, 0x44, 0x44),
-            status_info: Color32::from_rgb(0x3B, 0x82, 0xF6),
+            status_danger: Color32::from_rgb(0xFF, 0x87, 0x87),
+            status_info: Color32::from_rgb(0x93, 0xC5, 0xFD),
         }
     }
 
@@ -92,8 +87,8 @@ impl SemanticPalette {
             accent_primary: Color32::from_rgb(0xD6, 0x1F, 0x60),
             accent_hover: Color32::from_rgb(0xE8, 0x33, 0x72),
             accent_text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            status_success: Color32::from_rgb(0x15, 0x80, 0x3D),
-            status_warning: Color32::from_rgb(0xB4, 0x53, 0x09),
+            status_success: Color32::from_rgb(0x12, 0x71, 0x34),
+            status_warning: Color32::from_rgb(0x96, 0x44, 0x09),
             status_danger: Color32::from_rgb(0xB9, 0x1C, 0x1C),
             status_info: Color32::from_rgb(0x1D, 0x4E, 0xD8),
         }
@@ -110,6 +105,7 @@ impl SemanticPalette {
         visuals.extreme_bg_color = self.bg_elevated;
         visuals.faint_bg_color = self.bg_sidebar;
         visuals.override_text_color = Some(self.text_primary);
+        visuals.error_fg_color = self.status_danger;
         visuals.hyperlink_color = self.accent_primary;
         visuals.selection.bg_fill = self.accent_primary;
         visuals.selection.stroke = Stroke::new(1.0_f32, self.accent_text);
@@ -131,10 +127,21 @@ impl SemanticPalette {
 
         visuals.widgets.active.bg_fill = self.accent_primary;
         visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, self.accent_text);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, self.accent_primary);
+        visuals.widgets.active.bg_stroke = Stroke::new(2.0_f32, self.text_primary);
         visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
+        ctx.set_theme(match mode {
+            ThemeMode::Light => egui::ThemePreference::Light,
+            ThemeMode::Dark => egui::ThemePreference::Dark,
+        });
         ctx.set_visuals(visuals);
+        ctx.all_styles_mut(|s| {
+            // Keep the gutter between neighboring queue actions inert.
+            s.interaction.interact_radius = 1.;
+            s.spacing.interact_size.y = 28.;
+            s.spacing.item_spacing = egui::vec2(9., 6.);
+            s.spacing.button_padding = egui::vec2(8., 5.);
+        });
     }
 }
 
@@ -169,6 +176,18 @@ mod tests {
     fn dark_and_light_primary_text_meet_wcag_aa() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let p = mode.palette();
+            for color in [
+                p.status_info,
+                p.status_danger,
+                p.status_success,
+                p.status_warning,
+                p.text_muted,
+            ] {
+                assert!(
+                    contrast_ratio(color, p.bg_surface) >= 4.5,
+                    "{mode:?} {color:?}"
+                );
+            }
             assert!(
                 contrast_ratio(p.text_primary, p.bg_canvas) >= 7.0,
                 "{mode:?} primary text on canvas contrast too low"

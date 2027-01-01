@@ -40,7 +40,9 @@ pub fn validate_release_html_url(raw: &str) -> Option<String> {
         return None;
     }
     let expected_prefix = format!("https://github.com/{GITHUB_REPO}/");
-    trimmed.starts_with(&expected_prefix).then(|| trimmed.to_string())
+    trimmed
+        .starts_with(&expected_prefix)
+        .then(|| trimmed.to_string())
 }
 
 /// Trait seam for Ed25519 signature verification (e.g. `ed25519-dalek` adapter).
@@ -266,14 +268,10 @@ mod tests {
                 "sig": "VALID"
             }
         });
-        let info = evaluate_update_manifest(
-            &manifest.to_string(),
-            "0.1.0",
-            true,
-            &AcceptTestVerifier,
-        )
-        .unwrap()
-        .expect("should report newer release");
+        let info =
+            evaluate_update_manifest(&manifest.to_string(), "0.1.0", true, &AcceptTestVerifier)
+                .unwrap()
+                .expect("should report newer release");
         assert_eq!(info.version, "2026.1229.221849");
         assert!(info.is_portable_asset);
         assert_eq!(info.sha256.as_deref(), Some(hash.as_str()));
@@ -290,13 +288,9 @@ mod tests {
                 "sig": "INVALID"
             }
         });
-        let err = evaluate_update_manifest(
-            &manifest.to_string(),
-            "0.1.0",
-            true,
-            &AcceptTestVerifier,
-        )
-        .unwrap_err();
+        let err =
+            evaluate_update_manifest(&manifest.to_string(), "0.1.0", true, &AcceptTestVerifier)
+                .unwrap_err();
         assert!(matches!(err, UpdateError::SignatureInvalid(_)));
     }
 }

@@ -5,8 +5,7 @@ use crate::args::{
 };
 use anyhow::Result;
 use mc_media_tools::{
-    extract_frames, generate_waveform_auto, read_metadata, video_to_gif_auto,
-    write_metadata_ffmpeg,
+    extract_frames, generate_waveform_auto, read_metadata, video_to_gif_auto, write_metadata_ffmpeg,
 };
 use std::path::PathBuf;
 
@@ -37,7 +36,11 @@ pub async fn cmd_frames(args: &[String]) -> Result<()> {
     let fps: f32 = parse_opt(args, "--fps")?.unwrap_or(1.0);
 
     let frames = extract_frames("ffmpeg", &input, &out_dir, format, fps).await?;
-    println!("extracted {} frame(s) to {}", frames.len(), out_dir.display());
+    println!(
+        "extracted {} frame(s) to {}",
+        frames.len(),
+        out_dir.display()
+    );
     Ok(())
 }
 

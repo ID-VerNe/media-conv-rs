@@ -61,3 +61,19 @@ pub struct Preset {
 pub struct PresetCatalog {
     pub presets: Vec<Preset>,
 }
+
+impl Preset {
+    /// An explicit edit wins. A one-sided catalog size is an upper bound;
+    /// only two-sided canvas presets imply a fixed output.
+    pub fn apply_to(&self, task: &mut mc_core::ConversionTask) {
+        task.preset_id = Some(self.id.clone());
+        task.output = self.output.clone();
+        if task.edit.scale.is_none() && !self.keep_source_params {
+            task.edit.scale = self.scale.clone();
+            task.limit_scale = self
+                .scale
+                .as_ref()
+                .is_some_and(|s| s.width.is_none() || s.height.is_none());
+        }
+    }
+}

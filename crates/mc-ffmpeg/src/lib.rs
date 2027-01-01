@@ -10,6 +10,8 @@ mod audio_ops;
 mod error;
 mod filters;
 mod hw_caps;
+mod merge;
+pub use merge::{inspect_merge, MergeCheck};
 mod probe;
 mod progress;
 mod record;
@@ -39,9 +41,10 @@ pub use remux::{can_lossless_remux, estimate_bitrate_for_target_size, RemuxDecis
 pub use runner::{run_ffmpeg, run_ffmpeg_cancellable};
 pub use streams::{
     build_extract_audio_args, build_extract_subtitle_args, build_stream_map_args,
-    extract_audio_stream, extract_subtitle_stream,
+    extract_audio_stream, extract_subtitle_stream, probe_task_input, validate_stream_selection,
 };
 pub use thumb::{build_thumbnail_args, extract_thumbnail_frame};
 pub use two_pass::{
     build_two_pass_args, estimate_output_size_bytes, null_sink, run_ffmpeg_two_pass,
+    run_two_pass_cancellable,
 };

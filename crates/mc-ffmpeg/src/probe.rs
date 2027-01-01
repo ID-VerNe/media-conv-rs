@@ -10,6 +10,7 @@ use tokio::process::Command;
 /// Probe media container and streams via `ffprobe -print_format json`.
 pub async fn probe_media(ffprobe: &str, path: &Path) -> Result<MediaInfo, FfmpegError> {
     let output = Command::new(ffprobe)
+        .kill_on_drop(true)
         .args([
             "-v",
             "error",

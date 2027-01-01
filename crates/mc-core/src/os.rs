@@ -30,10 +30,11 @@ pub fn open_folder(dir: &Path) -> io::Result<()> {
 pub fn reveal_in_folder(file: &Path) -> io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        // `explorer.exe /select,<path>` expects `/select,` joined to the path argument.
-        let mut arg = std::ffi::OsString::from("/select,");
-        arg.push(file.as_os_str());
-        Command::new("explorer.exe").arg(arg).spawn()?;
+        // Keep the switch outside the quotes around paths containing spaces.
+        Command::new("explorer.exe")
+            .arg("/select,")
+            .arg(std::path::absolute(file)?)
+            .spawn()?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -140,7 +141,10 @@ mod tests {
         let path_env = std::env::join_paths([&dir]).unwrap();
         let found = find_in_path_var("dummytool", Some(&path_env));
         assert!(found.is_some());
-        assert_eq!(find_in_path_var("nonexistent_tool_xyz", Some(&path_env)), None);
+        assert_eq!(
+            find_in_path_var("nonexistent_tool_xyz", Some(&path_env)),
+            None
+        );
         assert_eq!(find_in_path_var("", Some(&path_env)), None);
 
         let _ = std::fs::remove_dir_all(&dir);

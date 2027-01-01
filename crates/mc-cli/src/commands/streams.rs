@@ -1,8 +1,11 @@
 //! Stream inspection and lossless audio/subtitle extraction commands.
 
-use crate::args::{has_flag, parse_opt, require_arg};
+use crate::args::{has_flag, parse_single_stream, require_arg};
 use anyhow::Result;
-use mc_ffmpeg::{extract_audio_stream, extract_subtitle_stream, probe_media};
+use mc_core::StreamSelection;
+use mc_ffmpeg::{
+    extract_audio_stream, extract_subtitle_stream, probe_media, validate_stream_selection,
+};
 use std::path::{Path, PathBuf};
 
 pub async fn cmd_streams(args: &[String]) -> Result<()> {
@@ -56,8 +59,18 @@ pub async fn cmd_streams(args: &[String]) -> Result<()> {
 pub async fn cmd_extract_audio(args: &[String]) -> Result<()> {
     let input = PathBuf::from(require_arg(args, 0, "<input>")?);
     let output = PathBuf::from(require_arg(args, 1, "<output>")?);
-    let stream_idx: Option<u32> = parse_opt(args, "--stream")?;
+    let stream_idx = parse_single_stream(args, "--stream")?;
     let copy = has_flag(args, "--copy");
+    if let Some(index) = stream_idx {
+        let info = probe_media("ffprobe", &input).await?;
+        validate_stream_selection(
+            &StreamSelection {
+                audio_indices: vec![index],
+                ..Default::default()
+            },
+            &info,
+        )?;
+    }
 
     extract_audio_stream("ffmpeg", &input, &output, stream_idx, copy).await?;
     println!("audio extracted -> {}", output.display());
@@ -67,7 +80,17 @@ pub async fn cmd_extract_audio(args: &[String]) -> Result<()> {
 pub async fn cmd_extract_sub(args: &[String]) -> Result<()> {
     let input = PathBuf::from(require_arg(args, 0, "<input>")?);
     let output = PathBuf::from(require_arg(args, 1, "<output>")?);
-    let stream_idx: Option<u32> = parse_opt(args, "--stream")?;
+    let stream_idx = parse_single_stream(args, "--stream")?;
+    if let Some(index) = stream_idx {
+        let info = probe_media("ffprobe", &input).await?;
+        validate_stream_selection(
+            &StreamSelection {
+                subtitle_indices: vec![index],
+                ..Default::default()
+            },
+            &info,
+        )?;
+    }
 
     extract_subtitle_stream("ffmpeg", &input, &output, stream_idx).await?;
     println!("subtitle extracted -> {}", output.display());

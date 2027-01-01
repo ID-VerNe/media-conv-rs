@@ -1,7 +1,9 @@
 //! GIF conversion via `gifski` with FFmpeg two-pass `palettegen`/`paletteuse` fallback.
 
 use crate::error::MediaToolError;
-use crate::exec::{ffmpeg_base_args, resolve_optional_tool, run_command, unique_temp_path, validate_fps};
+use crate::exec::{
+    ffmpeg_base_args, resolve_optional_tool, run_command, unique_temp_path, validate_fps,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -83,7 +85,10 @@ pub fn build_gif_ffmpeg_palette_args(
     validate_fps(opts.fps)?;
     let mut args = ffmpeg_base_args();
     push_ffmpeg_gif_input_args(&mut args, input, opts);
-    let vf = format!("{},palettegen=stats_mode=diff", build_gif_video_filter(opts));
+    let vf = format!(
+        "{},palettegen=stats_mode=diff",
+        build_gif_video_filter(opts)
+    );
     args.extend(["-vf".into(), vf, palette.to_string_lossy().into_owned()]);
     Ok(args)
 }
@@ -234,12 +239,8 @@ mod tests {
             duration_secs: Some(2.0),
             ..Default::default()
         };
-        let p1 = build_gif_ffmpeg_palette_args(
-            Path::new("in.mp4"),
-            Path::new("pal.png"),
-            &opts,
-        )
-        .unwrap();
+        let p1 = build_gif_ffmpeg_palette_args(Path::new("in.mp4"), Path::new("pal.png"), &opts)
+            .unwrap();
         assert!(p1.contains(&"-ss".to_string()));
         assert!(p1.contains(&"-t".to_string()));
         assert!(p1.iter().any(|a| a.contains("palettegen")));
@@ -262,11 +263,9 @@ mod tests {
             fps: 0.0,
             ..Default::default()
         };
-        assert!(build_gif_ffmpeg_palette_args(
-            Path::new("in.mp4"),
-            Path::new("pal.png"),
-            &opts
-        )
-        .is_err());
+        assert!(
+            build_gif_ffmpeg_palette_args(Path::new("in.mp4"), Path::new("pal.png"), &opts)
+                .is_err()
+        );
     }
 }

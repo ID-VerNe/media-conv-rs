@@ -1,0 +1,242 @@
+//! UI ownership of queue runs and request-scoped results.
+use crate::state::{AppState, AppView, StreamProbe, UiTaskItem};
+use crate::worker::{Export, UiEvent, WorkerBridge, WorkerCommand};
+use mc_core::{ConversionTask, TaskState};
+use mc_queue::{QueueEvent, SchedulerConfig};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+impl AppState {
+    pub fn probe_tools(&mut self, worker: &WorkerBridge) {
+        let request = Uuid::new_v4();
+        self.settings.request = Some(request);
+        worker.send(WorkerCommand::ProbeTools(request));
+    }
+    pub fn export(&mut self, worker: &WorkerBridge, input: PathBuf, output: PathBuf, kind: Export) {
+        if self.exporting.contains_key(&self.view) {
+            return;
+        }
+        let request = Uuid::new_v4();
+        self.exporting.insert(self.view, request);
+        self.exported.remove(&self.view);
+        self.queue.last_single.remove(&self.view);
+        worker.send(WorkerCommand::Export {
+            view: self.view,
+            request,
+            input,
+            output,
+            kind,
+            policy: self.settings.collision_policy,
+        });
+    }
+    pub fn start_single(&mut self, worker: &WorkerBridge, task: ConversionTask) {
+        if self.queue.run.is_some() {
+            return;
+        }
+        self.queue.last_single.insert(self.view, task.id);
+        self.exported.remove(&self.view);
+        self.tasks.push(UiTaskItem {
+            id: task.id,
+            inputs: task.inputs.clone(),
+            output_path: task.output_path.clone(),
+            preset_id: task.output.container.clone(),
+            state: TaskState::Idle,
+            percent: 0.,
+            speed: None,
+            eta_secs: None,
+            error: None,
+            edit: task.edit.clone(),
+            source: task.source,
+            stream_probe: StreamProbe::Idle,
+            standalone: Some(task.clone()),
+            saved_tracks: None,
+            crop_to_fill: task.crop_to_fill,
+        });
+        self.start(worker, vec![task]);
+    }
+    pub fn start(&mut self, worker: &WorkerBridge, tasks: Vec<ConversionTask>) {
+        if self.queue.run.is_some() || tasks.is_empty() {
+            return;
+        }
+        let run = Uuid::new_v4();
+        self.queue.run = Some(run);
+        self.queue.summary = None;
+        for t in self
+            .tasks
+            .iter_mut()
+            .filter(|t| tasks.iter().any(|job| job.id == t.id))
+        {
+            t.state = TaskState::Waiting;
+            t.error = None;
+            t.percent = 0.;
+            t.speed = None;
+            t.eta_secs = None;
+        }
+        worker.send(WorkerCommand::RunBatch {
+            run,
+            tasks,
+            config: SchedulerConfig {
+                max_concurrency: self.settings.max_concurrency,
+                collision_policy: self.settings.collision_policy,
+                post_action: self.settings.post_action,
+                ..Default::default()
+            },
+            caps: self.settings.hw_caps.clone().unwrap_or_default(),
+        });
+    }
+    pub fn cancel(&mut self, worker: &WorkerBridge, id: Uuid, remove: bool) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| {
+            t.id == id
+                && matches!(
+                    t.state,
+                    TaskState::Running | TaskState::Waiting | TaskState::Paused
+                )
+        }) {
+            if remove {
+                self.queue.removing.insert(id);
+            }
+            t.state = TaskState::Cancelling;
+            worker.send(WorkerCommand::CancelTask(id));
+        }
+    }
+    fn update_row(&mut self, id: Uuid, state: TaskState, error: Option<String>) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            if t.state == TaskState::Idle
+                || t.state.is_terminal()
+                || (t.state == TaskState::Cancelling && !state.is_terminal())
+            {
+                return;
+            }
+            t.state = state;
+            t.error = error;
+            if state == TaskState::Finished {
+                t.percent = 100.;
+            }
+            if state.is_terminal() {
+                t.speed = None;
+                t.eta_secs = None;
+                if self.queue.removing.remove(&id) {
+                    self.remove_matching(|t| t.id == id);
+                }
+            }
+        }
+    }
+    pub fn receive(&mut self, event: UiEvent) {
+        use UiEvent::*;
+        let l = self.settings.lang;
+        match event {
+            Queue(run, ev) if self.queue.run == Some(run) => match ev {
+                QueueEvent::OutputPath { task_id, path } => {
+                    if let Some(t) = self.tasks.iter_mut().find(|t| {
+                        t.id == task_id && t.state != TaskState::Idle && !t.state.is_terminal()
+                    }) {
+                        t.output_path = path;
+                    }
+                }
+                QueueEvent::StateChanged {
+                    task_id,
+                    state,
+                    error,
+                } => self.update_row(task_id, state, error),
+                QueueEvent::Progress(p) => {
+                    if let Some(t) = self
+                        .tasks
+                        .iter_mut()
+                        .find(|t| t.id == p.task_id && t.state == TaskState::Running)
+                    {
+                        t.percent = p.percent.min(99.);
+                        t.speed = p.speed;
+                        t.eta_secs = p.eta_secs;
+                    }
+                }
+                QueueEvent::RetryingSoftware { task_id, .. } => {
+                    if let Some(t) = self
+                        .tasks
+                        .iter_mut()
+                        .find(|t| t.id == task_id && t.state == TaskState::Running)
+                    {
+                        t.percent = 0.;
+                        t.speed = None;
+                        t.eta_secs = None;
+                    }
+                }
+                QueueEvent::BatchCompleted { .. } => {}
+            },
+            BatchEnded(run, jobs) if self.queue.run == Some(run) => {
+                let mut totals = [0; 4];
+                for job in jobs {
+                    let index = match job.state {
+                        TaskState::Finished => 0,
+                        TaskState::Skipped => 2,
+                        TaskState::Cancelled => 3,
+                        _ => 1,
+                    };
+                    totals[index] += 1;
+                    if let Some(t) = self.tasks.iter_mut().find(|t| {
+                        t.id == job.id
+                            && t.state != TaskState::Idle
+                            && (!t.state.is_terminal() || t.state == job.state)
+                    }) {
+                        t.output_path = job.output_path;
+                    }
+                    if job.state.is_terminal() {
+                        self.update_row(job.id, job.state, job.last_error);
+                    } else {
+                        self.update_row(job.id, TaskState::Failed, Some("worker stopped".into()));
+                    }
+                }
+                self.queue.run = None;
+                self.queue_paused = false;
+                self.queue.summary = Some(totals);
+                if self.queue.clearing {
+                    self.remove_matching(|_| true);
+                    self.queue.clearing = false;
+                    self.queue.summary = None;
+                }
+            }
+            StreamsProbed { request, result } => self.finish_stream_probe(request, result),
+            MetadataLoaded(id, input, result) => self.metadata.finish(id, input, result),
+            Exported(view, id, result) if self.exporting.get(&view) == Some(&id) => {
+                self.exporting.remove(&view);
+                self.exported.insert(view, result);
+            }
+            Image(id, input, result) => {
+                if let Some(row) = self
+                    .images
+                    .inputs
+                    .iter_mut()
+                    .find(|r| r.id == id && r.input == input)
+                {
+                    row.result = Some(result);
+                    row.pending = false;
+                }
+            }
+            ImagesEnded(result) => {
+                self.images.busy = false;
+                self.images.error = result.err();
+                for row in &mut self.images.inputs {
+                    row.pending = false;
+                }
+            }
+            ToolsProbed(id, caps, tools) if self.settings.request == Some(id) => {
+                self.settings.request = None;
+                self.settings.hw_caps = Some(caps);
+                self.settings.tools_status = tools;
+            }
+            UpdateChecked(res) => {
+                self.settings.checking_update = false;
+                self.settings.update_status = Some(res);
+            }
+            PluginInstalled(res) if self.view == AppView::Settings => {
+                self.status_message = match res {
+                    Ok(path) => format!("{}: {path}", l.text("插件已安装", "Plugin installed")),
+                    Err(e) => format!(
+                        "{}: {e}",
+                        l.text("无法安装，请检查文件", "Check the plugin file")
+                    ),
+                }
+            }
+            _ => {}
+        }
+    }
+}

@@ -1,277 +1,606 @@
-//! Batch conversion queue view.
+//! Fixed batch controls above an independently scrollable, searchable queue.
+use super::{
+    accent_button, card_frame, diagnostic, named, open_folder_in_os, policy_label,
+    reveal_file_in_os, skipped, status_badge, tracks::TrackPicker,
+};
+use crate::{
+    i18n::tr,
+    state::{AppState, StreamProbe, UiTaskItem},
+    theme::SemanticPalette,
+    worker::{WorkerBridge, WorkerCommand},
+};
+use eframe::egui::{self, Ui};
+use mc_core::{CollisionPolicy, TaskState};
+use mc_queue::OutputPlan;
+use std::path::{Path, PathBuf};
 
-use super::{accent_button, card_frame, open_folder_in_os, reveal_file_in_os, status_badge};
-use crate::i18n::tr;
-use crate::state::AppState;
-use crate::theme::SemanticPalette;
-use crate::worker::{WorkerBridge, WorkerCommand};
-use eframe::egui::{self, RichText, Ui};
-use mc_core::TaskState;
-use mc_queue::SchedulerConfig;
-use std::path::PathBuf;
-use uuid::Uuid;
+fn preview(state: &AppState) -> (usize, Vec<PathBuf>) {
+    let mut plan = OutputPlan::default();
+    let mut conflicts = 0;
+    let paths = state
+        .tasks
+        .iter()
+        .map(|t| {
+            let path = &t.output_path;
+            if t.state == TaskState::Idle {
+                if let Ok(Some(next)) = plan.allocate(path, CollisionPolicy::AutoRename) {
+                    if next != *path {
+                        conflicts += 1;
+                    }
+                    if state.settings.collision_policy == CollisionPolicy::AutoRename {
+                        return next;
+                    }
+                }
+            }
+            path.clone()
+        })
+        .collect();
+    (conflicts, paths)
+}
+
+fn matches_filter(t: &UiTaskItem, path: &Path, q: &str, failed: bool) -> bool {
+    (!failed || t.state == TaskState::Failed)
+        && (q.is_empty()
+            || t.inputs
+                .iter()
+                .any(|p| p.to_string_lossy().to_lowercase().contains(q))
+            || path.to_string_lossy().to_lowercase().contains(q))
+}
 
 pub(super) fn render(
     ui: &mut Ui,
     state: &mut AppState,
     worker: &WorkerBridge,
-    palette: &SemanticPalette,
+    p: &SemanticPalette,
 ) {
-    let lang = state.settings.lang;
-
-    // Toolbar
+    use TaskState::*;
+    let l = state.settings.lang;
+    let inactive = state.queue.run.is_none();
+    let ready = state.tasks.iter().filter(|t| t.state == Idle).count();
+    let failed = state.tasks.iter().filter(|t| t.state == Failed).count();
+    let mut submit = None;
+    let open = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::O));
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .button(RichText::new(tr(lang, "action.add_files")).strong())
-            .clicked()
+        let add_label = format!("{}  Ctrl+O", tr(l, "action.add_files"));
+        let add = named(
+            ui.add_enabled(!state.queue.clearing, egui::Button::new(&add_label)),
+            add_label.clone(),
+        );
+        if add.clicked()
+            || (open
+                && !state.queue.clearing
+                && !state.queue.clear_requested
+                && state.queue.preset.is_none())
         {
             if let Some(files) = rfd::FileDialog::new().pick_files() {
                 state.add_files(files);
             }
+            add.request_focus();
         }
-
-        ui.separator();
-        ui.label(tr(lang, "convert.batch_preset"));
-        let mut chosen_preset = state.selected_preset_id.clone();
-        egui::ComboBox::from_id_salt("batch_preset_combo")
-            .selected_text(chosen_preset.as_str())
+        let label = tr(l, "convert.batch_preset");
+        let caption = ui.label(label);
+        let mut selected = state.selected_preset_id.clone();
+        let combo = egui::ComboBox::from_id_salt("batch_preset")
+            .selected_text(&selected)
+            .width(156.)
             .show_ui(ui, |ui| {
-                for p in &state.catalog.presets {
-                    ui.selectable_value(&mut chosen_preset, p.id.clone(), &p.name);
+                for preset in &state.catalog.presets {
+                    ui.selectable_value(&mut selected, preset.id.clone(), &preset.name);
                 }
             });
-        if chosen_preset != state.selected_preset_id {
-            state.apply_batch_preset(&chosen_preset);
+        super::named_combo(combo.response.labelled_by(caption.id), label, &selected);
+        if selected != state.selected_preset_id {
+            state.queue.preset = Some((None, selected));
         }
-
-        ui.separator();
-        ui.label(tr(lang, "convert.concurrency"));
-        ui.add(egui::DragValue::new(&mut state.settings.max_concurrency).range(1..=16));
-
-        ui.separator();
-        if ui
-            .add(accent_button(tr(lang, "action.start_all"), palette))
-            .clicked()
-        {
-            start_all_pending(state, worker);
-        }
-
-        let pause_key = if state.queue_paused {
-            "action.resume"
-        } else {
-            "action.pause"
-        };
-        if ui.button(tr(lang, pause_key)).clicked() {
-            state.queue_paused = !state.queue_paused;
-            if state.queue_paused {
-                worker.send(WorkerCommand::PauseAll);
-                state.status_message = "Pausing active queue...".into();
-            } else {
-                worker.send(WorkerCommand::ResumeAll);
-                state.status_message = "Resuming paused tasks...".into();
+        let label = tr(l, "convert.concurrency");
+        let caption = ui.label(label);
+        named(
+            ui.add_enabled(
+                inactive,
+                egui::DragValue::new(&mut state.settings.max_concurrency).range(1..=16),
+            )
+            .labelled_by(caption.id),
+            label,
+        );
+    });
+    ui.horizontal(|ui| {
+        let label = tr(l, "convert.output_dir");
+        let caption = ui.label(label);
+        let width = (ui.available_width() - 212.).max(100.);
+        let input = super::text_field(ui, &mut state.settings.output_dir, width, label)
+            .labelled_by(caption.id);
+        let browse = named(
+            ui.button(tr(l, "action.browse")),
+            format!("{} {label}", tr(l, "action.browse")),
+        );
+        let mut changed = input.changed();
+        if browse.clicked() {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                state.settings.output_dir = dir.display().to_string();
+                changed = true;
             }
+            browse.request_focus();
         }
-
-        if ui.button(tr(lang, "action.clear_done")).clicked() {
+        if changed {
+            state.queue.pending_dir = ready > 0;
+        }
+        let folder = tr(l, "action.open_folder");
+        if named(ui.button(folder), folder).clicked() {
+            open_folder_in_os(Path::new(&state.settings.output_dir));
+        }
+    });
+    if ready == 0 {
+        state.queue.pending_dir = false;
+    }
+    if state.queue.pending_dir {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(l.text(
+                &format!("将 {ready} 个就绪任务也保存到新目录？"),
+                &format!("Update ready tasks ({ready}) too?"),
+            ));
+            if ui
+                .add_enabled(
+                    !state.settings.output_dir.trim().is_empty(),
+                    egui::Button::new(l.text("更新就绪项", "Update ready tasks")),
+                )
+                .clicked()
+            {
+                state.update_ready_directory();
+            }
+            if ui
+                .button(l.text("仅用于新任务", "New tasks only"))
+                .clicked()
+            {
+                state.queue.pending_dir = false;
+            }
+        });
+    }
+    let (conflicts, paths) = preview(state);
+    let before = state.tasks.len();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!(
+            "{}: {} · {}: {conflicts}",
+            tr(l, "settings.collision"),
+            policy_label(l, state.settings.collision_policy),
+            l.text("就绪项重名", "Ready conflicts")
+        ));
+        if state.queue.undo_preset.is_some()
+            && ui.button(l.text("撤销预设", "Undo preset")).clicked()
+        {
+            super::presets::undo(state);
+        }
+    });
+    let can_start =
+        inactive && !state.queue.pending_dir && !state.settings.output_dir.trim().is_empty();
+    ui.horizontal_wrapped(|ui| {
+        let start = format!("{} ({ready})", l.text("开始就绪任务", "Start ready"));
+        if named(
+            ui.add_enabled(can_start && ready > 0, accent_button(&start, p)),
+            start,
+        )
+        .clicked()
+        {
+            submit = Some(Idle);
+        }
+        if failed > 0
+            && ui
+                .add_enabled(
+                    can_start,
+                    egui::Button::new(format!(
+                        "{} ({failed})",
+                        l.text("重试失败项", "Retry failed")
+                    )),
+                )
+                .clicked()
+        {
+            submit = Some(Failed);
+        }
+        let pause = if state.queue_paused {
+            l.text("恢复队列", "Resume queue")
+        } else {
+            l.text("暂停派发", "Pause dispatch")
+        };
+        if named(
+            ui.add_enabled(!inactive && !state.queue.clearing, egui::Button::new(pause)),
+            pause,
+        )
+        .clicked()
+        {
+            state.queue_paused = !state.queue_paused;
+            worker.send(if state.queue_paused {
+                WorkerCommand::PauseAll
+            } else {
+                WorkerCommand::ResumeAll
+            });
+        }
+        let clear_done = tr(l, "action.clear_done");
+        if named(
+            ui.add_enabled(
+                !state.queue.clearing && state.tasks.iter().any(|t| t.state == Finished),
+                egui::Button::new(clear_done),
+            ),
+            clear_done,
+        )
+        .clicked()
+        {
             state.clear_finished();
         }
-        if ui.button(tr(lang, "action.clear_all")).clicked() {
-            state.clear_all();
+        let clear_all = tr(l, "action.clear_all");
+        if named(
+            ui.add_enabled(
+                !state.tasks.is_empty() && !state.queue.clearing,
+                egui::Button::new(clear_all),
+            ),
+            clear_all,
+        )
+        .clicked()
+        {
+            state.queue.clear_requested = true;
+        }
+        if !state.queue.removed.is_empty()
+            && ui
+                .add_enabled(
+                    !state.queue.clearing,
+                    egui::Button::new(l.text("撤销移除", "Undo removal")),
+                )
+                .clicked()
+        {
+            state.undo_remove();
         }
     });
-
-    ui.add_space(6.0);
-    // Output directory selector
-    ui.horizontal(|ui| {
-        ui.label(tr(lang, "convert.output_dir"));
-        ui.add(
-            egui::TextEdit::singleline(&mut state.settings.output_dir)
-                .desired_width((ui.available_width() - 180.0).max(160.0)),
-        );
-        if ui.button(tr(lang, "action.browse")).clicked() {
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                state.settings.output_dir = dir.to_string_lossy().into_owned();
-            }
-        }
-        if ui.button(tr(lang, "action.open_folder")).clicked() {
-            open_folder_in_os(&PathBuf::from(&state.settings.output_dir));
-        }
-    });
-
-    ui.add_space(10.0);
-    if state.tasks.is_empty() {
-        card_frame(palette, 32).show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new(tr(lang, "convert.drop_hint"))
-                        .size(15.0)
-                        .color(palette.text_secondary),
-                );
-                ui.add_space(8.0);
-                ui.label(RichText::new(tr(lang, "convert.empty")).color(palette.text_muted));
+    if let Some(status) = submit {
+        let jobs = state
+            .tasks
+            .iter()
+            .filter(|t| t.state == status)
+            .filter_map(|t| state.build_conversion_task(t))
+            .collect();
+        state.start(worker, jobs);
+    }
+    if state.queue_paused {
+        ui.label(l.text(
+            "当前文件会继续转换，其余任务暂不开始。",
+            "Running files will finish. Waiting tasks are on hold.",
+        ));
+    }
+    if state.queue.clear_requested {
+        let running = state
+            .tasks
+            .iter()
+            .filter(|t| matches!(t.state, Running | Cancelling))
+            .count();
+        let waiting = state
+            .tasks
+            .iter()
+            .filter(|t| matches!(t.state, Waiting | Paused))
+            .count();
+        let modal = egui::Modal::new("clear_queue".into()).show(ui.ctx(), |ui| {
+            ui.set_max_width(390.);
+            ui.label(l.text(
+                &format!("{running} 项运行，{waiting} 项等待。清空将取消未完成的输出。"),
+                &format!(
+                    "Running: {running}. Waiting: {waiting}. Clearing discards unfinished output."
+                ),
+            ));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(l.text("返回", "Back")).clicked() {
+                    state.queue.clear_requested = false;
+                }
+                if ui.button(tr(l, "action.clear_done")).clicked() {
+                    state.clear_finished();
+                    state.queue.clear_requested = false;
+                }
+                if ui
+                    .button(l.text("取消并清空", "Cancel and clear"))
+                    .clicked()
+                {
+                    state.queue.clear_requested = false;
+                    if state.queue.run.is_some() {
+                        state.queue.clearing = true;
+                        for t in &mut state.tasks {
+                            if matches!(t.state, Waiting | Paused | Running) {
+                                t.state = Cancelling;
+                            }
+                        }
+                        worker.send(WorkerCommand::CancelAll);
+                    } else {
+                        state.remove_matching(|_| true);
+                        state.queue.summary = None;
+                    }
+                }
             });
+        });
+        if modal.should_close() {
+            state.queue.clear_requested = false;
+        }
+    }
+    if state.tasks.is_empty() {
+        card_frame(p, 24).show(ui, |ui| {
+            ui.label(tr(l, "convert.drop_hint"));
+            ui.label(tr(l, "convert.empty"));
         });
         return;
     }
-
-    let mut action_remove: Option<Uuid> = None;
-    let mut action_edit: Option<Uuid> = None;
-    let mut action_cancel: Option<Uuid> = None;
-    let mut action_open_dir: Option<PathBuf> = None;
-    let mut action_reveal: Option<PathBuf> = None;
-    let mut preset_updates: Vec<(Uuid, String)> = Vec::new();
-
-    for task in &state.tasks {
-        card_frame(palette, 10).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(task.display_name())
-                            .strong()
-                            .color(palette.text_primary),
-                    );
-                    ui.label(
-                        RichText::new(format!("-> {}", task.output_name()))
-                            .size(12.0)
-                            .color(palette.text_muted),
-                    );
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(tr(lang, "action.remove")).clicked() {
-                        action_remove = Some(task.id);
-                    }
-                    if matches!(task.state, TaskState::Running | TaskState::Waiting)
-                        && ui.button(tr(lang, "action.cancel")).clicked()
-                    {
-                        action_cancel = Some(task.id);
-                    }
-                    if task.state == TaskState::Finished
-                        && ui.button(tr(lang, "action.reveal")).clicked()
-                    {
-                        action_reveal = Some(task.output_path.clone());
-                    }
-                    if ui.button(tr(lang, "action.open_folder")).clicked() {
-                        if let Some(parent) = task.output_path.parent() {
-                            action_open_dir = Some(parent.to_path_buf());
-                        }
-                    }
-                    if ui.button(tr(lang, "action.edit")).clicked() {
-                        action_edit = Some(task.id);
-                    }
-
-                    // Per-item preset picker
-                    let mut item_preset = task.preset_id.clone();
-                    egui::ComboBox::from_id_salt(("item_preset", task.id))
-                        .selected_text(item_preset.as_str())
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            for p in &state.catalog.presets {
-                                ui.selectable_value(&mut item_preset, p.id.clone(), &p.name);
+    let was_filtered = !state.queue.search.trim().is_empty() || state.queue.failed_only;
+    ui.horizontal_wrapped(|ui| {
+        let label = l.text("查找任务 Ctrl+F", "Find task Ctrl+F");
+        ui.label(label);
+        let search = super::text_field(ui, &mut state.queue.search, 170., label);
+        if !state.queue.clear_requested
+            && state.queue.preset.is_none()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
+        {
+            search.request_focus();
+        }
+        let failed = l.text("仅失败", "Failed only");
+        named(ui.checkbox(&mut state.queue.failed_only, failed), failed);
+        let clear = l.text("清除筛选", "Clear filters");
+        if named(ui.button(clear), clear).clicked() {
+            state.queue.search.clear();
+            state.queue.failed_only = false;
+        }
+    });
+    if let Some([ok, err, skip, cancel]) = state.queue.summary {
+        ui.label(l.text(
+            &format!("上次执行：完成 {ok} · 失败 {err} · 跳过 {skip} · 取消 {cancel}"),
+            &format!(
+                "Last run: {ok} finished · {err} failed · {skip} skipped · {cancel} cancelled"
+            ),
+        ));
+    }
+    ui.separator();
+    let paths = if before != state.tasks.len() {
+        preview(state).1
+    } else {
+        paths
+    };
+    let q = state.queue.search.trim().to_lowercase();
+    if was_filtered && q.is_empty() && !state.queue.failed_only {
+        state.queue.scroll_to = state.queue.first_visible;
+    }
+    let scroll_to = state.queue.scroll_to.take();
+    state.queue.first_visible = None;
+    let mut remove = None;
+    let mut cancel = None;
+    let mut edit = None;
+    egui::ScrollArea::vertical()
+        .id_salt("queue_rows")
+        // Reveal a focused control or a requested task on the next frame.
+        .animated(false)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let mut visible = 0;
+            for (i, t) in state.tasks.iter_mut().enumerate() {
+                let path = &paths[i];
+                if !matches_filter(t, path, &q, state.queue.failed_only) {
+                    continue;
+                }
+                visible += 1;
+                ui.push_id(t.id, |ui| {
+                    let card = card_frame(p, 10).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let input = t
+                            .inputs
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let name = format!("{}. {}", i + 1, input);
+                        ui.add(egui::Label::new(egui::RichText::new(&name).strong()).wrap());
+                        ui.add(
+                            egui::Label::new(format!(
+                                "{} → {}",
+                                if t.state == Idle {
+                                    l.text("计划", "Planned")
+                                } else {
+                                    tr(l, "convert.output_dir")
+                                },
+                                path.display()
+                            ))
+                            .wrap(),
+                        );
+                        let (badge, color) = status_badge(l, t.state, p);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(color, badge);
+                            if t.can_edit() {
+                                let mut selected = t.preset_id.clone();
+                                let combo = egui::ComboBox::from_id_salt(("preset", t.id))
+                                    .selected_text(&selected)
+                                    .width(150.)
+                                    .show_ui(ui, |ui| {
+                                        for pr in &state.catalog.presets {
+                                            ui.selectable_value(
+                                                &mut selected,
+                                                pr.id.clone(),
+                                                &pr.name,
+                                            );
+                                        }
+                                    });
+                                super::named_combo(
+                                    combo.response,
+                                    format!("{} {name}", tr(l, "convert.col_preset")),
+                                    &selected,
+                                );
+                                if selected != t.preset_id {
+                                    state.queue.preset = Some((Some(t.id), selected));
+                                }
+                                if named(
+                                    ui.button(tr(l, "action.edit")),
+                                    format!("{} {name}", tr(l, "action.edit")),
+                                )
+                                .clicked()
+                                {
+                                    edit = Some(t.id);
+                                }
+                            } else {
+                                ui.label(&t.preset_id);
+                            }
+                            if matches!(t.state, Running | Waiting | Paused) {
+                                if named(
+                                    ui.button(tr(l, "action.cancel")),
+                                    format!("{} {name}", tr(l, "action.cancel")),
+                                )
+                                .clicked()
+                                {
+                                    cancel = Some((t.id, false));
+                                }
+                                let text = l.text("取消并移除", "Cancel and remove");
+                                if named(ui.button(text), format!("{text} {name}")).clicked() {
+                                    cancel = Some((t.id, true));
+                                }
+                            } else if t.state != Cancelling && !state.queue.clearing {
+                                if named(
+                                    ui.button(tr(l, "action.remove")),
+                                    format!("{} {name}", tr(l, "action.remove")),
+                                )
+                                .clicked()
+                                {
+                                    remove = Some(t.id);
+                                }
+                                let requeue = l.text("重新加入", "Requeue");
+                                if matches!(t.state, Skipped | Failed | Cancelled | Stopped)
+                                    && named(
+                                        ui.add_enabled(inactive, egui::Button::new(requeue)),
+                                        format!("{requeue} {name}"),
+                                    )
+                                    .clicked()
+                                {
+                                    t.state = Idle;
+                                    t.percent = 0.;
+                                    t.error = None;
+                                }
+                            }
+                            if matches!(t.state, Finished | Skipped)
+                                && named(
+                                    ui.button(tr(l, "action.reveal")),
+                                    format!("{} {}", tr(l, "action.reveal"), path.display()),
+                                )
+                                .clicked()
+                            {
+                                reveal_file_in_os(path);
+                            }
+                            if named(
+                                ui.button(tr(l, "action.open_folder")),
+                                format!("{} {}", tr(l, "action.open_folder"), path.display()),
+                            )
+                            .clicked()
+                            {
+                                if let Some(dir) = path.parent() {
+                                    open_folder_in_os(dir);
+                                }
+                            }
+                            let copy = l.text("复制路径", "Copy paths");
+                            if named(ui.button(copy), format!("{copy} {name}")).clicked() {
+                                ui.ctx().copy_text(format!("{input}\n{}", path.display()));
                             }
                         });
-                    if item_preset != task.preset_id {
-                        preset_updates.push((task.id, item_preset));
+                        if t.state == Skipped {
+                            ui.label(skipped(l));
+                        }
+                        if t.can_edit() {
+                            if let (Some(input), Ok(pr)) =
+                                (t.inputs.first(), state.catalog.get(&t.preset_id))
+                            {
+                                if let Some(s) =
+                                    t.edit.scale.as_ref().or(pr.scale.as_ref()).filter(|_| {
+                                        pr.output.video_codec != mc_core::VideoCodec::None
+                                    })
+                                {
+                                    if let (Some(w), Some(h)) = (s.width, s.height) {
+                                        ui.horizontal_wrapped(|ui| {
+                                            let src = match &t.stream_probe {
+                                                StreamProbe::Ready(info) => info
+                                                    .video_streams
+                                                    .iter()
+                                                    .find(|v| {
+                                                        t.edit
+                                                            .streams
+                                                            .video_index
+                                                            .map_or(true, |idx| idx == v.index)
+                                                    })
+                                                    .map(|v| format!("{}×{}", v.width, v.height)),
+                                                _ => None,
+                                            };
+                                            ui.label(format!(
+                                                "{} → {w}×{h} {}",
+                                                src.unwrap_or_else(|| l
+                                                    .text("源画面", "Source")
+                                                    .into()),
+                                                pr.output
+                                                    .fps
+                                                    .map(|f| format!("{f} fps"))
+                                                    .unwrap_or_default()
+                                            ));
+                                            if t.edit.scale.is_some() {
+                                                ui.label(l.text(
+                                                    "手动尺寸优先",
+                                                    "Custom size overrides preset",
+                                                ));
+                                            }
+                                            ui.radio_value(
+                                                &mut t.crop_to_fill,
+                                                false,
+                                                l.text("等比补边", "Fit and pad"),
+                                            );
+                                            ui.radio_value(
+                                                &mut t.crop_to_fill,
+                                                true,
+                                                l.text("居中裁切", "Center crop"),
+                                            );
+                                        });
+                                    }
+                                }
+                                TrackPicker {
+                                    input,
+                                    probe: &mut t.stream_probe,
+                                    selection: &mut t.edit.streams,
+                                    output: &pr.output,
+                                    strip_audio: &mut t.edit.strip_audio,
+                                }
+                                .show(ui, l, worker);
+                            }
+                        }
+                        if matches!(t.state, Running | Finished | Cancelling) {
+                            let mut text = format!("{:.1}%", t.percent);
+                            if let Some(speed) = t.speed {
+                                text += &format!(" · {speed:.2}×");
+                            }
+                            if let Some(eta) = t.eta_secs {
+                                text += &format!(" · ETA {eta:.0}s");
+                            }
+                            ui.add(
+                                egui::ProgressBar::new(t.percent / 100.)
+                                    .text(text)
+                                    .fill(p.accent_primary),
+                            );
+                        }
+                        if let Some(e) = &t.error {
+                            diagnostic(ui, l, e);
+                        }
+                    });
+                    if state.queue.first_visible.is_none() && ui.is_rect_visible(card.response.rect)
+                    {
+                        state.queue.first_visible = Some(t.id);
                     }
-
-                    let (badge_text, badge_color) = status_badge(lang, task.state, palette);
-                    ui.label(
-                        RichText::new(format!("[{badge_text}]"))
-                            .strong()
-                            .color(badge_color),
-                    );
+                    if scroll_to == Some(t.id) {
+                        card.response.scroll_to_me(Some(egui::Align::Min));
+                    }
                 });
-            });
-
-            ui.add_space(4.0);
-            let mut detail = format!("{:.1}%", task.percent);
-            if let Some(spd) = task.speed {
-                detail.push_str(&format!("  |  {spd:.2}x"));
             }
-            if let Some(eta) = task.eta_secs {
-                detail.push_str(&format!("  |  ETA {eta:.0}s"));
-            }
-            ui.add(
-                egui::ProgressBar::new((task.percent / 100.0).clamp(0.0, 1.0))
-                    .text(detail)
-                    .fill(palette.accent_primary),
-            );
-            if let Some(err) = &task.error {
-                ui.label(RichText::new(err).size(12.0).color(palette.status_danger));
+            if visible == 0 {
+                ui.label(l.text(
+                    "没有匹配任务。请清除筛选。",
+                    "No matching tasks. Clear filters to see all tasks.",
+                ));
             }
         });
-        ui.add_space(6.0);
+    if let Some(id) = remove {
+        state.remove_matching(|t| t.id == id);
     }
-
-    for (id, pid) in preset_updates {
-        let ext = state
-            .catalog
-            .get(&pid)
-            .map(|p| p.output.container.clone())
-            .unwrap_or_else(|_| "mp4".into());
-        if let Some(t) = state.tasks.iter_mut().find(|t| t.id == id) {
-            t.preset_id = pid;
-            let mut out = t.output_path.clone();
-            out.set_extension(&ext);
-            t.output_path = out;
-        }
+    if let Some((id, remove)) = cancel {
+        state.cancel(worker, id, remove);
     }
-    if let Some(id) = action_remove {
-        state.remove_task(id);
-    }
-    if let Some(id) = action_cancel {
-        worker.send(WorkerCommand::CancelTask(id));
-        if let Some(t) = state.tasks.iter_mut().find(|t| t.id == id) {
-            t.state = TaskState::Cancelled;
-        }
-    }
-    if let Some(id) = action_edit {
+    if let Some(id) = edit {
         state.open_task_in_quick_edit(id);
     }
-    if let Some(dir) = action_open_dir {
-        open_folder_in_os(&dir);
-    }
-    if let Some(file) = action_reveal {
-        reveal_file_in_os(&file);
-    }
-}
-
-fn start_all_pending(state: &mut AppState, worker: &WorkerBridge) {
-    let mut to_run = Vec::new();
-    let mut queued_ids = Vec::new();
-    for item in &state.tasks {
-        if matches!(
-            item.state,
-            TaskState::Idle | TaskState::Failed | TaskState::Cancelled
-        ) {
-            if let Some(task) = state.build_conversion_task(item) {
-                queued_ids.push(item.id);
-                to_run.push(task);
-            }
-        }
-    }
-    for id in queued_ids {
-        if let Some(item) = state.tasks.iter_mut().find(|t| t.id == id) {
-            item.state = TaskState::Waiting;
-            item.error = None;
-            item.percent = 0.0;
-        }
-    }
-    if to_run.is_empty() {
-        state.status_message = "No pending tasks to start.".into();
-        return;
-    }
-    let config = SchedulerConfig {
-        max_concurrency: state.settings.max_concurrency.max(1),
-        collision_policy: state.settings.collision_policy,
-        post_action: state.settings.post_action,
-        ..Default::default()
-    };
-    let caps = state.settings.hw_caps.clone().unwrap_or_default();
-    state.status_message = format!("Queued {} task(s)...", to_run.len());
-    worker.send(WorkerCommand::RunBatch {
-        tasks: to_run,
-        config,
-        caps,
-    });
 }

@@ -31,7 +31,12 @@ impl OutputImageFormat {
     }
 
     pub fn from_str_lossy(s: &str) -> Option<Self> {
-        match s.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        match s
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "jpg" | "jpeg" => Some(Self::Jpg),
             "png" => Some(Self::Png),
             "webp" => Some(Self::Webp),
@@ -107,8 +112,14 @@ pub fn build_image_convert_args(
         vf.push(format!("crop={w}:{h}:{x}:{y}"));
     }
     if opts.width.is_some() || opts.height.is_some() {
-        let w = opts.width.map(|v| v.to_string()).unwrap_or_else(|| "-1".into());
-        let h = opts.height.map(|v| v.to_string()).unwrap_or_else(|| "-1".into());
+        let w = opts
+            .width
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-1".into());
+        let h = opts
+            .height
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-1".into());
         vf.push(format!("scale={w}:{h}:flags=lanczos"));
     }
     match opts.rotate_deg {
@@ -144,7 +155,12 @@ pub fn build_image_convert_args(
             }
         }
         OutputImageFormat::Avif => {
-            args.extend(["-c:v".into(), "libaom-av1".into(), "-still-picture".into(), "1".into()]);
+            args.extend([
+                "-c:v".into(),
+                "libaom-av1".into(),
+                "-still-picture".into(),
+                "1".into(),
+            ]);
             if let Some(q) = opts.quality {
                 args.extend(["-crf".into(), map_avif_crf(q).to_string()]);
             }

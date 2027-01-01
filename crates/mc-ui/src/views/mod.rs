@@ -9,13 +9,14 @@ mod metadata;
 mod presets;
 mod settings;
 mod tools;
+mod tracks;
 
 use crate::i18n::{tr, Lang};
 use crate::state::{AppState, AppView};
 use crate::theme::{SemanticPalette, ThemeMode};
 use crate::worker::WorkerBridge;
 use eframe::egui::{self, RichText, Ui};
-use mc_core::TaskState;
+use mc_core::{CollisionPolicy, TaskState};
 
 pub fn render_top_bar(
     ctx: &egui::Context,
@@ -41,21 +42,24 @@ pub fn render_top_bar(
                         .size(14.0)
                         .color(palette.text_secondary),
                 );
+                if state.settings.saved != state.settings.config() {
+                    ui.label(lang.text("尚未保存 · 设置", "Unsaved · Settings"));
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let theme_label = match state.settings.theme {
                         ThemeMode::Dark => tr(lang, "settings.theme_light"),
                         ThemeMode::Light => tr(lang, "settings.theme_dark"),
                     };
-                    if ui
-                        .button(format!("{}: {theme_label}", tr(lang, "action.theme_toggle")))
-                        .clicked()
-                    {
+                    let theme = format!("{}: {theme_label}", tr(lang, "action.theme_toggle"));
+                    if named(ui.button(&theme), theme).clicked() {
                         state.settings.theme = state.settings.theme.toggle();
+                        state.status_message.clear();
                         *theme_changed = true;
                     }
-                    if ui.button(state.settings.lang.display_name()).clicked() {
+                    if named(ui.button(lang.display_name()), lang.display_name()).clicked() {
                         state.settings.lang = state.settings.lang.toggle();
+                        state.status_message.clear();
                     }
                 });
             });
@@ -82,29 +86,80 @@ pub fn render_sidebar(ctx: &egui::Context, state: &mut AppState, palette: &Seman
                 } else {
                     palette.text_primary
                 };
-                let btn = egui::Button::new(RichText::new(tr(lang, view.i18n_key())).color(text_color))
-                    .fill(fill)
-                    .min_size(egui::vec2(ui.available_width(), 34.0));
-                if ui.add(btn).clicked() {
+                let btn =
+                    egui::Button::new(RichText::new(tr(lang, view.i18n_key())).color(text_color))
+                        .fill(fill)
+                        .min_size(egui::vec2(ui.available_width(), 34.0));
+                if named(ui.add(btn), tr(lang, view.i18n_key())).clicked() {
                     state.navigate(view);
                 }
             }
         });
 }
 
-pub fn render_bottom_status(ctx: &egui::Context, state: &AppState, palette: &SemanticPalette) {
-    if state.status_message.is_empty() {
+pub fn render_bottom_status(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    worker: &WorkerBridge,
+    palette: &SemanticPalette,
+) {
+    let lang = state.settings.lang;
+    let active = state.queue.run.is_some() && state.view != AppView::Convert;
+    if (state.status_message.is_empty() || state.view != AppView::Settings) && !active {
         return;
     }
     egui::TopBottomPanel::bottom("status_bar")
-        .exact_height(28.0)
         .frame(bar_frame(palette, egui::Margin::symmetric(14, 4)))
         .show(ctx, |ui| {
-            ui.label(
-                RichText::new(&state.status_message)
-                    .size(12.0)
-                    .color(palette.text_secondary),
-            );
+            if state.view == AppView::Settings && !state.status_message.is_empty() {
+                ui.label(&state.status_message);
+            }
+            if active {
+                ui.horizontal_wrapped(|ui| {
+                    let current = state.tasks.iter().enumerate().find(|(_, t)| {
+                        matches!(
+                            t.state,
+                            TaskState::Running
+                                | TaskState::Waiting
+                                | TaskState::Paused
+                                | TaskState::Cancelling
+                        )
+                    });
+                    if let Some((index, t)) = current {
+                        let id = t.id;
+                        let view = ui.button(lang.text("查看队列", "View queue")).clicked();
+                        let task_label = format!(
+                            "#{} · {} {:.0}%",
+                            index + 1,
+                            status_badge(lang, t.state, palette).0,
+                            t.percent
+                        );
+                        ui.label(&task_label);
+                        if named(
+                            ui.add_enabled(
+                                t.state != TaskState::Cancelling,
+                                egui::Button::new(format!(
+                                    "{} #{}",
+                                    tr(lang, "action.cancel"),
+                                    index + 1
+                                )),
+                            ),
+                            format!(
+                                "{} {task_label} {}",
+                                tr(lang, "action.cancel"),
+                                t.output_path.display()
+                            ),
+                        )
+                        .clicked()
+                        {
+                            state.cancel(worker, id, false);
+                        }
+                        if view {
+                            state.show_queue_task(id);
+                        }
+                    }
+                });
+            }
         });
 }
 
@@ -121,18 +176,98 @@ pub fn render_main_view(
                 .inner_margin(egui::Margin::same(16)),
         )
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match state.view {
-                AppView::Convert => convert::render(ui, state, worker, palette),
-                AppView::Compress => compress::render(ui, state, worker, palette),
-                AppView::Merge => merge::render(ui, state, worker, palette),
-                AppView::QuickEdit => edit::render(ui, state, worker, palette),
-                AppView::GifTools => tools::render(ui, state, worker, palette),
-                AppView::Images => images::render(ui, state, worker, palette),
-                AppView::Metadata => metadata::render(ui, state, worker, palette),
-                AppView::Presets => presets::render(ui, state, palette),
-                AppView::Settings => settings::render(ui, state, worker, palette),
-            });
+            let l = state.settings.lang;
+            if state.view != AppView::Settings
+                && state.settings.request.is_none()
+                && state
+                    .settings
+                    .tools_status
+                    .iter()
+                    .any(|t| !t.available && t.required())
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        palette.status_warning,
+                        l.text(
+                            "缺少 FFmpeg 或 ffprobe。安装后重新检测。",
+                            "Install missing FFmpeg or ffprobe, then check again.",
+                        ),
+                    );
+                    if ui
+                        .button(l.text("查看工具状态", "View tool status"))
+                        .clicked()
+                    {
+                        state.navigate(AppView::Settings);
+                        state.settings.show_tools = true;
+                    }
+                });
+            }
+            if state.view == AppView::Convert {
+                convert::render(ui, state, worker, palette);
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt(state.view)
+                .animated(false)
+                .show(ui, |ui| {
+                    match state.view {
+                        AppView::Convert => {}
+                        AppView::Compress => compress::render(ui, state, worker, palette),
+                        AppView::Merge => merge::render(ui, state, worker, palette),
+                        AppView::QuickEdit => edit::render(ui, state, worker, palette),
+                        AppView::GifTools => tools::render(ui, state, worker, palette),
+                        AppView::Images => images::render(ui, state, worker, palette),
+                        AppView::Metadata => metadata::render(ui, state, worker, palette),
+                        AppView::Presets => presets::render(ui, state, palette),
+                        AppView::Settings => settings::render(ui, state, worker, palette),
+                    }
+                    if let Some(&id) = state.queue.last_single.get(&state.view) {
+                        if let Some(t) = state.tasks.iter().find(|t| t.id == id) {
+                            let (badge, color) = status_badge(l, t.state, palette);
+                            ui.colored_label(
+                                color,
+                                format!(
+                                    "{} · {badge} {:.0}%",
+                                    l.text("上次提交", "Last submission"),
+                                    t.percent
+                                ),
+                            );
+                            ui.label(t.output_path.display().to_string());
+                            if let Some(e) = &t.error {
+                                diagnostic(ui, l, e);
+                            }
+                            if matches!(t.state, TaskState::Finished | TaskState::Skipped)
+                                && ui.button(tr(l, "action.reveal")).clicked()
+                            {
+                                reveal_file_in_os(&t.output_path);
+                            }
+                        }
+                    }
+                    if state.exporting.contains_key(&state.view) {
+                        ui.spinner();
+                        ui.label(l.text("正在导出…", "Exporting…"));
+                    }
+                    if let Some(result) = state.exported.get(&state.view) {
+                        match result {
+                            Err(e) => diagnostic(ui, l, e),
+                            Ok(None) => {
+                                ui.label(skipped(l));
+                            }
+                            Ok(Some(path)) => {
+                                ui.label(format!(
+                                    "{}: {}",
+                                    tr(l, "status.finished"),
+                                    path.display()
+                                ));
+                                if ui.button(tr(l, "action.reveal")).clicked() {
+                                    reveal_file_in_os(path);
+                                }
+                            }
+                        }
+                    }
+                });
         });
+    presets::confirm(ctx, state);
 }
 
 /// Shared panel frame for top bar, sidebar, and status bar.
@@ -145,7 +280,13 @@ pub(super) fn bar_frame(palette: &SemanticPalette, margin: egui::Margin) -> egui
 
 /// Shared surface card container used across workspace views.
 pub(super) fn card_frame(palette: &SemanticPalette, margin: i8) -> egui::Frame {
-    card_frame_styled(palette, palette.bg_surface, palette.border_subtle, 6, margin)
+    card_frame_styled(
+        palette,
+        palette.bg_surface,
+        palette.border_subtle,
+        6,
+        margin,
+    )
 }
 
 /// Variant card frame allowing custom fill, border color, and corner radius.
@@ -169,30 +310,252 @@ pub(super) fn accent_button(label: &str, palette: &SemanticPalette) -> egui::But
         .fill(palette.accent_primary)
 }
 
+pub(super) enum Picker {
+    Open,
+    Save,
+    Folder,
+}
+
+fn probe_file(input: &str, probe: &mut crate::state::StreamProbe, worker: &WorkerBridge) {
+    let input = std::path::PathBuf::from(input.trim());
+    if matches!(probe, crate::state::StreamProbe::Idle) && input.is_file() {
+        let request = uuid::Uuid::new_v4();
+        *probe = crate::state::StreamProbe::Loading(request);
+        worker.send(crate::worker::WorkerCommand::ProbeStreams { input, request });
+    }
+}
+
+fn named(r: egui::Response, label: impl Into<String>) -> egui::Response {
+    r.ctx
+        .accesskit_node_builder(r.id, |n| n.set_label(label.into()));
+    if r.gained_focus() {
+        r.scroll_to_me(None);
+    }
+    if r.has_focus() && r.interact_rect.is_positive() {
+        r.ctx
+            .layer_painter(r.layer_id)
+            .with_clip_rect(r.interact_rect.expand(4.))
+            .rect_stroke(
+                r.rect.expand(2.),
+                4.,
+                egui::Stroke::new(2.0_f32, r.ctx.style().visuals.text_color()),
+                egui::StrokeKind::Outside,
+            );
+    }
+    r
+}
+
+fn named_combo(response: egui::Response, label: impl Into<String>, value: &str) {
+    response
+        .ctx
+        .accesskit_node_builder(response.id, |node| node.set_value(value));
+    named(response, label);
+}
+
+/// egui 0.31 advertises editable text through UIA, but TextEdit does not
+/// consume AccessKit's SetValue. Route it through the same validation, dirty
+/// tracking and source-change handling as typing and native file selection.
+fn text_field(ui: &mut Ui, value: &mut String, width: f32, label: &str) -> egui::Response {
+    use egui::accesskit::{Action, ActionData};
+    let mut field = ui.add(egui::TextEdit::singleline(&mut *value).desired_width(width));
+    if field.enabled() && ui.memory(|m| m.allows_interaction(field.layer_id)) {
+        ui.ctx()
+            .accesskit_node_builder(field.id, |node| node.add_action(Action::SetValue));
+        ui.input(|input| {
+            for request in input.accesskit_action_requests(field.id, Action::SetValue) {
+                if let Some(ActionData::Value(text)) = &request.data {
+                    if !text.contains(['\r', '\n', '\0']) && text.as_ref() != value {
+                        value.clear();
+                        value.push_str(text);
+                        field.mark_changed();
+                    }
+                }
+            }
+        });
+        if field.changed() {
+            ui.ctx().request_repaint();
+        }
+    }
+    named(field, label)
+}
+
 pub(super) fn path_picker_row(
     ui: &mut Ui,
     lang: Lang,
     label: &str,
     value: &mut String,
-    is_save: bool,
-) {
+    kind: Picker,
+) -> egui::Response {
     ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(
-            egui::TextEdit::singleline(value)
-                .desired_width((ui.available_width() - 180.0).max(160.0)),
+        let caption = ui.label(label);
+        let width = (ui.available_width() - 104.0).max(100.0);
+        let field = text_field(ui, value, width, label).labelled_by(caption.id);
+        let browse = named(
+            ui.button(tr(lang, "action.browse")),
+            format!("{} {label}", tr(lang, "action.browse")),
         );
-        if ui.button(tr(lang, "action.browse")).clicked() {
-            let picked = if is_save {
-                rfd::FileDialog::new().save_file()
-            } else {
-                rfd::FileDialog::new().pick_file()
+        if browse.clicked() {
+            let dialog = rfd::FileDialog::new();
+            let picked = match kind {
+                Picker::Open => dialog.pick_file(),
+                Picker::Save => dialog.save_file(),
+                Picker::Folder => dialog.pick_folder(),
             };
+            browse.request_focus();
             if let Some(p) = picked {
                 *value = p.to_string_lossy().into_owned();
             }
         }
+        field
+    })
+    .inner
+}
+
+fn skipped(lang: Lang) -> &'static str {
+    lang.text(
+        "已跳过：同名目标已存在，原文件未改动。",
+        "Skipped. The existing file is unchanged.",
+    )
+}
+fn policy_label(lang: Lang, p: CollisionPolicy) -> &'static str {
+    match p {
+        CollisionPolicy::AutoRename => tr(lang, "settings.collision_rename"),
+        CollisionPolicy::Skip => tr(lang, "settings.collision_skip"),
+        CollisionPolicy::Overwrite => lang.text(
+            "按顺序覆盖，保留最后成功的一份",
+            "Replace in order; keep the last successful output",
+        ),
+    }
+}
+fn destination(ui: &mut Ui, state: &AppState, output: &str) {
+    let l = state.settings.lang;
+    ui.label(format!(
+        "{}: {}",
+        tr(l, "settings.collision"),
+        policy_label(l, state.settings.collision_policy)
+    ));
+    if !output.trim().is_empty() {
+        let path = std::path::Path::new(output.trim());
+        let planned = if path.is_dir() {
+            None
+        } else {
+            mc_queue::OutputPlan::default()
+                .allocate(path, state.settings.collision_policy)
+                .ok()
+                .flatten()
+        };
+        ui.add(
+            egui::Label::new(format!(
+                "→ {}",
+                planned.as_deref().unwrap_or(path).display()
+            ))
+            .wrap(),
+        );
+        if path.is_file() && state.settings.collision_policy == CollisionPolicy::Skip {
+            ui.label(l.text(
+                "目标已存在，将跳过。",
+                "This file exists and will be skipped.",
+            ));
+        }
+    }
+}
+// Only the concat preflight emits this prefix. Paths such as `clip 2.mkv`
+// also occur in unrelated probe errors and must not be treated as a segment.
+fn merge_diagnostic(l: Lang, detail: &str) -> Option<String> {
+    let (number, rest) = detail
+        .strip_prefix("invalid stream selection: clip ")?
+        .split_once(" (")?;
+    let n = number.parse::<usize>().ok()?;
+    let (_, reason) = rest.split_once("): ")?;
+    let issue = if reason.starts_with("stream count ") {
+        l.text(
+            "轨道数与首段不同",
+            "track count differs from the first clip",
+        )
+    } else if let Some(stream) = reason.strip_prefix("stream #") {
+        match stream.split_whitespace().nth(1)?.trim_end_matches(':') {
+            "width" | "height" | "sample_aspect_ratio" => {
+                l.text("画面尺寸或比例不一致", "frame size or aspect ratio differs")
+            }
+            "sample_rate" | "channels" | "channel_layout" | "sample_fmt" => {
+                l.text("音频参数不一致", "audio settings differ")
+            }
+            "time_base" | "r_frame_rate" => {
+                l.text("时间基或帧率不一致", "time base or frame rate differs")
+            }
+            _ => l.text(
+                "轨道类型或编码参数不一致",
+                "track type or codec settings differ",
+            ),
+        }
+    } else {
+        return Some(
+            l.text(
+                &format!("无法读取第 {n} 段。请检查文件是否完整，或移除此段。"),
+                &format!("Cannot read clip {n}. Check the file or remove this clip."),
+            )
+            .into(),
+        );
+    };
+    Some(
+        l.text(
+            &format!("第 {n} 段{issue}。请先转为相同规格，或移除此段。"),
+            &format!("Clip {n}: {issue}. Convert to match or remove this clip."),
+        )
+        .into(),
+    )
+}
+
+fn diagnostic(ui: &mut Ui, l: Lang, detail: &str) {
+    let summary = if detail.contains("embedded subtitles cannot") {
+        l.text(
+            "变速无法同步内嵌字幕。恢复 1× 或取消字幕选择。",
+            "Reset speed to 1× or deselect embedded subtitles.",
+        )
+        .into()
+    } else if detail.contains("cannot copy subtitle") {
+        l.text(
+            "无法原样复制此字幕。改用兼容的 MKV 预设或转码字幕。",
+            "Use a compatible MKV preset or transcode subtitles.",
+        )
+        .into()
+    } else if detail.contains("output matches input") {
+        l.text(
+            "目标与源文件或其他项的成品相同。请选择其他文件名或自动重命名。",
+            "Output matches an input or another result. Choose a new name or auto-rename.",
+        )
+        .into()
+    } else if detail.contains("queue busy") || detail.contains("output in use") {
+        l.text(
+            "已有任务正在写入，请等待完成或取消后重试。",
+            "Wait for the current job to finish or cancel it before retrying.",
+        )
+        .into()
+    } else if detail.contains("failed to spawn") || detail.contains("program not found") {
+        l.text(
+            "缺少必要工具，请在设置中重新检测 FFmpeg 和 ffprobe。",
+            "Check FFmpeg and ffprobe in Settings.",
+        )
+        .into()
+    } else if let Some(summary) = merge_diagnostic(l, detail) {
+        summary
+    } else {
+        l.text(
+            "操作失败。请检查源文件、输出格式和目录权限后重试。",
+            "Check the source file, format and folder permissions, then retry.",
+        )
+        .to_string()
+    };
+    ui.colored_label(ui.visuals().error_fg_color, summary);
+    let label = l.text("技术详情", "Technical details");
+    let disclosure = ui.collapsing(label, |ui| {
+        let copy = l.text("复制详情", "Copy details");
+        if named(ui.button(copy), copy).clicked() {
+            ui.ctx().copy_text(detail.into());
+        }
+        ui.add(egui::Label::new(detail).wrap().selectable(true));
     });
+    named(disclosure.header_response, label);
 }
 
 pub(super) fn status_badge(
@@ -203,7 +566,12 @@ pub(super) fn status_badge(
     match state {
         TaskState::Idle => (tr(lang, "status.idle"), palette.text_muted),
         TaskState::Waiting => (tr(lang, "status.waiting"), palette.status_info),
-        TaskState::Running => (tr(lang, "status.running"), palette.accent_primary),
+        TaskState::Running => (tr(lang, "status.running"), palette.status_info),
+        TaskState::Cancelling => (
+            lang.text("正在取消…", "Cancelling…"),
+            palette.status_warning,
+        ),
+        TaskState::Skipped => (lang.text("已跳过", "Skipped"), palette.status_warning),
         TaskState::Paused => (tr(lang, "status.paused"), palette.status_warning),
         TaskState::Succeeded => (tr(lang, "status.succeeded"), palette.status_success),
         TaskState::Finished => (tr(lang, "status.finished"), palette.status_success),

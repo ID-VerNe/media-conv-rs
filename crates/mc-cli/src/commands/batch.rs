@@ -12,7 +12,10 @@ pub async fn cmd_batch(args: &[String]) -> Result<()> {
     let manifest_path = PathBuf::from(require_arg(args, 0, "<manifest.json>")?);
     let state_path = flag_value(args, "--state").map(PathBuf::from);
 
-    let mut cfg = SchedulerConfig::default();
+    let mut cfg = SchedulerConfig {
+        collision_policy: crate::args::parse_collision(args)?,
+        ..Default::default()
+    };
     if let Some(c) = parse_opt(args, "--concurrency")? {
         cfg.max_concurrency = c;
     }
@@ -41,8 +44,12 @@ pub async fn cmd_batch(args: &[String]) -> Result<()> {
                     succeeded,
                     failed,
                     skipped,
+                    cancelled,
                 } => {
-                    eprintln!("batch done: ok={succeeded} failed={failed} skipped={skipped}");
+                    eprintln!("batch done: ok={succeeded} failed={failed} skipped={skipped} cancelled={cancelled}");
+                }
+                QueueEvent::OutputPath { task_id, path } => {
+                    eprintln!("[{task_id}] -> {}", path.display())
                 }
                 QueueEvent::Progress(_) => {}
             }
@@ -52,6 +59,7 @@ pub async fn cmd_batch(args: &[String]) -> Result<()> {
     let loaded_from_state = if let Some(ref sp) = state_path {
         if sp.exists() {
             let count = scheduler.load_queue(sp).await?;
+            scheduler.resume_all().await;
             eprintln!("resumed {count} task(s) from {}", sp.display());
             true
         } else {

@@ -270,8 +270,8 @@ mod tests {
             flip: Some(0),
             output_tiff: true,
         };
-        let args = build_dcraw_emu_args(Path::new("photo.dng"), Path::new("photo.tif"), &opts)
-            .unwrap();
+        let args =
+            build_dcraw_emu_args(Path::new("photo.dng"), Path::new("photo.tif"), &opts).unwrap();
         assert!(args.contains(&"-w".to_string()));
         assert!(args.contains(&"-T".to_string()));
         assert!(args.contains(&"-Z".to_string()));
@@ -299,8 +299,8 @@ mod tests {
             segment_length: Some(4.0),
             path_precision: Some(3),
         };
-        let args = build_svgconverter_args(Path::new("in.png"), Path::new("out.svg"), &opts)
-            .unwrap();
+        let args =
+            build_svgconverter_args(Path::new("in.png"), Path::new("out.svg"), &opts).unwrap();
         assert!(args.contains(&"--preset".to_string()));
         assert!(args.contains(&"poster".to_string()));
         assert!(args.contains(&"spline".to_string()));

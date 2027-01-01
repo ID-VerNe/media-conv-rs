@@ -28,6 +28,8 @@ pub enum TaskState {
     Failed,
     Finished,
     Cancelled,
+    Cancelling,
+    Skipped,
     Stopped,
 }
 
@@ -37,8 +39,16 @@ impl TaskState {
         matches!(
             (self, next),
             (Idle, Waiting)
-                | (Waiting, Running | Paused | Cancelled | Stopped)
-                | (Running, Paused | Succeeded | Failed | Cancelled | Stopped)
+                | (
+                    Waiting,
+                    Running | Paused | Cancelled | Stopped | Skipped | Failed
+                )
+                | (
+                    Running,
+                    Paused | Succeeded | Failed | Cancelled | Stopped | Cancelling | Skipped
+                )
+                | (Cancelling, Cancelled)
+                | (Skipped, Waiting)
                 | (Paused, Waiting | Running | Cancelled | Stopped)
                 | (Succeeded, Finished | Failed)
                 | (Failed, Waiting | Cancelled)
@@ -50,26 +60,25 @@ impl TaskState {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            TaskState::Finished | TaskState::Failed | TaskState::Cancelled | TaskState::Stopped
+            TaskState::Finished
+                | TaskState::Failed
+                | TaskState::Cancelled
+                | TaskState::Stopped
+                | TaskState::Skipped
         )
     }
 }
 
 /// Source origin modeled after `TaskManager.TaskItemFrom`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskSource {
+    #[default]
     Add,
     OneClickConvert,
     Merge,
     Compress,
     Trim,
-}
-
-impl Default for TaskSource {
-    fn default() -> Self {
-        Self::Add
-    }
 }
 
 /// Encoding/runtime state modeled after `MediaBatchConv.MediaEncodingState`.
@@ -125,6 +134,12 @@ pub struct ConversionTask {
     pub duration_secs: Option<f64>,
     pub last_error: Option<String>,
     pub retries: u32,
+    #[serde(default)]
+    pub two_pass: bool,
+    #[serde(default)]
+    pub crop_to_fill: bool,
+    #[serde(default)]
+    pub limit_scale: bool,
 }
 
 fn default_state() -> TaskState {
@@ -145,6 +160,9 @@ impl ConversionTask {
             duration_secs: None,
             last_error: None,
             retries: 0,
+            two_pass: false,
+            crop_to_fill: false,
+            limit_scale: false,
         }
     }
 
@@ -157,6 +175,15 @@ impl ConversionTask {
         }
         self.state = next;
         Ok(())
+    }
+
+    pub fn source_paths(&self) -> Vec<PathBuf> {
+        self.inputs
+            .iter()
+            .chain(self.edit.watermark.iter().map(|w| &w.image_path))
+            .chain(self.edit.subtitle.iter().map(|s| &s.path))
+            .cloned()
+            .collect()
     }
 
     pub fn is_merge(&self) -> bool {

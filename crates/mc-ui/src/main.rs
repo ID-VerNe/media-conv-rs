@@ -1,22 +1,24 @@
 //! `media-conv-gui` — pure-Rust desktop GUI built with `eframe`/`egui` + `rfd`.
 
 mod i18n;
+mod jobs;
 mod state;
 mod theme;
+#[cfg(test)]
+mod ux_tests;
 mod views;
 mod worker;
 
 use eframe::egui;
-use mc_core::TaskState;
-use mc_queue::QueueEvent;
 use state::AppState;
 use theme::ThemeMode;
-use worker::{UiEvent, WorkerBridge, WorkerCommand};
+use worker::WorkerBridge;
 
 struct MediaConvApp {
     state: AppState,
     worker: WorkerBridge,
     applied_theme: Option<ThemeMode>,
+    closing: bool,
 }
 
 impl MediaConvApp {
@@ -34,10 +36,7 @@ impl MediaConvApp {
             let mut images = Vec::new();
             let mut media = Vec::new();
             for f in startup_files {
-                let ext = f
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or_default();
+                let ext = f.extension().and_then(|e| e.to_str()).unwrap_or_default();
                 if mc_core::shell_menu::is_image_ext(ext) {
                     images.push(f);
                 } else {
@@ -48,110 +47,27 @@ impl MediaConvApp {
                 state.add_files(media);
                 state.view = state::AppView::Convert;
             } else if !images.is_empty() {
-                state.images.inputs = images;
+                state.images.inputs = images.into_iter().map(Into::into).collect();
                 state.view = state::AppView::Images;
             }
         }
         let palette = state.settings.theme.palette();
         palette.apply(&cc.egui_ctx, state.settings.theme);
 
-        let worker = WorkerBridge::spawn();
-        worker.send(WorkerCommand::ProbeTools);
-        worker.send(WorkerCommand::ProbeHardware);
+        let worker = WorkerBridge::spawn(cc.egui_ctx.clone());
+        state.probe_tools(&worker);
 
         Self {
             applied_theme: Some(state.settings.theme),
+            closing: false,
             state,
             worker,
         }
     }
 
-    fn drain_worker_events(&mut self, ctx: &egui::Context) {
-        let events = self.worker.drain();
-        if !events.is_empty() {
-            ctx.request_repaint();
-        }
-        for ev in events {
-            match ev {
-                UiEvent::Queue(qe) => match qe {
-                    QueueEvent::StateChanged {
-                        task_id,
-                        state,
-                        error,
-                    } => {
-                        if let Some(t) = self.state.tasks.iter_mut().find(|t| t.id == task_id) {
-                            t.state = state;
-                            if error.is_some() {
-                                t.error = error;
-                            }
-                            if state == TaskState::Finished {
-                                t.percent = 100.0;
-                            }
-                        }
-                    }
-                    QueueEvent::Progress(p) => {
-                        if let Some(t) = self.state.tasks.iter_mut().find(|t| t.id == p.task_id) {
-                            t.percent = p.percent;
-                            t.speed = p.speed;
-                            t.eta_secs = p.eta_secs;
-                        }
-                    }
-                    QueueEvent::RetryingSoftware { task_id, reason } => {
-                        self.state.status_message =
-                            format!("Task {task_id} retrying on software encoder: {reason}");
-                    }
-                    QueueEvent::BatchCompleted {
-                        succeeded,
-                        failed,
-                        skipped,
-                    } => {
-                        self.state.status_message = format!(
-                            "Batch complete: succeeded={succeeded}, failed={failed}, skipped={skipped}"
-                        );
-                    }
-                },
-                UiEvent::TaskFinished { task_id, result } => match result {
-                    Ok(()) => {
-                        if let Some(t) = self.state.tasks.iter_mut().find(|t| t.id == task_id) {
-                            t.state = TaskState::Finished;
-                            t.percent = 100.0;
-                        }
-                        self.state.status_message = "Task completed successfully.".into();
-                    }
-                    Err(e) => {
-                        if let Some(t) = self.state.tasks.iter_mut().find(|t| t.id == task_id) {
-                            t.state = TaskState::Failed;
-                            t.error = Some(e.clone());
-                        }
-                        self.state.status_message = format!("Task failed: {e}");
-                    }
-                },
-                UiEvent::MetadataLoaded(res) => match res {
-                    Ok(tags) => {
-                        self.state.metadata.load_from_tags(&tags);
-                        self.state.status_message = "Metadata loaded.".into();
-                    }
-                    Err(e) => {
-                        self.state.status_message = format!("Metadata read error: {e}");
-                    }
-                },
-                UiEvent::ToolCompleted(msg) => {
-                    self.state.status_message = msg;
-                }
-                UiEvent::HardwareProbed(caps) => {
-                    self.state.settings.hw_caps = Some(caps);
-                }
-                UiEvent::ToolsProbed(tools) => {
-                    self.state.settings.tools_status = tools;
-                }
-                UiEvent::UpdateChecked(msg) => {
-                    self.state.settings.update_status = Some(msg.clone());
-                    self.state.status_message = msg;
-                }
-                UiEvent::Status(msg) => {
-                    self.state.status_message = msg;
-                }
-            }
+    fn drain_worker_events(&mut self) {
+        for ev in self.worker.drain() {
+            self.state.receive(ev);
         }
     }
 
@@ -163,10 +79,26 @@ impl MediaConvApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if !dropped.is_empty() {
-            let count = dropped.len();
-            self.state.add_files(dropped);
-            self.state.status_message = format!("Imported {count} dropped file(s).");
+        if !dropped.is_empty() && !self.state.queue.clearing {
+            match self.state.view {
+                state::AppView::Images => {
+                    if !self.state.images.busy {
+                        self.state.images.failed_only = false;
+                        self.state
+                            .images
+                            .inputs
+                            .extend(dropped.into_iter().map(state::ImageItem::from));
+                    }
+                }
+                state::AppView::Merge => {
+                    self.state.queue.last_single.remove(&state::AppView::Merge);
+                    self.state.merge.inputs.extend(dropped);
+                }
+                _ => {
+                    self.state.add_files(dropped);
+                    self.state.navigate(state::AppView::Convert);
+                }
+            }
             ctx.request_repaint();
         }
     }
@@ -174,7 +106,32 @@ impl MediaConvApp {
 
 impl eframe::App for MediaConvApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_worker_events(ctx);
+        self.drain_worker_events();
+        // Keep the runtime alive until cancellation has reaped child processes
+        // and released temporary files. Let short, non-queue exports finish.
+        let writing = self.state.queue.run.is_some()
+            || self.state.images.busy
+            || !self.state.exporting.is_empty();
+        if writing && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.closing {
+                self.worker.send(worker::WorkerCommand::CancelAll);
+                self.closing = true;
+            }
+        }
+        if self.closing {
+            if !writing {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spinner();
+                ui.label(self.state.settings.lang.text(
+                    "正在停止队列并等待工具完成写入…",
+                    "Stopping the queue and waiting for exports to finish…",
+                ));
+            });
+            return;
+        }
         self.handle_dropped_files(ctx);
 
         let mut theme_changed = self.applied_theme != Some(self.state.settings.theme);
@@ -182,22 +139,13 @@ impl eframe::App for MediaConvApp {
 
         views::render_top_bar(ctx, &mut self.state, &palette, &mut theme_changed);
         views::render_sidebar(ctx, &mut self.state, &palette);
-        views::render_bottom_status(ctx, &self.state, &palette);
+        views::render_bottom_status(ctx, &mut self.state, &self.worker, &palette);
         views::render_main_view(ctx, &mut self.state, &self.worker, &palette);
 
         if theme_changed {
             let new_palette = self.state.settings.theme.palette();
             new_palette.apply(ctx, self.state.settings.theme);
             self.applied_theme = Some(self.state.settings.theme);
-        }
-
-        if self
-            .state
-            .tasks
-            .iter()
-            .any(|t| matches!(t.state, TaskState::Running | TaskState::Waiting))
-        {
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
     }
 }

@@ -214,7 +214,9 @@ fn check_audio_params(preset: &Preset, issues: &mut Vec<ConstraintIssue>) {
     let out = &preset.output;
     if let Some(sr) = out.sample_rate_hz {
         let allowed: Option<&[u32]> = match out.audio_codec {
-            AudioCodec::Mp3 => Some(&[8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000]),
+            AudioCodec::Mp3 => {
+                Some(&[8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000])
+            }
             AudioCodec::Opus => Some(&[8000, 12000, 16000, 24000, 48000]),
             AudioCodec::Ac3 => Some(&[32000, 44100, 48000]),
             AudioCodec::Aac => Some(&[
@@ -378,7 +380,10 @@ fn check_rate_control(preset: &Preset, issues: &mut Vec<ConstraintIssue>) {
                 issues,
                 IssueSeverity::Error,
                 "crf_out_of_range",
-                format!("crf {crf} exceeds max {max_crf} for `{:?}`", out.video_codec),
+                format!(
+                    "crf {crf} exceeds max {max_crf} for `{:?}`",
+                    out.video_codec
+                ),
             );
         }
     }
@@ -416,7 +421,10 @@ mod tests {
 
     #[test]
     fn validator_catches_constraints() {
-        let mut bad = PresetCatalog::builtin().get("mp4-h264-1080p").unwrap().clone();
+        let mut bad = PresetCatalog::builtin()
+            .get("mp4-h264-1080p")
+            .unwrap()
+            .clone();
         bad.output.container = "webm".into();
         bad.output.audio_codec = AudioCodec::Mp3;
         bad.output.sample_rate_hz = Some(44_100);
@@ -434,7 +442,10 @@ mod tests {
         assert!(codes.contains(&"odd_dimension"));
         assert!(codes.contains(&"faststart_ignored"));
 
-        let mut lossless_conflict = PresetCatalog::builtin().get("lossless-mp4").unwrap().clone();
+        let mut lossless_conflict = PresetCatalog::builtin()
+            .get("lossless-mp4")
+            .unwrap()
+            .clone();
         lossless_conflict.scale = Some(ScaleSpec {
             width: Some(1280),
             height: None,

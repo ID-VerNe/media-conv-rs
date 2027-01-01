@@ -1,591 +1,735 @@
-//! Non-blocking background `tokio::runtime::Runtime` bridge for `media-conv-gui`.
-//!
-//! Commands are pushed from the egui UI thread over an `mpsc` channel into a
-//! dedicated tokio runtime thread. Results and `QueueEvent` updates flow back
-//! over an `mpsc` channel drained on every frame.
-
-use crate::state::ToolProbeEntry;
-use mc_core::ConversionTask;
+//! Commands are received in UI order. Only long-running work is spawned: a
+//! subsequent cancel must see the scheduler and all its rows already registered.
+use crate::state::{AppView, ToolProbeEntry};
+use eframe::egui;
+use mc_core::{CollisionPolicy, ConversionTask, MediaInfo};
 use mc_ffmpeg::{
-    extract_thumbnail_frame, probe_hardware_caps, probe_media, run_audio_mix, run_ffmpeg,
-    run_ffmpeg_two_pass, run_silence_remove, HardwareCaps,
+    extract_thumbnail_frame, probe_hardware_caps, probe_media, run_audio_mix, run_silence_remove,
+    HardwareCaps,
 };
 use mc_media_tools::{
     convert_image, extract_frames, find_tool_in_path, generate_waveform_auto, probe_tools,
     read_metadata, video_to_gif_auto, write_metadata_ffmpeg, GifOptions, ImageConvertOptions,
     MediaTags, WaveformOptions,
 };
-use mc_plugins::PluginManager;
-use mc_queue::{BatchScheduler, QueueEvent, SchedulerConfig};
+use mc_queue::{BatchScheduler, OutputFile, QueueEvent, SchedulerConfig};
 use mc_update::{check_latest_release, current_version, is_release_newer, GITHUB_REPO};
-use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
-use std::thread;
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, Sender},
+    time::Duration,
+};
 use uuid::Uuid;
+
+pub enum Export {
+    Thumbnail(f64),
+    Gif(GifOptions),
+    Waveform(WaveformOptions),
+    Frames(String, f32),
+    Mix {
+        bgm: PathBuf,
+        replace: bool,
+        orig_vol: f64,
+        bgm_vol: f64,
+    },
+    Silence(f64, f64),
+    Metadata(MediaTags),
+}
 
 pub enum WorkerCommand {
     RunBatch {
+        run: Uuid,
         tasks: Vec<ConversionTask>,
         config: SchedulerConfig,
         caps: HardwareCaps,
     },
     PauseAll,
     ResumeAll,
+    CancelAll,
     CancelTask(Uuid),
-    RunSingle {
-        task: ConversionTask,
-        caps: HardwareCaps,
-    },
-    RunTwoPass {
-        task: ConversionTask,
-        caps: HardwareCaps,
-        target_bitrate_kbps: u32,
-    },
-    ExtractThumbnail {
+    ProbeStreams {
+        request: Uuid,
         input: PathBuf,
-        output_png: PathBuf,
-        timestamp_secs: f64,
-        max_width: u32,
     },
     ConvertImages {
-        inputs: Vec<PathBuf>,
+        inputs: Vec<(Uuid, PathBuf)>,
+        protected: Vec<PathBuf>,
         output_dir: PathBuf,
         opts: ImageConvertOptions,
+        policy: CollisionPolicy,
     },
-    RunAudioMix {
-        input: PathBuf,
-        bgm: PathBuf,
-        output: PathBuf,
-        replace_original: bool,
-        orig_vol: f64,
-        bgm_vol: f64,
-    },
-    RunSilenceRemove {
+    Export {
+        view: AppView,
+        request: Uuid,
         input: PathBuf,
         output: PathBuf,
-        threshold_db: f64,
-        min_duration_secs: f64,
+        kind: Export,
+        policy: CollisionPolicy,
     },
     CheckUpdates,
     InstallPluginLocal {
         id: String,
         source_path: PathBuf,
     },
-    RunGif {
-        input: PathBuf,
-        output: PathBuf,
-        opts: GifOptions,
-    },
-    RunWaveform {
-        input: PathBuf,
-        output: PathBuf,
-        opts: WaveformOptions,
-    },
-    RunFrames {
-        input: PathBuf,
-        output_dir: PathBuf,
-        format: String,
-        fps: f32,
-    },
     ReadMetadata {
+        request: Uuid,
         input: PathBuf,
     },
-    WriteMetadata {
-        input: PathBuf,
-        output: PathBuf,
-        tags: MediaTags,
-    },
-    ProbeHardware,
-    ProbeTools,
+    ProbeTools(Uuid),
 }
 
+pub type Published = Result<Option<PathBuf>, String>;
 pub enum UiEvent {
-    Queue(QueueEvent),
-    TaskFinished {
-        task_id: Uuid,
-        result: Result<(), String>,
+    Queue(Uuid, QueueEvent),
+    BatchEnded(Uuid, Vec<ConversionTask>),
+    StreamsProbed {
+        request: Uuid,
+        result: Result<MediaInfo, String>,
     },
-    MetadataLoaded(Result<MediaTags, String>),
-    ToolCompleted(String),
-    HardwareProbed(HardwareCaps),
-    ToolsProbed(Vec<ToolProbeEntry>),
-    UpdateChecked(String),
-    Status(String),
+    MetadataLoaded(Uuid, PathBuf, Result<MediaTags, String>),
+    Exported(AppView, Uuid, Published),
+    Image(Uuid, PathBuf, Published),
+    ImagesEnded(Result<(), String>),
+    ToolsProbed(Uuid, HardwareCaps, Vec<ToolProbeEntry>),
+    UpdateChecked(Result<(String, bool), String>),
+    PluginInstalled(Result<String, String>),
+}
+
+#[derive(Clone)]
+struct EventSender {
+    tx: Sender<UiEvent>,
+    ctx: egui::Context,
+}
+impl EventSender {
+    fn send(&self, event: UiEvent) {
+        if self.tx.send(event).is_ok() {
+            self.ctx.request_repaint();
+        }
+    }
 }
 
 pub struct WorkerBridge {
     cmd_tx: Sender<WorkerCommand>,
     evt_rx: Receiver<UiEvent>,
-    _handle: Option<thread::JoinHandle<()>>,
 }
-
 impl WorkerBridge {
-    pub fn spawn() -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
-        let (evt_tx, evt_rx) = mpsc::channel::<UiEvent>();
-
-        let handle = thread::Builder::new()
-            .name("mc-ui-worker".into())
-            .spawn(move || {
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                    .expect("failed to start tokio runtime for UI worker");
-
-                let mut active_scheduler: Option<Arc<BatchScheduler>> = None;
-
-                while let Ok(cmd) = cmd_rx.recv() {
-                    let tx = evt_tx.clone();
-                    match cmd {
-                        WorkerCommand::RunBatch {
-                            tasks,
-                            config,
-                            caps,
-                        } => {
-                            let scheduler = Arc::new(BatchScheduler::new(config, caps));
-                            active_scheduler = Some(Arc::clone(&scheduler));
-                            rt.spawn(async move {
-                                let mut sub = scheduler.subscribe();
-                                let tx_ev = tx.clone();
-                                let forward = tokio::spawn(async move {
-                                    while let Ok(ev) = sub.recv().await {
-                                        let _ = tx_ev.send(UiEvent::Queue(ev));
-                                    }
-                                });
-                                for task in tasks {
-                                    scheduler.enqueue(task).await;
-                                }
-                                let (ok, fail, skip) = scheduler.run_all().await;
-                                drop(scheduler);
-                                let _ = forward.await;
-                                let _ = tx.send(UiEvent::Status(format!(
-                                    "Batch finished: ok={ok}, failed={fail}, skipped={skip}"
-                                )));
-                            });
-                        }
-                        WorkerCommand::PauseAll => {
-                            if let Some(scheduler) = active_scheduler.as_ref().cloned() {
-                                rt.spawn(async move {
-                                    let count = scheduler.pause_all().await;
-                                    let _ = tx.send(UiEvent::Status(format!(
-                                        "Paused {count} task(s)"
-                                    )));
-                                });
-                            } else {
-                                let _ = tx.send(UiEvent::Status("No active batch queue.".into()));
-                            }
-                        }
-                        WorkerCommand::ResumeAll => {
-                            if let Some(scheduler) = active_scheduler.as_ref().cloned() {
-                                rt.spawn(async move {
-                                    let count = scheduler.resume_all().await;
-                                    let _ = tx.send(UiEvent::Status(format!(
-                                        "Resumed {count} task(s)"
-                                    )));
-                                    if count > 0 {
-                                        let (ok, fail, skip) = scheduler.run_all().await;
-                                        let _ = tx.send(UiEvent::Status(format!(
-                                            "Batch finished: ok={ok}, failed={fail}, skipped={skip}"
-                                        )));
-                                    }
-                                });
-                            } else {
-                                let _ = tx.send(UiEvent::Status("No active batch queue.".into()));
-                            }
-                        }
-                        WorkerCommand::CancelTask(task_id) => {
-                            if let Some(scheduler) = active_scheduler.as_ref().cloned() {
-                                rt.spawn(async move {
-                                    let cancelled = scheduler.cancel_task(task_id).await;
-                                    if cancelled {
-                                        let _ = tx.send(UiEvent::Status(format!(
-                                            "Cancelled task {task_id}"
-                                        )));
-                                    }
-                                });
-                            }
-                        }
-                        WorkerCommand::RunSingle { mut task, caps } => {
-                            rt.spawn(async move {
-                                if task.duration_secs.is_none() {
-                                    if let Some(first) = task.inputs.first() {
-                                        if let Ok(info) = probe_media("ffprobe", first).await {
-                                            task.duration_secs = info.duration_secs;
-                                        }
-                                    }
-                                }
-                                let task_id = task.id;
-                                let tx_prog = tx.clone();
-                                let res = run_ffmpeg("ffmpeg", &task, &caps, false, |p| {
-                                    let _ = tx_prog.send(UiEvent::Queue(QueueEvent::Progress(p)));
-                                })
-                                .await;
-                                let _ = tx.send(UiEvent::TaskFinished {
-                                    task_id,
-                                    result: res.map_err(|e| e.to_string()),
-                                });
-                            });
-                        }
-                        WorkerCommand::RunTwoPass {
-                            mut task,
-                            caps,
-                            target_bitrate_kbps,
-                        } => {
-                            rt.spawn(async move {
-                                if task.duration_secs.is_none() {
-                                    if let Some(first) = task.inputs.first() {
-                                        if let Ok(info) = probe_media("ffprobe", first).await {
-                                            task.duration_secs = info.duration_secs;
-                                        }
-                                    }
-                                }
-                                let task_id = task.id;
-                                let tx_prog = tx.clone();
-                                let res = run_ffmpeg_two_pass(
-                                    "ffmpeg",
-                                    &task,
-                                    &caps,
-                                    target_bitrate_kbps,
-                                    |p| {
-                                        let _ =
-                                            tx_prog.send(UiEvent::Queue(QueueEvent::Progress(p)));
-                                    },
-                                )
-                                .await;
-                                let _ = tx.send(UiEvent::TaskFinished {
-                                    task_id,
-                                    result: res.map_err(|e| e.to_string()),
-                                });
-                            });
-                        }
-                        WorkerCommand::ExtractThumbnail {
-                            input,
-                            output_png,
-                            timestamp_secs,
-                            max_width,
-                        } => {
-                            rt.spawn(async move {
-                                let res = extract_thumbnail_frame(
-                                    "ffmpeg",
-                                    &input,
-                                    &output_png,
-                                    timestamp_secs,
-                                    max_width,
-                                )
-                                .await
-                                .map_err(|e| e.to_string());
-                                let msg = match res {
-                                    Ok(()) => format!("Thumbnail saved: {}", output_png.display()),
-                                    Err(e) => format!("Thumbnail error: {e}"),
-                                };
-                                let _ = tx.send(UiEvent::ToolCompleted(msg));
-                            });
-                        }
-                        WorkerCommand::ConvertImages {
-                            inputs,
-                            output_dir,
-                            opts,
-                        } => {
-                            rt.spawn(async move {
-                                let _ = std::fs::create_dir_all(&output_dir);
-                                let ext = opts.format.extension();
-                                let (mut ok, mut fail) = (0usize, 0usize);
-                                for input in inputs {
-                                    let stem = input
-                                        .file_stem()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("image");
-                                    let out_path = output_dir.join(format!("{stem}.{ext}"));
-                                    match convert_image("ffmpeg", &input, &out_path, &opts).await {
-                                        Ok(()) => ok += 1,
-                                        Err(_) => fail += 1,
-                                    }
-                                }
-                                let _ = tx.send(UiEvent::ToolCompleted(format!(
-                                    "Image conversion done: ok={ok}, failed={fail}"
-                                )));
-                            });
-                        }
-                        WorkerCommand::RunAudioMix {
-                            input,
-                            bgm,
-                            output,
-                            replace_original,
-                            orig_vol,
-                            bgm_vol,
-                        } => {
-                            rt.spawn(async move {
-                                let res = run_audio_mix(
-                                    "ffmpeg",
-                                    &input,
-                                    &bgm,
-                                    &output,
-                                    replace_original,
-                                    orig_vol,
-                                    bgm_vol,
-                                )
-                                .await
-                                .map_err(|e| e.to_string());
-                                let msg = match res {
-                                    Ok(()) => format!("Audio mix saved: {}", output.display()),
-                                    Err(e) => format!("Audio mix error: {e}"),
-                                };
-                                let _ = tx.send(UiEvent::ToolCompleted(msg));
-                            });
-                        }
-                        WorkerCommand::RunSilenceRemove {
-                            input,
-                            output,
-                            threshold_db,
-                            min_duration_secs,
-                        } => {
-                            rt.spawn(async move {
-                                let res = run_silence_remove(
-                                    "ffmpeg",
-                                    &input,
-                                    &output,
-                                    threshold_db,
-                                    min_duration_secs,
-                                )
-                                .await
-                                .map_err(|e| e.to_string());
-                                let msg = match res {
-                                    Ok(()) => {
-                                        format!("Silence removed: {}", output.display())
-                                    }
-                                    Err(e) => format!("Silence remove error: {e}"),
-                                };
-                                let _ = tx.send(UiEvent::ToolCompleted(msg));
-                            });
-                        }
-                        WorkerCommand::CheckUpdates => {
-                            rt.spawn(async move {
-                                let cur = current_version().to_string();
-                                let msg = tokio::task::spawn_blocking(move || {
-                                    match check_latest_release(GITHUB_REPO) {
-                                        Ok(rel) => {
-                                            if is_release_newer(&cur, &rel) {
-                                                format!(
-                                                    "Update available: {} (current {cur}) — {}",
-                                                    rel.tag_name, rel.html_url
-                                                )
-                                            } else {
-                                                format!("Up to date ({cur}, latest {})", rel.tag_name)
-                                            }
-                                        }
-                                        Err(e) => format!("Update check failed: {e}"),
-                                    }
-                                })
-                                .await
-                                .unwrap_or_else(|e| format!("Update check panicked: {e}"));
-                                let _ = tx.send(UiEvent::UpdateChecked(msg));
-                            });
-                        }
-                        WorkerCommand::InstallPluginLocal { id, source_path } => {
-                            rt.spawn(async move {
-                                let mgr = PluginManager::default_manager();
-                                let msg = match mgr
-                                    .install_from_local_file(&id, &source_path, None)
-                                    .await
-                                {
-                                    Ok(rec) => format!(
-                                        "Installed plugin {} -> {}",
-                                        rec.id,
-                                        rec.binary_path.display()
-                                    ),
-                                    Err(e) => format!("Plugin install error: {e}"),
-                                };
-                                let _ = tx.send(UiEvent::ToolCompleted(msg));
-                            });
-                        }
-                        WorkerCommand::RunGif {
-                            input,
-                            output,
-                            opts,
-                        } => {
-                            rt.spawn(async move {
-                                let _ = tx.send(UiEvent::Status("Generating GIF...".into()));
-                                let gifski = find_tool_in_path("gifski")
-                                    .map(|p| p.to_string_lossy().into_owned());
-                                let res = video_to_gif_auto(
-                                    "ffmpeg",
-                                    gifski.as_deref(),
-                                    &input,
-                                    &output,
-                                    &opts,
-                                )
-                                .await
-                                .map_err(|e| e.to_string());
-                                match res {
-                                    Ok(()) => {
-                                        let _ = tx.send(UiEvent::ToolCompleted(format!(
-                                            "GIF saved: {}",
-                                            output.display()
-                                        )));
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.send(UiEvent::ToolCompleted(format!(
-                                            "GIF error: {e}"
-                                        )));
-                                    }
-                                }
-                            });
-                        }
-                        WorkerCommand::RunWaveform {
-                            input,
-                            output,
-                            opts,
-                        } => {
-                            rt.spawn(async move {
-                                let _ = tx.send(UiEvent::Status("Generating waveform...".into()));
-                                let awf = find_tool_in_path("audiowaveform")
-                                    .map(|p| p.to_string_lossy().into_owned());
-                                let res = generate_waveform_auto(
-                                    "ffmpeg",
-                                    awf.as_deref(),
-                                    &input,
-                                    &output,
-                                    &opts,
-                                )
-                                .await
-                                .map_err(|e| e.to_string());
-                                match res {
-                                    Ok(()) => {
-                                        let _ = tx.send(UiEvent::ToolCompleted(format!(
-                                            "Waveform saved: {}",
-                                            output.display()
-                                        )));
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.send(UiEvent::ToolCompleted(format!(
-                                            "Waveform error: {e}"
-                                        )));
-                                    }
-                                }
-                            });
-                        }
-                        WorkerCommand::RunFrames {
-                            input,
-                            output_dir,
-                            format,
-                            fps,
-                        } => {
-                            rt.spawn(async move {
-                                let _ = tx.send(UiEvent::Status("Extracting frames...".into()));
-                                let res = extract_frames(
-                                    "ffmpeg",
-                                    &input,
-                                    &output_dir,
-                                    &format,
-                                    fps,
-                                )
-                                .await
-                                .map_err(|e| e.to_string());
-                                match res {
-                                    Ok(files) => {
-                                        let _ = tx.send(UiEvent::ToolCompleted(format!(
-                                            "Extracted {} frame(s) to: {}",
-                                            files.len(),
-                                            output_dir.display()
-                                        )));
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.send(UiEvent::ToolCompleted(format!(
-                                            "Frames error: {e}"
-                                        )));
-                                    }
-                                }
-                            });
-                        }
-                        WorkerCommand::ReadMetadata { input } => {
-                            rt.spawn(async move {
-                                let res = read_metadata("ffprobe", &input)
-                                    .await
-                                    .map_err(|e| e.to_string());
-                                let _ = tx.send(UiEvent::MetadataLoaded(res));
-                            });
-                        }
-                        WorkerCommand::WriteMetadata {
-                            input,
-                            output,
-                            tags,
-                        } => {
-                            rt.spawn(async move {
-                                let res = write_metadata_ffmpeg("ffmpeg", &input, &output, &tags)
-                                    .await
-                                    .map_err(|e| e.to_string());
-                                match res {
-                                    Ok(()) => {
-                                        let _ = tx.send(UiEvent::ToolCompleted(format!(
-                                            "Metadata written: {}",
-                                            output.display()
-                                        )));
-                                    }
-                                    Err(e) => {
-                                        let _ = tx.send(UiEvent::ToolCompleted(format!(
-                                            "Metadata write error: {e}"
-                                        )));
-                                    }
-                                }
-                            });
-                        }
-                        WorkerCommand::ProbeHardware => {
-                            rt.spawn(async move {
-                                let caps =
-                                    probe_hardware_caps("ffmpeg", Duration::from_secs(3)).await;
-                                let _ = tx.send(UiEvent::HardwareProbed(caps));
-                            });
-                        }
-                        WorkerCommand::ProbeTools => {
-                            rt.spawn(async move {
-                                let avail = probe_tools();
-                                let entries = [
-                                    ("ffmpeg", avail.ffmpeg),
-                                    ("ffprobe", avail.ffprobe),
-                                    ("gifski", avail.gifski),
-                                    ("audiowaveform", avail.audiowaveform),
-                                    ("AtomicParsley", avail.atomic_parsley),
-                                    ("dcraw_emu", avail.dcraw_emu),
-                                    ("svgconverter", avail.svgconverter),
-                                ]
-                                .into_iter()
-                                .map(|(name, available)| ToolProbeEntry {
-                                    name: name.to_string(),
-                                    available,
-                                    detail: if available {
-                                        "found on PATH".into()
-                                    } else {
-                                        "not found".into()
-                                    },
-                                })
-                                .collect();
-                                let _ = tx.send(UiEvent::ToolsProbed(entries));
-                            });
-                        }
-                    }
-                }
-            })
-            .ok();
-
-        Self {
-            cmd_tx,
-            evt_rx,
-            _handle: handle,
-        }
+    #[cfg(test)]
+    pub fn recording() -> (Self, Receiver<WorkerCommand>) {
+        let (cmd_tx, commands) = mpsc::channel();
+        (
+            Self {
+                cmd_tx,
+                evt_rx: mpsc::channel().1,
+            },
+            commands,
+        )
     }
-
+    pub fn spawn(ctx: egui::Context) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (tx, evt_rx) = mpsc::channel();
+        let events = EventSender { tx, ctx };
+        std::thread::Builder::new()
+            .name("mc-ui-worker".into())
+            .spawn(move || dispatch(cmd_rx, events))
+            .expect("UI worker thread");
+        Self { cmd_tx, evt_rx }
+    }
     pub fn send(&self, cmd: WorkerCommand) {
         let _ = self.cmd_tx.send(cmd);
     }
-
     pub fn drain(&self) -> Vec<UiEvent> {
-        let mut out = Vec::new();
-        while let Ok(ev) = self.evt_rx.try_recv() {
-            out.push(ev);
+        self.evt_rx.try_iter().collect()
+    }
+    #[cfg(test)]
+    pub fn next_event(&self) -> UiEvent {
+        self.evt_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("expected a worker event")
+    }
+}
+
+struct ActiveBatch {
+    id: Uuid,
+    scheduler: BatchScheduler,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+fn dispatch(commands: Receiver<WorkerCommand>, events: EventSender) {
+    use WorkerCommand::*;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("UI worker runtime");
+    let mut active: Option<ActiveBatch> = None;
+    for cmd in commands {
+        match cmd {
+            RunBatch {
+                run,
+                mut tasks,
+                config,
+                caps,
+            } => {
+                // Never block the control channel waiting for a paused batch.
+                if let Some(batch) = &active {
+                    if batch.id == run {
+                        continue;
+                    }
+                    if !batch.handle.is_finished()
+                        && rt
+                            .block_on(batch.scheduler.list_tasks())
+                            .iter()
+                            .any(|t| !t.state.is_terminal())
+                    {
+                        for task in &mut tasks {
+                            task.state = mc_core::TaskState::Failed;
+                            task.last_error = Some("queue busy".into());
+                        }
+                        events.send(UiEvent::BatchEnded(run, tasks));
+                        continue;
+                    }
+                }
+                if let Some(batch) = active.take() {
+                    let _ = rt.block_on(batch.handle);
+                }
+                let scheduler = BatchScheduler::new(config, caps);
+                rt.block_on(async {
+                    for task in tasks {
+                        scheduler.enqueue(task).await;
+                    }
+                });
+                // A pause or cancellation can be queued immediately after RunBatch.
+                // Subscribe before accepting the next command, even if Tokio hasn't
+                // polled the batch future yet.
+                let sub = scheduler.subscribe();
+                let handle = rt.spawn(run_batch(run, scheduler.clone(), sub, events.clone()));
+                active = Some(ActiveBatch {
+                    id: run,
+                    scheduler,
+                    handle,
+                });
+            }
+            PauseAll | ResumeAll | CancelAll | CancelTask(_) => {
+                let Some(batch) = &active else { continue };
+                let scheduler = &batch.scheduler;
+                match cmd {
+                    PauseAll => rt.block_on(scheduler.pause_all()),
+                    ResumeAll => rt.block_on(scheduler.resume_all()),
+                    CancelAll => rt.block_on(scheduler.cancel_all()),
+                    CancelTask(id) => {
+                        rt.block_on(scheduler.cancel_task(id));
+                        continue;
+                    }
+                    _ => unreachable!(),
+                };
+            }
+            _ => {
+                rt.spawn(process(cmd, events.clone()));
+            }
         }
-        out
+    }
+    if let Some(batch) = active {
+        rt.block_on(batch.scheduler.cancel_all());
+        let _ = rt.block_on(batch.handle);
+    }
+}
+
+async fn run_batch(
+    run: Uuid,
+    runner: BatchScheduler,
+    mut sub: tokio::sync::broadcast::Receiver<QueueEvent>,
+    tx: EventSender,
+) {
+    let batch = runner.run_all();
+    tokio::pin!(batch);
+    loop {
+        tokio::select! {
+            event = sub.recv() => {
+                if let Ok(event) = event {
+                    tx.send(UiEvent::Queue(run, event));
+                }
+            }
+            _ = &mut batch => break,
+        }
+    }
+    // Reconcile even if a broadcast receiver lagged behind.
+    tx.send(UiEvent::BatchEnded(run, runner.list_tasks().await));
+}
+
+fn message(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+async fn process(cmd: WorkerCommand, tx: EventSender) {
+    use WorkerCommand::*;
+    match cmd {
+        ProbeStreams { request, input } => tx.send(UiEvent::StreamsProbed {
+            request,
+            result: probe_media("ffprobe", &input).await.map_err(message),
+        }),
+        ReadMetadata { request, input } => {
+            let tags = read_metadata("ffprobe", &input).await.map_err(message);
+            tx.send(UiEvent::MetadataLoaded(request, input, tags));
+        }
+        Export {
+            view,
+            request,
+            input,
+            output,
+            kind,
+            policy,
+        } => {
+            tx.send(UiEvent::Exported(
+                view,
+                request,
+                export(&input, &output, kind, policy).await,
+            ));
+        }
+        ConvertImages {
+            inputs,
+            mut protected,
+            output_dir,
+            opts,
+            policy,
+        } => {
+            if let Err(e) = std::fs::create_dir_all(&output_dir) {
+                tx.send(UiEvent::ImagesEnded(Err(message(e))));
+                return;
+            }
+            protected.extend(inputs.iter().map(|(_, p)| p.clone()));
+            for (id, path) in inputs {
+                let dest = image_target(&output_dir, &path, opts.format.extension());
+                let result = async {
+                    let Some(out) =
+                        OutputFile::reserve(&dest, &protected, policy).map_err(message)?
+                    else {
+                        return Ok(None);
+                    };
+                    convert_image("ffmpeg", &path, out.path(), &opts)
+                        .await
+                        .map_err(message)?;
+                    if probe_media("ffprobe", out.path())
+                        .await
+                        .map_err(message)?
+                        .primary_video()
+                        .is_none()
+                    {
+                        return Err("empty image".into());
+                    }
+                    out.commit().map_err(message)
+                }
+                .await;
+                tx.send(UiEvent::Image(id, path, result));
+            }
+            tx.send(UiEvent::ImagesEnded(Ok(())));
+        }
+        ProbeTools(request) => {
+            let a = probe_tools();
+            let entries = [
+                ("ffmpeg", a.ffmpeg),
+                ("ffprobe", a.ffprobe),
+                ("gifski", a.gifski),
+                ("audiowaveform", a.audiowaveform),
+                ("AtomicParsley", a.atomic_parsley),
+                ("dcraw_emu", a.dcraw_emu),
+                ("svgconverter", a.svgconverter),
+            ]
+            .into_iter()
+            .map(|(name, available)| ToolProbeEntry {
+                name: name.into(),
+                available,
+            })
+            .collect();
+            let caps = probe_hardware_caps("ffmpeg", Duration::from_secs(3)).await;
+            tx.send(UiEvent::ToolsProbed(request, caps, entries));
+        }
+        CheckUpdates => {
+            let result = tokio::task::spawn_blocking(|| {
+                check_latest_release(GITHUB_REPO)
+                    .map(|r| {
+                        let newer = is_release_newer(current_version(), &r);
+                        (format!("{} {}", r.tag_name, r.html_url), newer)
+                    })
+                    .map_err(message)
+            })
+            .await
+            .map_err(message)
+            .and_then(|r| r);
+            tx.send(UiEvent::UpdateChecked(result));
+        }
+        InstallPluginLocal { id, source_path } => {
+            let result = mc_plugins::PluginManager::default_manager()
+                .install_from_local_file(&id, &source_path, None)
+                .await
+                .map(|r| r.binary_path.display().to_string())
+                .map_err(message);
+            tx.send(UiEvent::PluginInstalled(result));
+        }
+        _ => unreachable!("queue control must be ordered"),
+    }
+}
+
+pub fn image_target(dir: &Path, path: &Path, ext: &str) -> PathBuf {
+    dir.join(path.file_name().unwrap_or_default())
+        .with_extension(ext)
+}
+
+async fn export(input: &Path, output: &Path, kind: Export, policy: CollisionPolicy) -> Published {
+    let mut sources = vec![input.to_owned()];
+    if let Export::Mix { bgm, .. } = &kind {
+        sources.push(bgm.clone());
+    }
+    if let Export::Frames(format, fps) = kind {
+        std::fs::create_dir_all(output).map_err(message)?;
+        let staging = tempfile::tempdir_in(output).map_err(message)?;
+        let files = extract_frames("ffmpeg", input, staging.path(), &format, fps)
+            .await
+            .map_err(message)?;
+        if files.is_empty() {
+            return Err("no frames; increase FPS".into());
+        }
+        let mut pending = Vec::new();
+        for file in files {
+            let path = output.join(file.file_name().unwrap());
+            if let Some(out) = OutputFile::reserve(&path, &sources, policy).map_err(message)? {
+                if std::fs::copy(file, out.path()).map_err(message)? == 0 {
+                    return Err("empty frame".into());
+                }
+                pending.push(out);
+            }
+        }
+        let mut written = false;
+        for out in pending {
+            written |= out.commit().map_err(message)?.is_some();
+        }
+        return Ok(written.then(|| output.into()));
+    }
+    let Some(out) = OutputFile::reserve(output, &sources, policy).map_err(message)? else {
+        return Ok(None);
+    };
+    let path = out.path();
+    let tool = |name: &str| find_tool_in_path(name).map(|p| p.to_string_lossy().into_owned());
+    match kind {
+        Export::Gif(opts) => {
+            video_to_gif_auto("ffmpeg", tool("gifski").as_deref(), input, path, &opts)
+                .await
+                .map_err(message)?
+        }
+        Export::Waveform(opts) => generate_waveform_auto(
+            "ffmpeg",
+            tool("audiowaveform").as_deref(),
+            input,
+            path,
+            &opts,
+        )
+        .await
+        .map_err(message)?,
+        Export::Thumbnail(ts) => extract_thumbnail_frame("ffmpeg", input, path, ts, 640)
+            .await
+            .map_err(message)?,
+        Export::Mix {
+            bgm,
+            replace,
+            orig_vol,
+            bgm_vol,
+        } => run_audio_mix("ffmpeg", input, &bgm, path, replace, orig_vol, bgm_vol)
+            .await
+            .map_err(message)?,
+        Export::Silence(db, duration) => run_silence_remove("ffmpeg", input, path, db, duration)
+            .await
+            .map_err(message)?,
+        Export::Metadata(tags) => write_metadata_ffmpeg("ffmpeg", input, path, &tags)
+            .await
+            .map_err(message)?,
+        Export::Frames(..) => unreachable!(),
+    }
+    out.commit().map_err(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
+    use CollisionPolicy::*;
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    fn paused_batch_rejects_overlapping_runs_and_still_receives_cancel() {
+        use mc_core::TaskState;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("input.mp4");
+        media(&source, &["-c:v", "libx264"]);
+        let worker = WorkerBridge::spawn(Default::default());
+        let job = |name| {
+            let output = mc_presets::PresetCatalog::builtin().presets[0]
+                .output
+                .clone();
+            ConversionTask::new(source.clone(), dir.path().join(name), output)
+        };
+        let first = job("first.mp4");
+        let next = job("waiting.mp4");
+        let run = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let submit = |run, tasks| {
+            worker.send(WorkerCommand::RunBatch {
+                run,
+                tasks,
+                config: SchedulerConfig {
+                    max_concurrency: 1,
+                    ..Default::default()
+                },
+                caps: Default::default(),
+            })
+        };
+        submit(run, vec![first.clone(), next.clone()]);
+        worker.send(WorkerCommand::PauseAll);
+        submit(run, vec![job("duplicate.mp4")]);
+        submit(second, vec![job("overlap.mp4")]);
+        let mut paused = false;
+        let mut rejected = false;
+        let mut first_finished = false;
+        let mut first_started = false;
+        loop {
+            match worker.next_event() {
+                UiEvent::Queue(id, QueueEvent::StateChanged { task_id, state, .. }) => {
+                    assert_eq!(id, run);
+                    if state == TaskState::Running {
+                        assert_eq!(task_id, first.id);
+                        assert!(!first_started);
+                        first_started = true;
+                    }
+                    if task_id == next.id && state == TaskState::Paused {
+                        paused = true;
+                    }
+                    if task_id == first.id && state == TaskState::Finished {
+                        first_finished = true;
+                    }
+                    if task_id == first.id && state == TaskState::Paused {
+                        // Pause can win the race against dispatch of the very first row.
+                        worker.send(WorkerCommand::CancelTask(first.id));
+                    }
+                    if task_id == first.id && state == TaskState::Cancelled {
+                        first_finished = true;
+                    }
+                }
+                UiEvent::BatchEnded(id, tasks) if id == second => {
+                    assert_eq!(tasks[0].last_error.as_deref(), Some("queue busy"));
+                    rejected = true;
+                }
+                UiEvent::BatchEnded(id, tasks) => {
+                    assert_eq!(id, run);
+                    assert!(paused && rejected && first_finished);
+                    assert_eq!(tasks.len(), 2);
+                    assert_eq!(tasks[1].state, TaskState::Cancelled);
+                    break;
+                }
+                _ => {}
+            }
+            if paused && rejected && first_finished {
+                worker.send(WorkerCommand::CancelAll);
+            }
+        }
+        assert_eq!(first.output_path.exists(), first_started);
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            1 + usize::from(first_started)
+        );
+    }
+
+    fn media(path: &Path, args: &[&str]) {
+        let result = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=1:size=160x90:rate=24",
+            ])
+            .args(args)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    fn packets(path: &Path) -> Vec<u8> {
+        let result = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-map", "0:v:0", "-c", "copy", "-f", "data", "-"])
+            .output()
+            .unwrap();
+        assert!(result.status.success() && !result.stdout.is_empty());
+        result.stdout
+    }
+    #[tokio::test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    async fn exports_do_not_replace_on_skip_or_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("input.mp4");
+        media(
+            &src,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1:frequency=440",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+            ],
+        );
+        let bad = root.join("broken.mp4");
+        fs::write(&bad, b"broken").unwrap();
+        let tags = MediaTags {
+            title: Some("Selected".into()),
+            artist: Some("Auditor".into()),
+            ..Default::default()
+        };
+        for name in [
+            "thumb.png",
+            "wave.png",
+            "movie.gif",
+            "mix.mp4",
+            "silence.wav",
+            "tags.mp4",
+        ] {
+            let kind = || match name {
+                "thumb.png" => Export::Thumbnail(0.3),
+                "wave.png" => Export::Waveform(Default::default()),
+                "movie.gif" => Export::Gif(Default::default()),
+                "mix.mp4" => Export::Mix {
+                    bgm: src.clone(),
+                    replace: false,
+                    orig_vol: 1.,
+                    bgm_vol: 0.5,
+                },
+                "silence.wav" => Export::Silence(-40., 0.5),
+                _ => Export::Metadata(tags.clone()),
+            };
+            let out = root.join(name);
+            fs::write(&out, b"original").unwrap();
+            assert_eq!(export(&src, &out, kind(), Skip).await.unwrap(), None);
+            assert!(export(&bad, &out, kind(), Overwrite).await.is_err());
+            let copy = export(&src, &out, kind(), AutoRename)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(copy, out);
+            assert_eq!(fs::read(&out).unwrap(), b"original");
+            assert_eq!(
+                export(&src, &out, kind(), Overwrite).await.unwrap(),
+                Some(out.clone())
+            );
+            for file in [&out, &copy] {
+                probe_media("ffprobe", file).await.unwrap();
+            }
+            if name == "tags.mp4" {
+                let read = read_metadata("ffprobe", &out).await.unwrap();
+                assert_eq!(read.title, tags.title);
+                assert_eq!(read.artist, tags.artist);
+                assert_eq!(packets(&src), packets(&out));
+            }
+        }
+        let frames = root.join("frames");
+        let kind = || Export::Frames("png".into(), 2.);
+        assert!(export(&src, &frames, kind(), AutoRename)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(export(&src, &frames, kind(), Skip).await.unwrap(), None);
+        assert_eq!(fs::read_dir(&frames).unwrap().count(), 2);
+        assert!(export(&src, &frames, kind(), AutoRename)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(fs::read_dir(&frames).unwrap().count(), 4);
+        let before = fs::read(&src).unwrap();
+        assert!(export(&src, &src, Export::Metadata(tags), Overwrite)
+            .await
+            .is_err());
+        assert_eq!(fs::read(&src).unwrap(), before);
+        assert!(!fs::read_dir(root).unwrap().any(|p| p
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".part.")));
+    }
+
+    async fn convert(inputs: Vec<(Uuid, PathBuf)>, dir: &Path) -> Vec<UiEvent> {
+        let (tx, rx) = mpsc::channel();
+        process(
+            WorkerCommand::ConvertImages {
+                inputs,
+                protected: vec![],
+                output_dir: dir.into(),
+                opts: ImageConvertOptions {
+                    format: mc_media_tools::OutputImageFormat::Webp,
+                    ..Default::default()
+                },
+                policy: AutoRename,
+            },
+            EventSender {
+                tx,
+                ctx: Default::default(),
+            },
+        )
+        .await;
+        rx.try_iter().collect()
+    }
+    #[tokio::test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    async fn corrupt_image_in_each_position_and_retry_only_that_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let good = root.join("good.png");
+        media(&good, &["-frames:v", "1"]);
+        let other = root.join("other/good.png");
+        fs::create_dir(other.parent().unwrap()).unwrap();
+        fs::copy(&good, &other).unwrap();
+        let bad = root.join("bad.png");
+        let bad_id = Uuid::new_v4();
+        for pos in 0..3 {
+            let dest = root.join(format!("out{pos}"));
+            fs::write(&bad, b"broken").unwrap();
+            let mut inputs = vec![
+                (Uuid::new_v4(), good.clone()),
+                (Uuid::new_v4(), other.clone()),
+            ];
+            inputs.insert(pos, (bad_id, bad.clone()));
+            let events = convert(inputs, &dest).await;
+            assert!(matches!(&events[pos],UiEvent::Image(id,p,Err(_)) if *id==bad_id && *p==bad));
+            assert!(matches!(events.last(), Some(UiEvent::ImagesEnded(Ok(())))));
+            let results = fs::read_dir(&dest)
+                .unwrap()
+                .map(|e| {
+                    let path = e.unwrap().path();
+                    let m = path.metadata().unwrap().modified().unwrap();
+                    let bytes = fs::read(&path).unwrap();
+                    (path, m, bytes)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(results.len(), 2);
+            assert!(!dest.join("bad.webp").exists());
+            fs::copy(&good, &bad).unwrap();
+            let retry = convert(vec![(bad_id, bad.clone())], &dest).await;
+            assert!(
+                matches!(&retry[0],UiEvent::Image(id,_,Ok(Some(p))) if *id==bad_id && p==&dest.join("bad.webp"))
+            );
+            for (path, time, bytes) in results {
+                assert_eq!(time, path.metadata().unwrap().modified().unwrap());
+                assert_eq!(bytes, fs::read(&path).unwrap());
+                probe_media("ffprobe", &path).await.unwrap();
+            }
+            assert_eq!(fs::read_dir(dest).unwrap().count(), 3);
+        }
+        let err = convert(vec![(bad_id, bad)], &good).await;
+        assert!(matches!(err.as_slice(), [UiEvent::ImagesEnded(Err(_))]));
     }
 }

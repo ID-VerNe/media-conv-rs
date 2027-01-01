@@ -11,8 +11,11 @@ pub async fn cmd_image(args: &[String]) -> Result<()> {
     let output = PathBuf::from(require_arg(args, 1, "<output>")?);
 
     let format = if let Some(raw_fmt) = flag_value(args, "--format") {
-        OutputImageFormat::from_str_lossy(raw_fmt)
-            .ok_or_else(|| anyhow::anyhow!("unsupported --format `{raw_fmt}` (expected jpg|png|webp|avif|bmp|tiff|ico)"))?
+        OutputImageFormat::from_str_lossy(raw_fmt).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unsupported --format `{raw_fmt}` (expected jpg|png|webp|avif|bmp|tiff|ico)"
+            )
+        })?
     } else if let Some(ext) = output.extension().and_then(|e| e.to_str()) {
         OutputImageFormat::from_str_lossy(ext).unwrap_or(OutputImageFormat::Png)
     } else {

@@ -147,6 +147,8 @@ mod tests {
         assert!(ff
             .iter()
             .any(|a| a == "showwavespic=s=400x120:split_channels=1"));
-        assert!(build_waveform_ffmpeg_args(Path::new("a.mp3"), Path::new("w.json"), &opts).is_err());
+        assert!(
+            build_waveform_ffmpeg_args(Path::new("a.mp3"), Path::new("w.json"), &opts).is_err()
+        );
     }
 }

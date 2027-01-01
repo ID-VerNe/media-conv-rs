@@ -26,6 +26,9 @@ $env:RUSTC = (& rustup which rustc)
 ```powershell
 rustup run stable cargo test --workspace --lib --bins
 rustup run stable cargo build --workspace
+
+# 可选：用 FFmpeg（需 libx264）合成多轨样片，使用 ffprobe 校验实际输出
+rustup run stable cargo test -p mc-cli --test stream_selection -- --ignored
 ```
 
 ## CLI 命令参考（`media-conv`）
@@ -58,9 +61,9 @@ media-conv probe input.mp4
 # 列出音视频/字幕流（索引、编码、语言、分辨率/采样率）
 media-conv streams input.mp4
 
-# 提取指定音轨或字幕轨
-media-conv extract-audio input.mp4 audio.m4a --stream 1 --copy
-media-conv extract-sub input.mp4 sub.srt --stream 2
+# 无损提取指定轨道（示例输入的 #1 为 AAC，#2 为 SubRip）
+media-conv extract-audio input.mkv audio.m4a --stream 1 --copy
+media-conv extract-sub input.mkv sub.srt --stream 2
 
 # 查看版本号
 media-conv version
@@ -95,6 +98,25 @@ media-conv remux input.mp4 output.mkv
 media-conv merge merged.mp4 part1.mp4 part2.mp4
 media-conv merge merged.mp4 part1.mp4 part2.mp4 --preset mp4-h264-1080p
 ```
+
+### 选择视频、音轨和内嵌字幕
+
+先运行 `media-conv streams input.mkv` 查看方括号中的编号。所有类型共用一套编号，从 0 开始。假设文件中 #0 是视频，#1 和 #2 是两条音轨，#3 和 #4 是两条文本字幕：
+
+```powershell
+# 第二条音轨排在第一条前面，同时保留两条字幕
+media-conv convert input.mkv output.mp4 --video-stream 0 --audio-streams "2,1" --subtitle-streams "3,4"
+
+# 无损重封装，只保留视频和 #4 字幕
+media-conv remux input.mkv silent.mkv --no-audio --subtitle-streams 4
+
+# 只把 #2 音轨转换为 MP3
+media-conv convert input.mkv audio.mp3 --preset mp3-320k --audio-streams 2
+```
+
+不指定编号时沿用原有的自动选轨规则。一旦指定任意轨道，未指定的视频和音频各取第一条可用轨道，只保留选中的内嵌字幕。音轨和字幕按各自列表的顺序导出。`--no-audio` 移除全部音频，不能和 `--audio-streams` 同用。MP3、FLAC、WAV 等单音轨格式只能选一条音轨。
+
+转码时，文本字幕在 MP4/MOV 中使用 `mov_text`，在 MKV 中使用 SRT，在 WebM 中使用 WebVTT。`--sub` 添加的外挂软字幕排在所选内嵌字幕之后。无损重封装保留原字幕编码，需要目标容器支持；PGS 等图形字幕可选用兼容的 MKV 重封装。内嵌字幕暂不支持变速，请保持原速或取消勾选字幕。选轨需要 `ffprobe`，编号不存在、重复或类型不符时会在编码前报错。
 
 ### 图片、缩略图、音效、录屏、GIF、波形图、抽帧与元数据
 
@@ -138,7 +160,27 @@ media-conv meta-write input.mp4 tagged.mp4 `
 media-conv batch manifest.json --concurrency 2 --state queue-state.json --open-folder
 ```
 
+`manifest.json` 是任务数组，每个单文件任务可独立设置 `edit.streams`。以下是任务中的 `edit` 片段，编号与上面的示例一致。省略 `streams` 即自动选择，旧队列可直接加载。合并多个文件前请先分别选轨导出。
+
+```json
+{
+  "edit": {
+    "streams": { "video_index": 0, "audio_indices": [2, 1], "subtitle_indices": [3, 4] }
+  }
+}
+```
+
 ## 桌面 GUI（`media-conv-gui`）
+
+在「格式转换」按 `Ctrl+O` 添加文件，按 `Ctrl+F` 搜索文件名或路径。改输出目录后，可选择「更新就绪项」或「仅用于新任务」。各页导出默认自动重命名。选择「跳过」会保留已有目标；选择「覆盖」时，队列按加入顺序逐个写入，同名目标保留最后一次成功的结果。完成后用行内「定位文件」找到实际成品。
+
+「暂停派发」让当前文件继续转换，等待项暂不启动。要立即停止某一项，点「取消」并等到该项显示「已取消」；重新加入后从头编码。「清空已完成」仅移除成功行。「重试失败项」会保留跳过和手动取消的任务。
+
+在「格式转换」中添加文件，或在「快速编辑」里指定输入文件，点击「选择轨道」。按分辨率选择一路视频，按语言和编码勾选音轨及内嵌字幕。收起后仍能看到选中的编号和导出顺序；点击「恢复自动选择」可清空手动选择。
+
+切换预设前可以核对影响的行数和保留的轨道。固定画幅默认等比补边，可改为居中裁切；手填尺寸优先。从队列进入「快速编辑」后，「应用到原任务」会更新原行，仍需启动转换；「导出副本」立即生成独立任务。起点和终点按源文件时间填写，例如 1 到 4 秒配合 1.5 倍速，成片约 2 秒。更换输入会重置编辑参数和副本目标。
+
+视频压缩的 CRF 模式使用单遍编码，大小随内容变化。需要控制体积时，选择目标体积（MiB），核对源时长并按需开启双遍编码。偏好设置修改后，点击「保存设置」可在下次启动时继续使用。
 
 ```powershell
 # 启动桌面界面
@@ -147,3 +189,5 @@ rustup run stable cargo run -p mc-ui
 # 无头自检（不打开窗口，打印初始状态/主题/多语言/预设数量并退出）
 rustup run stable cargo run -p mc-ui -- --headless-check
 ```
+
+Windows 实机复测、真实媒体测试与已知验证边界见[桌面端 UX 修复与复测记录](docs/verify/ux-heuristics-retest.md)。

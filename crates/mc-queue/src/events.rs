@@ -5,6 +5,10 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum QueueEvent {
+    OutputPath {
+        task_id: Uuid,
+        path: std::path::PathBuf,
+    },
     StateChanged {
         task_id: Uuid,
         state: TaskState,
@@ -19,5 +23,6 @@ pub enum QueueEvent {
         succeeded: usize,
         failed: usize,
         skipped: usize,
+        cancelled: usize,
     },
 }

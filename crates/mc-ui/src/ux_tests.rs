@@ -1,0 +1,1375 @@
+//! Regressions from docs/verify/ux-heuristics-audit.md.
+use crate::{
+    i18n::{tr, Lang},
+    state::*,
+    theme::ThemeMode,
+    worker::{Export, UiEvent, WorkerBridge, WorkerCommand},
+};
+use eframe::egui::{self, epaint::Shape};
+use mc_core::{ProgressUpdate, RotateMode, TaskState};
+use mc_media_tools::MediaTags;
+use mc_queue::QueueEvent;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+fn probe() -> StreamProbe {
+    let json = br#"{"format":{"duration":"5"},"streams":[
+        {"index":0,"codec_type":"video","width":640,"height":360},
+        {"index":1,"codec_type":"audio"}
+    ]}"#;
+    StreamProbe::Ready(mc_ffmpeg::parse_ffprobe_json(Path::new("in.mp4"), json).unwrap())
+}
+
+#[test]
+fn strict_source_time_and_rotated_crop() {
+    let q = QuickEditState {
+        source_info: probe(),
+        trim_start: "1".into(),
+        trim_end: "4".into(),
+        speed: 1.5,
+        ..Default::default()
+    };
+    assert_eq!(q.validate(true, Lang::EnUs).unwrap().1, Some(2.));
+    for (field, value) in [
+        ("start", "abc"),
+        ("start", "NaN"),
+        ("start", "-1"),
+        ("end", "0"),
+        ("end", "1"),
+        ("end", "6"),
+        ("end", "inf"),
+        ("crop", "1::4"),
+        ("crop", "0:0:5000:4000"),
+        ("crop", "4294967295:0:4:4"),
+        ("width", "-2"),
+        ("height", "q"),
+        ("height", "0"),
+        ("watermark", "missing.png"),
+    ] {
+        let mut invalid = q.clone();
+        let input = match field {
+            "start" => &mut invalid.trim_start,
+            "end" => &mut invalid.trim_end,
+            "crop" => &mut invalid.crop,
+            "width" => &mut invalid.scale_w,
+            "height" => &mut invalid.scale_h,
+            _ => &mut invalid.watermark_path,
+        };
+        *input = value.into();
+        assert_eq!(invalid.validate(true, Lang::ZhCn).unwrap_err().0, field);
+    }
+    let mut rotated = QuickEditState {
+        trim_end: String::new(),
+        scale_w: "320".into(),
+        crop: "0:0:320:600".into(),
+        ..q
+    };
+    assert!(rotated.validate(true, Lang::ZhCn).is_err());
+    rotated.rotate = RotateMode::Cw90;
+    let (edit, duration) = rotated.validate(true, Lang::ZhCn).unwrap();
+    assert_eq!(duration, Some(4. / 1.5));
+    assert_eq!(edit.scale.unwrap().height, None);
+    rotated.streams.subtitle_indices.push(2);
+    assert_eq!(rotated.validate(true, Lang::ZhCn).unwrap_err().0, "speed");
+    rotated.subtitle_path = "stale.srt".into();
+    rotated.output_path = "stale.mp4".into();
+    rotated.change_source();
+    assert!(
+        rotated.streams.is_empty()
+            && rotated.output_path.is_empty()
+            && rotated.subtitle_path.is_empty()
+    );
+}
+
+#[test]
+fn metadata_and_compression_ignore_replaced_requests() {
+    let mut app = AppState::default();
+    let old = Uuid::new_v4();
+    let new = Uuid::new_v4();
+    let m = &mut app.metadata;
+    m.input_path = "Blue.mp4".into();
+    m.request = Some(old);
+    let blue = MediaTags {
+        title: Some("Blue".into()),
+        ..Default::default()
+    };
+    m.finish(old, "Blue.mp4".into(), Ok(blue.clone()));
+    m.artist = "Auditor".into();
+    m.input_path = "Red.mp4".into();
+    m.detach();
+    m.request = Some(new);
+    m.finish(old, "Blue.mp4".into(), Ok(blue));
+    assert_eq!(m.request, Some(new));
+    assert!(m.title.is_empty() && m.source.is_none());
+    m.finish(new, "Red.mp4".into(), Err("bad".into()));
+    assert!(m.artist.is_empty() && m.source.is_none() && m.error.is_some());
+    assert_eq!(
+        m.draft.as_ref().unwrap().1.artist.as_deref(),
+        Some("Auditor")
+    );
+    app.compress.probe = StreamProbe::Loading(new);
+    let StreamProbe::Ready(info) = probe() else {
+        unreachable!()
+    };
+    app.finish_stream_probe(old, Ok(info.clone()));
+    assert_eq!(app.compress.duration_secs, 0.);
+    app.finish_stream_probe(new, Ok(info));
+    assert_eq!(app.compress.duration_secs, 5.);
+    assert_eq!(app.compress.estimated_output_size_mb(), 0.);
+    app.compress.mode = CompressMode::TargetSizeMb;
+    app.compress.target_size_mb = 1.;
+    assert_eq!(app.compress.estimated_bitrate_kbps(), 1466);
+    assert!((app.compress.estimated_output_size_mb() - 1.).abs() < 0.001);
+    app.compress.duration_secs = 60.;
+    assert!(app.compress.size_bounds().0 > 1.);
+    app.compress.duration_secs = 0.01;
+    assert!(app.compress.size_bounds().1 < 1.);
+    app.settings.request = Some(new);
+    app.receive(UiEvent::ToolsProbed(old, Default::default(), vec![]));
+    assert_eq!(app.settings.request, Some(new));
+    app.receive(UiEvent::ToolsProbed(new, Default::default(), vec![]));
+    assert!(app.settings.request.is_none());
+}
+
+#[test]
+fn paths_terminal_events_and_undo_preserve_row_identity() {
+    let mut app = AppState::default();
+    app.add_files((1..=5).map(|i| PathBuf::from(format!("{i}.mov"))).collect());
+    let ids = app.tasks.iter().map(|t| t.id).collect::<Vec<_>>();
+    let run = Uuid::new_v4();
+    app.queue.run = Some(run);
+    let id = ids[0];
+    let path = PathBuf::from("目录 name/test (1).mp4");
+    app.tasks[0].state = TaskState::Running;
+    app.tasks[0].edit.streams.audio_indices = vec![3, 2];
+    app.receive(UiEvent::Queue(
+        run,
+        QueueEvent::OutputPath {
+            task_id: id,
+            path: path.clone(),
+        },
+    ));
+    let event = |state| QueueEvent::StateChanged {
+        task_id: id,
+        state,
+        error: None,
+    };
+    app.receive(UiEvent::Queue(Uuid::new_v4(), event(TaskState::Finished)));
+    assert_eq!(app.tasks[0].state, TaskState::Running);
+    app.receive(UiEvent::Queue(run, event(TaskState::Cancelling)));
+    app.receive(UiEvent::Queue(run, event(TaskState::Cancelled)));
+    app.receive(UiEvent::Queue(
+        run,
+        QueueEvent::Progress(ProgressUpdate {
+            task_id: id,
+            percent: 100.,
+            out_time_secs: 3.,
+            fps: None,
+            speed: Some(3.),
+            bitrate_kbps: None,
+            eta_secs: None,
+        }),
+    ));
+    app.receive(UiEvent::Queue(run, event(TaskState::Finished)));
+    assert_eq!(app.tasks[0].state, TaskState::Cancelled);
+    assert_eq!(app.tasks[0].percent, 0.);
+    app.tasks[1].state = TaskState::Failed;
+    app.tasks[2].state = TaskState::Finished;
+    app.tasks[3].state = TaskState::Skipped;
+    app.tasks[4].state = TaskState::Waiting;
+    app.clear_finished();
+    assert_eq!(
+        app.tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
+        [ids[0], ids[1], ids[3], ids[4]]
+    );
+    app.undo_remove();
+    app.remove_matching(|_| true);
+    assert_eq!(app.tasks.len(), 1);
+    app.undo_remove();
+    assert_eq!(app.tasks.iter().map(|t| t.id).collect::<Vec<_>>(), ids);
+    assert_eq!(app.tasks[0].output_path, path);
+    assert_eq!(app.tasks[0].edit.streams.audio_indices, [3, 2]);
+}
+
+#[test]
+fn queue_layout_accessible_names_and_search() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    crate::install_cjk_fallback_fonts(&ctx);
+    let worker = WorkerBridge::spawn(ctx.clone());
+    let mut app = AppState::default();
+    app.add_files(
+        (1..=24)
+            .map(|i| PathBuf::from(format!("目录/{} clip {i:02}.mkv", "long名".repeat(19))))
+            .collect(),
+    );
+    let frame = |app: &mut AppState, size, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let p = app.settings.theme.palette();
+                crate::views::render_top_bar(ctx, app, &p, &mut false);
+                crate::views::render_sidebar(ctx, app, &p);
+                crate::views::render_main_view(ctx, app, &worker, &p);
+            },
+        )
+    };
+    for lang in [Lang::ZhCn, Lang::EnUs] {
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            app.settings.lang = lang;
+            app.settings.theme = theme;
+            theme.palette().apply(&ctx, theme);
+            for size in [
+                egui::vec2(860., 560.),
+                egui::vec2(1120., 720.),
+                egui::vec2(1580., 920.),
+            ] {
+                frame(&mut app, size, vec![]);
+                let out = frame(&mut app, size, vec![]);
+                let tree = out.platform_output.accesskit_update.unwrap();
+                for key in [
+                    "convert.batch_preset",
+                    "convert.concurrency",
+                    "convert.output_dir",
+                    "convert.col_preset",
+                ] {
+                    assert!(
+                        tree.nodes
+                            .iter()
+                            .any(|(_, n)| n.label().is_some_and(|v| v.starts_with(tr(lang, key)))),
+                        "missing {key}"
+                    );
+                }
+                let mut prev_bottom = 0.0_f32;
+                for s in &out.shapes {
+                    if let Shape::Text(t) = &s.shape {
+                        let text = t.galley.text();
+                        if text.starts_with("1. ") || text.contains("_converted.mp4") {
+                            assert!(t.pos.x + t.galley.size().x <= size.x, "{text}: {:?}", t.pos);
+                            prev_bottom = t.pos.y + t.galley.size().y;
+                        }
+                        if text == "mp4-h264-1080p" && prev_bottom > 0. {
+                            assert!(t.pos.y >= prev_bottom);
+                            break;
+                        }
+                    }
+                }
+                assert!(prev_bottom > 0.);
+            }
+        }
+    }
+    let size = egui::vec2(860., 560.);
+    frame(
+        &mut app,
+        size,
+        vec![egui::Event::Key {
+            key: egui::Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }],
+    );
+    frame(&mut app, size, vec![egui::Event::Text("clip 23".into())]);
+    app.navigate(AppView::Compress);
+    frame(&mut app, size, vec![]);
+    app.navigate(AppView::Convert);
+    let out = frame(&mut app, size, vec![]);
+    assert_eq!(app.queue.search, "clip 23");
+    assert!(out
+        .shapes
+        .iter()
+        .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text().starts_with("23. "))));
+    assert_eq!(app.tasks.len(), 24);
+    let id = app.tasks[22].id;
+    let order: Vec<_> = app.tasks.iter().map(|t| t.id).collect();
+    let click = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "Clear filters" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap();
+    for pressed in [true, false] {
+        frame(
+            &mut app,
+            size,
+            vec![
+                egui::Event::PointerMoved(click),
+                egui::Event::PointerButton {
+                    pos: click,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    let row_top = |out: egui::FullOutput| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t)
+                    if t.galley.text().starts_with("23. ") && s.clip_rect.contains(t.pos) =>
+                {
+                    Some(t.pos.y)
+                }
+                _ => None,
+            })
+            .expect("Row 23 should be inside the queue viewport")
+    };
+    frame(&mut app, size, vec![]);
+    let top = row_top(frame(&mut app, size, vec![]));
+    assert!(app.queue.search.is_empty());
+    app.navigate(AppView::Compress);
+    frame(&mut app, size, vec![]);
+    app.navigate(AppView::Convert);
+    assert_eq!(row_top(frame(&mut app, size, vec![])), top);
+    assert!(app.tasks.iter().map(|t| t.id).eq(order));
+    app.show_queue_task(app.tasks[0].id);
+    frame(&mut app, size, vec![]);
+    frame(&mut app, size, vec![]);
+    assert_eq!(app.queue.first_visible, Some(app.tasks[0].id));
+    app.show_queue_task(id);
+    frame(&mut app, size, vec![]);
+    row_top(frame(&mut app, size, vec![]));
+    // Start at the search box and tab past the first visible card. The next
+    // focused button must be fully visible and surrounded by a focus stroke.
+    frame(
+        &mut app,
+        size,
+        vec![egui::Event::Key {
+            key: egui::Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }],
+    );
+    for _ in 0..20 {
+        frame(
+            &mut app,
+            size,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        let out = frame(&mut app, size, vec![]);
+        let tree = out.platform_output.accesskit_update.unwrap();
+        if let Some((_, node)) = tree.nodes.iter().find(|(id, n)| {
+            *id == tree.focus && n.label().is_some_and(|s| s.starts_with("Edit 2. "))
+        }) {
+            let b = node.bounds().unwrap();
+            let center = egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.rect.contains(center) && s.clip_rect.contains_rect(r.rect) && r.stroke.width == 2. && r.stroke.color == app.settings.theme.palette().text_primary)));
+            return;
+        }
+    }
+    panic!("Tab did not reach the second row");
+}
+
+#[test]
+fn queue_status_contrast_on_painted_cards() {
+    use TaskState::*;
+    let mut s = Screen::new();
+    s.app.add_files(vec!["input.mkv".into()]);
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        s.app.settings.theme = theme;
+        let palette = theme.palette();
+        palette.apply(&s.ctx, theme);
+        for state in [
+            Idle, Waiting, Running, Paused, Cancelling, Cancelled, Skipped, Succeeded, Finished,
+            Failed, Stopped,
+        ] {
+            s.app.tasks[0].state = state;
+            let out = s.frame(vec![]);
+            let (label, _) = crate::views::status_badge(Lang::EnUs, state, &palette);
+            let (index, text) = out
+                .shapes
+                .iter()
+                .enumerate()
+                .find_map(|(i, s)| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => Some((i, t)),
+                    _ => None,
+                })
+                .unwrap();
+            let background = out.shapes[..index]
+                .iter()
+                .rev()
+                .find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.rect.contains(text.pos) && r.fill.is_opaque() => {
+                        Some(r.fill)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let fg = text
+                .override_text_color
+                .unwrap_or(text.galley.job.sections[0].format.color);
+            let ratio = crate::theme::contrast_ratio(fg, background);
+            eprintln!("{theme:?} {state:?}: {fg:?} on {background:?} = {ratio:.2}:1");
+            assert!(ratio >= 4.5);
+        }
+    }
+}
+
+#[test]
+fn missing_tools_link_and_diagnostics_follow_latest_request_and_language() {
+    for lang in [Lang::EnUs, Lang::ZhCn] {
+        let mut s = Screen::new();
+        s.app.settings.lang = lang;
+        crate::install_cjk_fallback_fonts(&s.ctx);
+        s.app.settings.tools_status = vec![ToolProbeEntry {
+            name: "ffprobe".into(),
+            available: false,
+        }];
+        s.click(lang.text("查看工具状态", "View tool status"));
+        assert_eq!(s.app.view, AppView::Settings);
+        let visible = |out: egui::FullOutput, needle: &str| {
+            out.shapes.iter().any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text().contains(needle) && s.clip_rect.contains(t.pos)))
+        };
+        let required = lang.text(
+            "必需 · 请安装并添加到 PATH",
+            "Required · install and add to PATH",
+        );
+        assert!(visible(s.frame(vec![]), required));
+        assert!(visible(
+            s.frame(vec![]),
+            lang.text("缺少必需工具：ffprobe", "Missing required tools: ffprobe")
+        ));
+        let missing = s.app.settings.tools_status.clone();
+        s.app.probe_tools(&s.worker);
+        let old = s.app.settings.request.unwrap();
+        s.app.probe_tools(&s.worker);
+        let new = s.app.settings.request.unwrap();
+        s.app.receive(UiEvent::ToolsProbed(
+            new,
+            Default::default(),
+            vec![ToolProbeEntry {
+                name: "ffprobe".into(),
+                available: true,
+            }],
+        ));
+        s.app
+            .receive(UiEvent::ToolsProbed(old, Default::default(), missing));
+        assert!(visible(
+            s.frame(vec![]),
+            lang.text("必需工具可用", "Required tools available")
+        ));
+        assert!(!visible(s.frame(vec![]), required));
+        s.app.navigate(AppView::Convert);
+        s.app.add_files(vec!["bad.mkv".into()]);
+        s.app.tasks[0].state = TaskState::Failed;
+        for (err, help) in [
+            ("cannot copy subtitle #5", "MKV"),
+            ("embedded subtitles cannot be retimed", "1×"),
+            ("failed to spawn ffprobe", "ffprobe"),
+            (
+                "invalid stream selection: clip 2 (blue.mkv): stream #0 codec_name: ffv1 vs h264",
+                lang.text("第 2 段轨道类型或编码参数不一致", "Clip 2: track type or codec settings differ"),
+            ),
+            (
+                "invalid stream selection: clip 3 (clip 23.mkv): missing duration",
+                lang.text("无法读取第 3 段", "Cannot read clip 3"),
+            ),
+            (
+                "ffprobe failed (exit=Some(1)): clip 23.mkv: Invalid data found when processing input",
+                lang.text("检查源文件", "Check the source file"),
+            ),
+        ] {
+            s.app.tasks[0].error = Some(err.into());
+            assert!(visible(s.frame(vec![]), help));
+        }
+    }
+}
+
+#[test]
+fn error_details_are_keyboard_accessible_and_copy_the_original_diagnostic() {
+    for lang in [Lang::ZhCn, Lang::EnUs] {
+        let mut s = Screen::new();
+        s.app.settings.lang = lang;
+        s.app.add_files(vec!["clip 23.mkv".into()]);
+        s.app.tasks[0].state = TaskState::Failed;
+        let detail = "ffprobe failed: clip 23.mkv\nInvalid data found when processing input";
+        s.app.tasks[0].error = Some(detail.into());
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        s.frame(vec![]);
+        for label in [
+            lang.text("技术详情", "Technical details"),
+            lang.text("复制详情", "Copy details"),
+        ] {
+            let reached = (0..32).any(|_| {
+                s.frame(vec![key(egui::Key::Tab)]);
+                let tree = s.frame(vec![]).platform_output.accesskit_update.unwrap();
+                tree.nodes
+                    .iter()
+                    .any(|(id, n)| *id == tree.focus && n.label() == Some(label))
+            });
+            assert!(reached, "Tab did not reach {label}");
+            let response = s.frame(vec![key(egui::Key::Enter)]);
+            if label == lang.text("复制详情", "Copy details") {
+                assert!(response
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text == detail)));
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_dirty_indicator_covers_all_preferences_and_preserves_custom_tools() {
+    let mut s = Screen::new();
+    s.app.settings.saved.tools.ffprobe = Some("custom tools/ffprobe.exe".into());
+    s.app.settings.saved.tools.gifski = Some("custom tools/gifski.exe".into());
+    s.app.settings.saved = s.app.settings.config();
+    let original = s.app.settings.clone();
+    let dirty = |s: &mut Screen| {
+        let p = s.app.settings.theme.palette();
+        let out = s.ctx.run(Default::default(), |ctx| {
+            crate::views::render_top_bar(ctx, &mut s.app, &p, &mut false);
+        });
+        out.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Text(t)
+            if t.galley.text() == s.app.settings.lang.text("尚未保存 · 设置", "Unsaved · Settings"))
+        })
+    };
+    assert!(!dirty(&mut s));
+    for change in 0..7 {
+        let settings = &mut s.app.settings;
+        match change {
+            0 => settings.lang = Lang::ZhCn,
+            1 => settings.theme = ThemeMode::Light,
+            2 => settings.max_concurrency = 4,
+            3 => settings.output_dir = "other".into(),
+            4 => settings.collision_policy = mc_core::CollisionPolicy::Skip,
+            5 => settings.hw_accel = mc_core::HwAccelKind::Software,
+            _ => settings.post_action = mc_core::PostQueueAction::OpenOutputFolder,
+        }
+        assert!(dirty(&mut s), "preference {change}");
+        let cfg = s.app.settings.config();
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(
+            serde_json::from_str::<mc_core::AppConfig>(&serialized)
+                .unwrap()
+                .tools,
+            original.saved.tools
+        );
+        s.app.settings = original.clone();
+        assert!(!dirty(&mut s));
+    }
+}
+
+#[test]
+fn accessible_text_changes_obey_validation_locks_and_source_binding() {
+    use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+    let mut s = Screen::new();
+    let change = |s: &mut Screen, label: &str, text: &str| {
+        let tree = s.frame(vec![]).platform_output.accesskit_update.unwrap();
+        let (id, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::TextInput && node.label() == Some(label))
+            .unwrap();
+        s.frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue,
+            target: *id,
+            data: Some(ActionData::Value(text.into())),
+        })]);
+    };
+    s.app.add_files(vec!["one.mkv".into()]);
+    let dir = tr(Lang::EnUs, "convert.output_dir");
+    change(&mut s, dir, "转换 new dir");
+    assert_eq!(s.app.settings.output_dir, "转换 new dir");
+    assert!(s.app.queue.pending_dir);
+    s.click("New tasks only");
+    for invalid in ["a\nb", "a\rb", "a\0b"] {
+        change(&mut s, dir, invalid);
+        assert_eq!(s.app.settings.output_dir, "转换 new dir");
+        assert!(!s.app.queue.pending_dir);
+    }
+    s.app.navigate(AppView::Metadata);
+    s.app.metadata.input_path = "Blue.mp4".into();
+    s.app.metadata.output_path = "Blue Copy.mp4".into();
+    s.app.metadata.source = Some("Blue.mp4".into());
+    s.app.metadata.artist = "Auditor".into();
+    let src = tr(Lang::EnUs, "meta.input_file");
+    s.app.exporting.insert(AppView::Metadata, Uuid::new_v4());
+    change(&mut s, src, "Red.mp4");
+    assert_eq!(s.app.metadata.input_path, "Blue.mp4");
+    s.app.exporting.clear();
+    change(&mut s, src, "Red.mp4");
+    let m = &s.app.metadata;
+    assert_eq!(m.input_path, "Red.mp4");
+    assert!(m.output_path.is_empty() && m.artist.is_empty() && m.source.is_none());
+    assert_eq!(
+        m.draft.as_ref().unwrap().1.artist.as_deref(),
+        Some("Auditor")
+    );
+}
+
+#[test]
+fn number_inputs_in_compression_and_media_tools_have_localized_names() {
+    let mut s = Screen::new();
+    for lang in [Lang::ZhCn, Lang::EnUs] {
+        s.app.settings.lang = lang;
+        let check = |s: &mut Screen, keys: &[&str]| {
+            let tree = s.frame(vec![]).platform_output.accesskit_update.unwrap();
+            for key in keys {
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|(_, n)| n.role() == egui::accesskit::Role::SpinButton
+                            && n.label() == Some(tr(lang, key))
+                            && n.numeric_value().is_some()),
+                    "{lang:?} {key}"
+                );
+            }
+        };
+        s.app.navigate(AppView::Compress);
+        s.app.compress.probe = probe();
+        s.app.compress.mode = CompressMode::TargetBitrate;
+        check(&mut s, &["compress.bitrate", "compress.audio_bitrate"]);
+        s.app.compress.mode = CompressMode::TargetSizeMb;
+        check(&mut s, &["compress.target_size"]);
+        s.app.navigate(AppView::GifTools);
+        s.app.tools.active_tab = ToolTab::Gif;
+        check(&mut s, &["tools.gif_width"]);
+        s.app.tools.active_tab = ToolTab::Waveform;
+        check(
+            &mut s,
+            &["tools.wf_width", "tools.wf_height", "tools.wf_zoom"],
+        );
+    }
+}
+
+#[test]
+fn navigation_and_control_bounds_in_all_nine_views() {
+    let mut s = Screen::new();
+    crate::install_cjk_fallback_fonts(&s.ctx);
+    let long = PathBuf::from(format!("长目录/{} clip.mkv", "long名".repeat(19)));
+    s.app.add_files(vec![long.clone()]);
+    s.app.merge.inputs = vec![long.clone(), "second.mkv".into()];
+    s.app.images.inputs.push(ImageItem::from(long));
+    for lang in [Lang::ZhCn, Lang::EnUs] {
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            s.app.settings.lang = lang;
+            s.app.settings.theme = theme;
+            let p = theme.palette();
+            p.apply(&s.ctx, theme);
+            for (w, h) in [(860., 560.), (1120., 720.), (1580., 920.)] {
+                for view in AppView::ALL {
+                    s.app.navigate(view);
+                    let mut frame = || {
+                        s.ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    egui::vec2(w, h),
+                                )),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                crate::views::render_top_bar(ctx, &mut s.app, &p, &mut false);
+                                crate::views::render_sidebar(ctx, &mut s.app, &p);
+                                crate::views::render_main_view(ctx, &mut s.app, &s.worker, &p);
+                            },
+                        )
+                    };
+                    frame();
+                    frame();
+                    let out = frame();
+                    let tree = out.platform_output.accesskit_update.unwrap();
+                    for target in AppView::ALL {
+                        assert!(tree
+                            .nodes
+                            .iter()
+                            .any(|(_, n)| n.label() == Some(tr(lang, target.i18n_key()))
+                                && n.bounds().is_some_and(|b| b.y1 <= h as f64 && b.x1 <= 180.)));
+                    }
+                    for (_, n) in &tree.nodes {
+                        if let Some(b) = n.bounds() {
+                            if n.label().is_some() && b.y0 < h as f64 && b.y1 > 0. {
+                                assert!(
+                                    b.x0 >= -1. && b.x1 <= w as f64 + 1.,
+                                    "{view:?} {lang:?} {theme:?} {w} {:?} {b:?}",
+                                    n.label()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Screen {
+    ctx: egui::Context,
+    app: AppState,
+    worker: WorkerBridge,
+    commands: std::sync::mpsc::Receiver<WorkerCommand>,
+}
+
+impl Screen {
+    fn new() -> Self {
+        let (worker, commands) = WorkerBridge::recording();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = AppState::default();
+        app.settings.lang = Lang::EnUs;
+        app.settings.theme.palette().apply(&ctx, app.settings.theme);
+        Self {
+            ctx,
+            app,
+            worker,
+            commands,
+        }
+    }
+    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1080., 1100.));
+        self.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let palette = self.app.settings.theme.palette();
+                crate::views::render_main_view(ctx, &mut self.app, &self.worker, &palette);
+            },
+        )
+    }
+    fn click(&mut self, text: &str) {
+        self.frame(vec![]);
+        let out = self.frame(vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {text}"));
+        self.click_at(pos);
+    }
+    fn click_at(&mut self, pos: egui::Pos2) {
+        for pressed in [true, false] {
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+    }
+}
+
+#[test]
+fn queue_scope_preset_dialog_five_tracks_and_undo() {
+    let mut s = Screen::new();
+    s.app.settings.output_dir = "old".into();
+    s.app.add_files(vec!["one.mkv".into(), "two.mkv".into()]);
+    s.app.tasks[1].state = TaskState::Running;
+    s.app.settings.output_dir = "new dir".into();
+    s.app.queue.pending_dir = true;
+    s.click("New tasks only");
+    assert!(s.app.tasks[0].output_path.starts_with("old"));
+    s.app.add_files(vec!["three.mkv".into()]);
+    assert!(s.app.tasks[2].output_path.starts_with("new dir"));
+    s.app.queue.pending_dir = true;
+    s.click("Update ready tasks");
+    assert!(s.app.tasks[0].output_path.starts_with("new dir"));
+    assert!(s.app.tasks[1].output_path.starts_with("old"));
+    let tracks = mc_core::StreamSelection {
+        video_index: Some(1),
+        audio_indices: vec![3, 2],
+        subtitle_indices: vec![5, 4],
+    };
+    s.app.tasks[0].edit.streams = tracks.clone();
+    s.app.queue.preset = Some((None, "mp3-320k".into()));
+    s.click("Cancel");
+    assert_eq!(s.app.tasks[0].edit.streams, tracks);
+    s.app.queue.preset = Some((None, "mp3-320k".into()));
+    s.click("Apply");
+    assert_eq!(s.app.tasks[0].edit.streams.audio_indices, [3]);
+    assert!(s.app.tasks[0].edit.streams.subtitle_indices.is_empty());
+    assert_eq!(s.app.tasks[1].preset_id, "mp4-h264-1080p");
+    s.click("Undo preset");
+    assert_eq!(s.app.tasks[0].edit.streams, tracks);
+    let id = s.app.tasks[0].id;
+    for (view, row) in [
+        (AppView::Convert, Some(id)),
+        (AppView::Convert, None),
+        (AppView::Presets, None),
+    ] {
+        s.app.navigate(view);
+        s.app.queue.preset = Some((row, "tiktok-vertical".into()));
+        s.click("Apply");
+        let task = s.app.build_conversion_task(&s.app.tasks[0]).unwrap();
+        let scale = task.edit.scale.unwrap();
+        assert_eq!(
+            (scale.width, scale.height, task.output.fps),
+            (Some(1080), Some(1920), Some(30.))
+        );
+        s.click("Undo preset");
+    }
+    s.app.apply_batch_preset("lossless-mkv");
+    assert!(s
+        .app
+        .build_conversion_task(&s.app.tasks[0])
+        .unwrap()
+        .edit
+        .scale
+        .is_none());
+}
+
+#[test]
+fn restricted_track_changes_are_previewed_in_export_order() {
+    let mut s = Screen::new();
+    s.app.add_files(vec!["source.mkv".into()]);
+    let original = mc_core::StreamSelection {
+        video_index: Some(0),
+        audio_indices: vec![3, 2],
+        subtitle_indices: vec![5, 4],
+    };
+    s.app.tasks[0].edit.streams = original.clone();
+    s.app.apply_batch_preset("mp3-320k");
+    s.app.tasks[0].edit.streams.audio_indices = vec![1];
+    for (pid, preview) in [
+        ("mp3-320k", "Keep: #1 · Exclude: #0, #3, #2, #5, #4"),
+        ("m4a-aac-256k", "Keep: #3, #2 · Exclude: #0, #5, #4, #1"),
+        ("mp4-h264-1080p", "Keep: #0, #3, #2, #5, #4 · Exclude: #1"),
+    ] {
+        s.app.queue.preset = Some((None, pid.into()));
+        s.frame(vec![]);
+        assert!(
+            s.frame(vec![])
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == preview)),
+            "{preview}"
+        );
+        s.click("Cancel");
+    }
+    let id = s.app.tasks[0].id;
+    s.app.open_task_in_quick_edit(id);
+    let edit = &mut s.app.quick_edit;
+    edit.output_path = "copy.m4a".into();
+    edit.prepare_output(&s.app.catalog, mc_core::HwAccelKind::Software);
+    assert_eq!(edit.streams.audio_indices, [3, 2]);
+    edit.streams.audio_indices = vec![2, 3];
+    edit.prepare_output(&s.app.catalog, mc_core::HwAccelKind::Software);
+    assert_eq!(edit.streams.audio_indices, [2, 3]);
+    edit.output_path = "copy.mp4".into();
+    edit.prepare_output(&s.app.catalog, mc_core::HwAccelKind::Software);
+    assert_eq!(edit.streams, original);
+    s.app.apply_batch_preset("mp4-h264-1080p");
+    assert_eq!(s.app.tasks[0].edit.streams, original);
+    s.app.tasks[0].edit.streams = Default::default();
+    s.app.apply_batch_preset("mp3-320k");
+    s.app.tasks[0].edit.streams.audio_indices = vec![1];
+    s.app.apply_batch_preset("mp4-h264-1080p");
+    assert_eq!(s.app.tasks[0].edit.streams.audio_indices, [1]);
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg and ffprobe"]
+async fn five_tracks_mp3_copy_and_restored_mp4_match_preset_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("multi.mkv");
+    std::fs::write(
+        dir.path().join("sub.srt"),
+        "1\n00:00:00,000 --> 00:00:00,800\nTest\n",
+    )
+    .unwrap();
+    let generated = std::process::Command::new("ffmpeg")
+        .current_dir(dir.path())
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=128x72:r=5:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=96x64:r=5:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=1",
+            "-i",
+            "sub.srt",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-map",
+            "2:a",
+            "-map",
+            "2:a",
+            "-map",
+            "3:s",
+            "-map",
+            "3:s",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "srt",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:1",
+            "language=jpn",
+            "-metadata:s:s:0",
+            "language=eng",
+            "-metadata:s:s:1",
+            "language=fra",
+            "multi.mkv",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let mut s = Screen::new();
+    s.app.settings.output_dir = dir.path().display().to_string();
+    s.app.settings.hw_accel = mc_core::HwAccelKind::Software;
+    s.app.add_files(vec![input.clone()]);
+    let row = &mut s.app.tasks[0];
+    let id = row.id;
+    row.stream_probe = StreamProbe::Ready(mc_ffmpeg::probe_media("ffprobe", &input).await.unwrap());
+    row.edit.streams = mc_core::StreamSelection {
+        video_index: Some(1),
+        audio_indices: vec![3, 2],
+        subtitle_indices: vec![5, 4],
+    };
+    let worker = WorkerBridge::spawn(s.ctx.clone());
+    for (pid, preview, button, index) in [
+        (
+            "mp3-320k",
+            "Keep: #3 jpn · Exclude: #1, #2 eng, #5 fra, #4 eng",
+            "Export a copy",
+            1,
+        ),
+        (
+            "mp4-h264-1080p",
+            "Keep: #1, #3 jpn, #2 eng, #5 fra, #4 eng · Exclude: —",
+            "Start ready (1)",
+            0,
+        ),
+    ] {
+        s.app.navigate(AppView::Convert);
+        s.app.queue.preset = Some((Some(id), pid.into()));
+        s.frame(vec![]);
+        assert!(
+            s.frame(vec![])
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == preview)),
+            "{preview}"
+        );
+        s.click("Apply");
+        s.app.open_task_in_quick_edit(id);
+        if index == 0 {
+            s.app.quick_edit.scale_w = "96".into();
+            s.app.quick_edit.scale_h = "64".into();
+            s.click("Apply to original task");
+        }
+        s.click(button);
+        let cmd = s.commands.try_recv().unwrap();
+        assert!(matches!(&cmd, WorkerCommand::RunBatch{tasks,..} if tasks.len()==1));
+        worker.send(cmd);
+        while s.app.queue.run.is_some() {
+            s.app.receive(worker.next_event());
+        }
+        let item = &s.app.tasks[index];
+        assert_eq!(item.state, TaskState::Finished, "{:?}", item.error);
+        let result = mc_ffmpeg::probe_media("ffprobe", &item.output_path)
+            .await
+            .unwrap();
+        if index == 1 {
+            assert_eq!(s.app.tasks[0].state, TaskState::Idle);
+            assert_eq!(item.edit.streams.audio_indices, [3]);
+            assert!(result.video_streams.is_empty() && result.subtitle_streams.is_empty());
+            assert_eq!(result.audio_streams.len(), 1);
+            assert_eq!(result.audio_streams[0].codec_name, "mp3");
+        } else {
+            assert_eq!(result.video_streams.len(), 1);
+            assert_eq!(result.video_streams[0].width, 96);
+            assert_eq!(
+                result
+                    .audio_streams
+                    .iter()
+                    .map(|a| a.language.as_deref())
+                    .collect::<Vec<_>>(),
+                [Some("jpn"), Some("eng")]
+            );
+            assert_eq!(
+                result
+                    .subtitle_streams
+                    .iter()
+                    .map(|a| a.language.as_deref())
+                    .collect::<Vec<_>>(),
+                [Some("fra"), Some("eng")]
+            );
+        }
+    }
+}
+
+#[test]
+fn editing_targets_one_row_or_a_separate_copy_and_focuses_first_error() {
+    let mut s = Screen::new();
+    s.app.add_files(vec!["one.mkv".into(), "two.mkv".into()]);
+    let id = s.app.tasks[0].id;
+    s.app.tasks[0].stream_probe = probe();
+    s.app.tasks[0].edit.streams.audio_indices = vec![1];
+    s.app.open_task_in_quick_edit(id);
+    s.app.quick_edit.trim_start = "abc".into();
+    s.app.quick_edit.crop = "oops".into();
+    s.click("Export a copy");
+    assert!(s.commands.try_recv().is_err());
+    let tree = s.frame(vec![]).platform_output.accesskit_update.unwrap();
+    assert!(tree
+        .nodes
+        .iter()
+        .any(|(id, n)| *id == tree.focus && n.label() == Some("Source start (s)")));
+    assert_eq!(s.app.quick_edit.crop, "oops");
+    s.app.quick_edit.crop.clear();
+    s.app.quick_edit.trim_start = "1".into();
+    s.app.quick_edit.stream_probe = StreamProbe::Loading(Uuid::new_v4());
+    s.click("Apply to original task");
+    assert!(matches!(s.app.tasks[0].stream_probe, StreamProbe::Ready(_)));
+    assert_eq!(s.app.view, AppView::Convert);
+    assert_eq!(s.app.tasks.len(), 2);
+    assert!(s.app.tasks[1].edit.trim.is_none());
+    assert_eq!(s.app.tasks[0].edit.trim.as_ref().unwrap().start_secs, 1.);
+    s.app.open_task_in_quick_edit(id);
+    s.app.quick_edit.trim_start = "2".into();
+    s.click("Export a copy");
+    s.click("Export a copy");
+    let WorkerCommand::RunBatch { run, tasks, .. } = s.commands.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(s.commands.try_recv().is_err());
+    assert_eq!(tasks.len(), 1);
+    assert_ne!(tasks[0].id, id);
+    assert_ne!(tasks[0].output_path, s.app.tasks[0].output_path);
+    assert_eq!(tasks[0].edit.streams.audio_indices, [1]);
+    assert_eq!(tasks[0].edit.trim.as_ref().unwrap().start_secs, 2.);
+    assert_eq!(s.app.tasks[0].edit.trim.as_ref().unwrap().start_secs, 1.);
+    s.app.navigate(AppView::Convert);
+    s.app.cancel(&s.worker, tasks[0].id, true);
+    assert_eq!(s.app.tasks[2].state, TaskState::Cancelling);
+    assert!(matches!(s.commands.try_recv(),Ok(WorkerCommand::CancelTask(job)) if job==tasks[0].id));
+    let mut jobs = tasks;
+    jobs[0].state = TaskState::Cancelled;
+    s.app.receive(UiEvent::BatchEnded(run, jobs));
+    assert_eq!(s.app.tasks.len(), 2);
+    assert!(s.app.queue.run.is_none());
+}
+
+#[test]
+fn failed_only_and_clear_wait_for_worker_ack() {
+    let mut s = Screen::new();
+    s.app.add_files(vec![
+        "a.mkv".into(),
+        "b.mkv".into(),
+        "c.mkv".into(),
+        "d.mkv".into(),
+    ]);
+    for (row, state) in s.app.tasks.iter_mut().zip([
+        TaskState::Skipped,
+        TaskState::Failed,
+        TaskState::Cancelled,
+        TaskState::Idle,
+    ]) {
+        row.state = state;
+    }
+    s.click("Retry failed (1)");
+    let WorkerCommand::RunBatch { run, mut tasks, .. } = s.commands.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].id, s.app.tasks[1].id);
+    s.click("Clear All");
+    s.click("Cancel and clear");
+    assert!(matches!(
+        s.commands.try_recv(),
+        Ok(WorkerCommand::CancelAll)
+    ));
+    assert_eq!(s.app.tasks.len(), 4);
+    assert!(s.app.queue.clearing);
+    tasks[0].state = TaskState::Cancelled;
+    s.app.receive(UiEvent::BatchEnded(run, tasks));
+    assert!(s.app.tasks.is_empty() && !s.app.queue.clearing);
+}
+
+#[test]
+fn each_tool_sends_a_single_command_with_its_own_destination() {
+    let mut s = Screen::new();
+    s.app.navigate(AppView::GifTools);
+    let source = tempfile::NamedTempFile::new().unwrap();
+    s.app.tools.input_path = source.path().display().to_string();
+    s.app.tools.bgm_path = s.app.tools.input_path.clone();
+    s.app.tools.outputs = [
+        "test.gif".into(),
+        "test.png".into(),
+        "frames".into(),
+        "test.mp4".into(),
+    ];
+    for _ in 0..2 {
+        for (index, tab, button) in [
+            (0, "tools.tab_gif", "action.run"),
+            (1, "tools.tab_waveform", "action.run"),
+            (2, "tools.tab_frames", "action.run"),
+            (3, "tools.tab_audio_fx", "tools.mix_run"),
+            (3, "tools.tab_audio_fx", "tools.silence_run"),
+        ] {
+            s.click(tr(Lang::EnUs, tab));
+            s.click(tr(Lang::EnUs, button));
+            let WorkerCommand::Export {
+                request,
+                output,
+                view,
+                kind,
+                ..
+            } = s.commands.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            assert!(s.commands.try_recv().is_err());
+            assert_eq!(output, PathBuf::from(&s.app.tools.outputs[index]));
+            assert!(matches!(
+                (index, button, kind),
+                (0, _, Export::Gif(_))
+                    | (1, _, Export::Waveform(_))
+                    | (2, _, Export::Frames(..))
+                    | (3, "tools.mix_run", Export::Mix { .. })
+                    | (3, "tools.silence_run", Export::Silence(..))
+            ));
+            s.app
+                .receive(UiEvent::Exported(view, request, Ok(Some(output))));
+        }
+    }
+}
+
+#[test]
+fn toolbar_edges_and_gutters_at_125_percent() {
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        let mut s = Screen::new();
+        s.app.settings.theme = theme;
+        theme.palette().apply(&s.ctx, theme);
+        s.ctx.set_pixels_per_point(1.25);
+        s.app.add_files(vec!["start.mkv".into(), "done.mkv".into()]);
+        s.app.tasks[1].state = TaskState::Finished;
+        s.frame(vec![]);
+        let out = s.frame(vec![]);
+        assert_eq!(out.pixels_per_point, 1.25);
+        let bounds = |out: &egui::FullOutput, label: &str| {
+            let b = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .unwrap()
+                .1
+                .bounds()
+                .unwrap();
+            let r = egui::Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            );
+            assert!(r.height() >= 28.);
+            r
+        };
+        let start = bounds(&out, "Start ready (1)");
+        let pause = bounds(&out, "Pause dispatch");
+        let done = bounds(&out, "Clear Done");
+        let clear = bounds(&out, "Clear All");
+        for (a, b) in [(start, pause), (pause, done), (done, clear)] {
+            assert!(b.left() - a.right() >= 8.);
+            s.click_at(egui::pos2((a.right() + b.left()) / 2., a.center().y));
+        }
+        assert!(!s.app.queue.clear_requested && s.app.tasks.len() == 2);
+        assert!(s.commands.try_recv().is_err());
+        s.click_at(start.right_center() - egui::vec2(0.8, 0.));
+        assert!(matches!(
+            s.commands.try_recv(),
+            Ok(WorkerCommand::RunBatch { .. })
+        ));
+        // The previous frame still had a disabled pause button and one ready job.
+        let active = s.frame(vec![]);
+        let pause = bounds(&active, "Pause dispatch");
+        s.click_at(pause.left_center() + egui::vec2(0.8, 0.));
+        assert!(matches!(s.commands.try_recv(), Ok(WorkerCommand::PauseAll)));
+        assert!(!s.app.queue.clear_requested && s.app.tasks.len() == 2);
+    }
+}
+
+#[test]
+fn retry_images_protects_other_sources_and_results_even_when_overwriting() {
+    let mut s = Screen::new();
+    s.app.navigate(AppView::Images);
+    s.app.settings.collision_policy = mc_core::CollisionPolicy::Overwrite;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    s.app.images.output_dir = dir.display().to_string();
+    s.app.images.format = mc_media_tools::OutputImageFormat::Webp;
+    let source = dir.join("first.webp");
+    let result = dir.join("second.webp");
+    std::fs::write(&source, b"source").unwrap();
+    std::fs::write(&result, b"published").unwrap();
+    let mut done = ImageItem::from(source.clone());
+    done.result = Some(Ok(Some(result.clone())));
+    s.app.images.inputs.push(done);
+    for name in ["first.png", "second.png"] {
+        let mut row = ImageItem::from(dir.join(name));
+        row.result = Some(Err("broken".into()));
+        s.app.images.inputs.push(row);
+    }
+    s.click("Retry failed only");
+    let command = s.commands.try_recv().unwrap();
+    let WorkerCommand::ConvertImages {
+        ref inputs,
+        ref protected,
+        ..
+    } = command
+    else {
+        panic!()
+    };
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(protected, &[source.clone(), result.clone()]);
+    let worker = WorkerBridge::spawn(s.ctx.clone());
+    worker.send(command);
+    for _ in 0..3 {
+        s.app.receive(worker.next_event());
+    }
+    assert!(!s.app.images.busy);
+    for row in &s.app.images.inputs[1..] {
+        assert!(matches!(&row.result, Some(Err(e)) if e.contains("protected result")));
+    }
+    assert_eq!(std::fs::read(source).unwrap(), b"source");
+    assert_eq!(std::fs::read(result).unwrap(), b"published");
+}
+
+#[test]
+fn compression_size_preview_matches_both_encoding_passes() {
+    let mut s = Screen::new();
+    s.app.navigate(AppView::Compress);
+    s.app.compress.input_path = "source.mkv".into();
+    s.app.compress.output_path = "out.mp4".into();
+    let request = Uuid::new_v4();
+    s.app.compress.probe = StreamProbe::Loading(request);
+    let StreamProbe::Ready(info) = probe() else {
+        unreachable!()
+    };
+    s.app.finish_stream_probe(request, Ok(info));
+    s.click("Target size (MiB)");
+    s.click("Two-Pass Encoding");
+    s.app.compress.target_size_mb = 0.01;
+    s.click("Run");
+    assert!(s.commands.try_recv().is_err());
+    s.app.compress.target_size_mb = 1.;
+    let preview = s.frame(vec![]);
+    for label in [
+        "Estimated Video Bitrate: 1466 kbps",
+        "Estimated Output Size: 1.00 MiB",
+    ] {
+        assert!(
+            preview.shapes.iter().any(|shape| matches!(
+                &shape.shape, Shape::Text(text) if text.galley.text() == label
+            )),
+            "{label}"
+        );
+    }
+    s.click("Run");
+    let WorkerCommand::RunBatch { tasks, caps, .. } = s.commands.try_recv().unwrap() else {
+        panic!("expected a compression task")
+    };
+    let task = &tasks[0];
+    assert!(task.two_pass);
+    assert_eq!(task.duration_secs, Some(5.));
+    assert_eq!(task.output.crf, None);
+    let rate = task.output.video_bitrate_kbps.unwrap();
+    for pass in [1, 2] {
+        let args = mc_ffmpeg::build_two_pass_args(task, &caps, rate, pass, Path::new("log"));
+        assert!(args.windows(2).any(|pair| pair == ["-b:v", "1466k"]));
+        assert!(!args.iter().any(|arg| arg == "-crf"));
+    }
+}
+
+#[test]
+fn compression_retries_at_displayed_path_and_honors_completion_before_cancel() {
+    let mut s = Screen::new();
+    s.app.navigate(AppView::Compress);
+    s.app.compress.input_path = "source.mkv".into();
+    s.app.compress.output_path = "out.mp4".into();
+    s.app.compress.probe = probe();
+    s.app.compress.duration_secs = 5.;
+    s.app.compress.crf = 26;
+    s.app.compress.two_pass = true;
+    s.click("Run");
+    let WorkerCommand::RunBatch { run, mut tasks, .. } = s.commands.try_recv().unwrap() else {
+        panic!()
+    };
+    assert!(!tasks[0].two_pass);
+    assert_eq!(tasks[0].output.crf, Some(26));
+    assert_eq!(tasks[0].output.video_bitrate_kbps, None);
+    tasks[0].state = TaskState::Failed;
+    tasks[0].output_path = "out (1).mp4".into();
+    s.app.receive(UiEvent::BatchEnded(run, tasks));
+    s.app.navigate(AppView::Convert);
+    s.click("Retry failed (1)");
+    let WorkerCommand::RunBatch {
+        run: retry,
+        mut tasks,
+        ..
+    } = s.commands.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert_ne!(run, retry);
+    assert_eq!(tasks[0].output_path, PathBuf::from("out (1).mp4"));
+    let id = tasks[0].id;
+    s.app.cancel(&s.worker, id, false);
+    s.app.cancel(&s.worker, id, false);
+    assert!(matches!(s.commands.try_recv(), Ok(WorkerCommand::CancelTask(job)) if job == id));
+    assert!(s.commands.try_recv().is_err());
+    tasks[0].state = TaskState::Finished;
+    s.app.receive(UiEvent::BatchEnded(retry, tasks));
+    s.app.receive(UiEvent::BatchEnded(run, vec![]));
+    assert_eq!(s.app.tasks[0].state, TaskState::Finished);
+    assert_eq!(s.app.tasks[0].percent, 100.);
+    assert_eq!(s.app.queue.summary, Some([1, 0, 0, 0]));
+}

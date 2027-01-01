@@ -192,7 +192,12 @@ async fn probe_single_encoder(ffmpeg: &str, encoder: &str, timeout: Duration) ->
 /// (`subtitles`, `overlay`, `drawtext`), meaning `-hwaccel` decode should be disabled
 /// to avoid pixel-format mismatches.
 pub fn task_requires_cpu_filters(task: &ConversionTask) -> bool {
-    let has_burn_in = task.edit.subtitle.as_ref().map(|s| s.burn_in).unwrap_or(false);
+    let has_burn_in = task
+        .edit
+        .subtitle
+        .as_ref()
+        .map(|s| s.burn_in)
+        .unwrap_or(false);
     let has_watermark = task.edit.watermark.is_some();
     has_burn_in || has_watermark
 }
@@ -276,23 +281,55 @@ mod tests {
             hevc: vec![],
             av1: vec![],
         };
-        assert_eq!(caps.pick_encoder(VideoCodec::H264, HwAccelKind::Auto), "h264_qsv");
-        assert_eq!(caps.pick_encoder(VideoCodec::H264, HwAccelKind::Nvenc), "libx264");
-        assert_eq!(caps.pick_encoder(VideoCodec::Hevc, HwAccelKind::Auto), "libx265");
+        assert_eq!(
+            caps.pick_encoder(VideoCodec::H264, HwAccelKind::Auto),
+            "h264_qsv"
+        );
+        assert_eq!(
+            caps.pick_encoder(VideoCodec::H264, HwAccelKind::Nvenc),
+            "libx264"
+        );
+        assert_eq!(
+            caps.pick_encoder(VideoCodec::Hevc, HwAccelKind::Auto),
+            "libx265"
+        );
     }
 
     #[test]
     fn hwaccel_decode_selection_respects_cpu_filters_and_preferences() {
         let mut task = dummy_task();
 
-        assert_eq!(select_hwaccel_decode("h264_nvenc", HwAccelKind::Auto, &task, &[]), Some("cuda"));
-        assert_eq!(select_hwaccel_decode("h264_qsv", HwAccelKind::Auto, &task, &[]), Some("qsv"));
-        assert_eq!(select_hwaccel_decode("h264_amf", HwAccelKind::Auto, &task, &[]), Some("d3d11va"));
-        assert_eq!(select_hwaccel_decode("libx264", HwAccelKind::Auto, &task, &[]), None);
-        assert_eq!(select_hwaccel_decode("copy", HwAccelKind::Nvenc, &task, &[]), None);
-        assert_eq!(select_hwaccel_decode("h264_nvenc", HwAccelKind::Software, &task, &[]), None);
         assert_eq!(
-            select_hwaccel_decode("h264_nvenc", HwAccelKind::Auto, &task, &["drawtext=text='hi'"]),
+            select_hwaccel_decode("h264_nvenc", HwAccelKind::Auto, &task, &[]),
+            Some("cuda")
+        );
+        assert_eq!(
+            select_hwaccel_decode("h264_qsv", HwAccelKind::Auto, &task, &[]),
+            Some("qsv")
+        );
+        assert_eq!(
+            select_hwaccel_decode("h264_amf", HwAccelKind::Auto, &task, &[]),
+            Some("d3d11va")
+        );
+        assert_eq!(
+            select_hwaccel_decode("libx264", HwAccelKind::Auto, &task, &[]),
+            None
+        );
+        assert_eq!(
+            select_hwaccel_decode("copy", HwAccelKind::Nvenc, &task, &[]),
+            None
+        );
+        assert_eq!(
+            select_hwaccel_decode("h264_nvenc", HwAccelKind::Software, &task, &[]),
+            None
+        );
+        assert_eq!(
+            select_hwaccel_decode(
+                "h264_nvenc",
+                HwAccelKind::Auto,
+                &task,
+                &["drawtext=text='hi'"]
+            ),
             None
         );
 
@@ -300,7 +337,10 @@ mod tests {
             path: PathBuf::from("sub.srt"),
             burn_in: true,
         });
-        assert_eq!(select_hwaccel_decode("h264_nvenc", HwAccelKind::Auto, &task, &[]), None);
+        assert_eq!(
+            select_hwaccel_decode("h264_nvenc", HwAccelKind::Auto, &task, &[]),
+            None
+        );
 
         task.edit.subtitle = None;
         task.edit.watermark = Some(WatermarkSpec {
@@ -309,7 +349,10 @@ mod tests {
             y: 10,
             opacity: 0.8,
         });
-        assert_eq!(select_hwaccel_decode("h264_nvenc", HwAccelKind::Auto, &task, &[]), None);
+        assert_eq!(
+            select_hwaccel_decode("h264_nvenc", HwAccelKind::Auto, &task, &[]),
+            None
+        );
     }
 
     #[tokio::test]

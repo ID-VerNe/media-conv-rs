@@ -49,7 +49,10 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
 /// every field fits in `0..=65535`).
 pub fn windows_pe_version(version: &str) -> [u16; 4] {
     let mut parts = [0u32; 4];
-    for (slot, piece) in parts.iter_mut().zip(version.trim_start_matches(['v', 'V']).split('.')) {
+    for (slot, piece) in parts
+        .iter_mut()
+        .zip(version.trim_start_matches(['v', 'V']).split('.'))
+    {
         let digits: String = piece.chars().take_while(char::is_ascii_digit).collect();
         *slot = digits.parse().unwrap_or(0);
     }
@@ -100,7 +103,10 @@ mod tests {
 
     #[test]
     fn converts_pe_version_within_u16() {
-        assert_eq!(windows_pe_version("2026.1229.221849"), [2026, 1229, 2218, 0]);
+        assert_eq!(
+            windows_pe_version("2026.1229.221849"),
+            [2026, 1229, 2218, 0]
+        );
         assert_eq!(windows_pe_version("0.1.0"), [0, 1, 0, 0]);
     }
 }

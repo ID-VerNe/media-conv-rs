@@ -1,6 +1,7 @@
 //! Editing, compression, audio effect, subtitle style, and watermark specs.
 
 use crate::default_true;
+use crate::media::StreamSelection;
 use crate::task::CoreError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -37,21 +38,16 @@ fn is_speed_changed(speed: Option<f64>) -> bool {
     speed.map(|s| (s - 1.0).abs() > 1e-4).unwrap_or(false)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RotateMode {
+    #[default]
     None,
     Cw90,
     Cw180,
     Cw270,
     HFlip,
     VFlip,
-}
-
-impl Default for RotateMode {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +153,8 @@ impl Default for SubtitleStyleSpec {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EditSpec {
+    #[serde(default, skip_serializing_if = "StreamSelection::is_empty")]
+    pub streams: StreamSelection,
     pub trim: Option<TrimSpec>,
     pub crop: Option<CropSpec>,
     pub scale: Option<ScaleSpec>,

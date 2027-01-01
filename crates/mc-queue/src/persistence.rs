@@ -51,6 +51,9 @@ pub(crate) async fn load_queue_file(
     let bytes = tokio::fs::read(path).await?;
     let mut persisted: PersistedQueue = serde_json::from_slice(&bytes)?;
     for task in &mut persisted.tasks {
+        if task.state == TaskState::Cancelling {
+            task.state = TaskState::Cancelled;
+        }
         if matches!(task.state, TaskState::Running | TaskState::Succeeded) {
             task.state = TaskState::Waiting;
             task.last_error = None;

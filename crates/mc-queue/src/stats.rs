@@ -1,4 +1,4 @@
-use mc_core::{ProgressUpdate, TaskState, ConversionTask};
+use mc_core::{ConversionTask, ProgressUpdate, TaskState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -14,6 +14,8 @@ pub struct BatchStats {
     pub finished: usize,
     pub failed: usize,
     pub cancelled: usize,
+    #[serde(default)]
+    pub skipped: usize,
     pub overall_percent: f32,
     pub avg_speed: Option<f64>,
     pub eta_secs: Option<f64>,
@@ -41,7 +43,8 @@ pub fn compute_batch_stats(
     for task in tasks {
         match task.state {
             TaskState::Idle | TaskState::Waiting => stats.waiting += 1,
-            TaskState::Running | TaskState::Succeeded => {
+            TaskState::Skipped => stats.skipped += 1,
+            TaskState::Running | TaskState::Cancelling | TaskState::Succeeded => {
                 stats.running += 1;
                 if let Some(p) = progress.get(&task.id) {
                     percent_sum += p.percent.clamp(0.0, 100.0) as f64;

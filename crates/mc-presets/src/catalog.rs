@@ -141,7 +141,10 @@ mod tests {
         updated.name = "Custom 720p v2".into();
         catalog.upsert(updated);
         assert_eq!(catalog.presets.len(), initial_len + 1);
-        assert_eq!(catalog.get("custom-h264-720p").unwrap().name, "Custom 720p v2");
+        assert_eq!(
+            catalog.get("custom-h264-720p").unwrap().name,
+            "Custom 720p v2"
+        );
 
         let removed = catalog.remove("custom-h264-720p").unwrap();
         assert_eq!(removed.id, "custom-h264-720p");

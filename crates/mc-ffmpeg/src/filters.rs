@@ -85,8 +85,29 @@ pub fn build_video_filters(task: &ConversionTask) -> Vec<String> {
             .height
             .map(|v| v.to_string())
             .unwrap_or_else(|| "-2".into());
-        filters.push(format!("scale={w}:{h}"));
-        filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
+        if task.limit_scale && scale.width.is_some() && scale.height.is_none() {
+            filters.push(format!("scale='trunc(min(iw,{w})/2)*2':-2"));
+        } else if task.limit_scale && scale.height.is_some() && scale.width.is_none() {
+            filters.push(format!("scale=-2:'trunc(min(ih,{h})/2)*2'"));
+        } else if scale.keep_aspect && scale.width.is_some() && scale.height.is_some() {
+            let fit = if task.crop_to_fill {
+                "increase"
+            } else {
+                "decrease"
+            };
+            filters.push(format!(
+                "scale={w}:{h}:force_original_aspect_ratio={fit}:force_divisible_by=2"
+            ));
+            filters.push(if task.crop_to_fill {
+                format!("crop={w}:{h}")
+            } else {
+                format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
+            });
+            filters.push("setsar=1".into());
+        } else {
+            filters.push(format!("scale={w}:{h}"));
+            filters.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
+        }
     }
     if let Some(speed) = task.edit.speed {
         if (speed - 1.0).abs() > 1e-4 && (0.25..=4.0).contains(&speed) {

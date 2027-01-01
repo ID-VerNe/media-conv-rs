@@ -15,6 +15,7 @@ mod stats;
 pub use config::SchedulerConfig;
 pub use events::QueueEvent;
 pub use os::{cancel_shutdown_command_args, open_folder, reveal_in_folder, shutdown_command_args};
+pub use part_file::{same_path, OutputFile, OutputPlan};
 pub use persistence::QueueError;
 pub use scheduler::BatchScheduler;
 pub use stats::{compute_batch_stats, BatchStats};
@@ -22,14 +23,13 @@ pub use stats::{compute_batch_stats, BatchStats};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::part_file::part_output_path;
     use crate::scheduler::should_fallback_to_software;
     use mc_core::{
         AudioCodec, ConversionTask, HwAccelKind, OutputSpec, ProgressUpdate, TaskState, VideoCodec,
     };
     use mc_ffmpeg::HardwareCaps;
     use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use uuid::Uuid;
 
     fn make_task(name: &str) -> ConversionTask {
@@ -75,7 +75,8 @@ mod tests {
         assert_eq!(sched.list_tasks().await.len(), 2);
 
         assert!(sched.cancel_task(id1).await);
-        assert_eq!(sched.clear_finished().await, 1);
+        assert_eq!(sched.clear_finished().await, 0);
+        assert!(sched.remove_task(id1).await);
         let remaining: Vec<Uuid> = sched.list_tasks().await.iter().map(|t| t.id).collect();
         assert_eq!(remaining, vec![id3]);
     }
@@ -114,6 +115,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_selection_fails_before_encoding_even_with_cached_duration() {
+        let config = SchedulerConfig {
+            ffprobe_bin: "mc-missing-ffprobe".into(),
+            ffmpeg_bin: "mc-missing-ffmpeg".into(),
+            ..Default::default()
+        };
+        let sched = BatchScheduler::new(config, HardwareCaps::default());
+        let mut task = make_task("invalid_stream");
+        task.duration_secs = Some(42.0);
+        task.edit.streams.audio_indices = vec![1];
+        task.output.hw_accel = HwAccelKind::Auto;
+        sched.enqueue(task).await;
+        assert_eq!(sched.run_all().await, (0, 1, 0));
+        let tasks = sched.list_tasks().await;
+        assert_eq!(tasks[0].state, TaskState::Failed);
+        assert_eq!(tasks[0].retries, 0);
+        assert!(tasks[0]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("mc-missing-ffprobe"));
+        assert_eq!(sched.history().await[0].state, TaskState::Failed);
+    }
+
+    #[tokio::test]
     async fn persistence_roundtrip_resets_running_to_waiting() {
         let dir = std::env::temp_dir().join(format!("mc-queue-test-{}", Uuid::new_v4()));
         let file = dir.join("queue.json");
@@ -130,6 +156,8 @@ mod tests {
                 if t.id == id_running {
                     t.state = TaskState::Running;
                     t.last_error = Some("transient".into());
+                    t.edit.streams.audio_indices = vec![3, 1];
+                    t.edit.streams.subtitle_indices = vec![4];
                 } else if t.id == id_paused {
                     t.state = TaskState::Paused;
                 } else if t.id == id_done {
@@ -148,9 +176,12 @@ mod tests {
         let running = tasks.iter().find(|t| t.id == id_running).unwrap();
         assert_eq!(running.state, TaskState::Waiting);
         assert!(running.last_error.is_none());
+        assert_eq!(running.edit.streams.audio_indices, [3, 1]);
+        assert_eq!(running.edit.streams.subtitle_indices, [4]);
 
         let paused = tasks.iter().find(|t| t.id == id_paused).unwrap();
         assert_eq!(paused.state, TaskState::Paused);
+        assert!(paused.edit.streams.is_empty());
 
         let done = tasks.iter().find(|t| t.id == id_done).unwrap();
         assert_eq!(done.state, TaskState::Finished);
@@ -226,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_guard_and_part_path() {
+    fn fallback_guard() {
         let init_err = mc_ffmpeg::FfmpegError::EncodeFailed {
             code: Some(1),
             stderr: "Cannot load nvcuda.dll".into(),
@@ -260,16 +291,6 @@ mod tests {
             &io_err,
             true
         ));
-
-        let id = Uuid::nil();
-        assert_eq!(
-            part_output_path(Path::new("out/video.mp4"), id),
-            PathBuf::from(format!("out/video.{id}.part.mp4"))
-        );
-        assert_eq!(
-            part_output_path(Path::new("out/video"), id),
-            PathBuf::from(format!("out/video.{id}.part"))
-        );
     }
 
     #[test]

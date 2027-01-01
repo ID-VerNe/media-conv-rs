@@ -58,7 +58,10 @@ pub(crate) fn build_screen_record_args_for_os(
             }
             args.extend(["-i".to_string(), "desktop".to_string()]);
             if opts.include_audio {
-                let dev = opts.audio_device.as_deref().unwrap_or("virtual-audio-capturer");
+                let dev = opts
+                    .audio_device
+                    .as_deref()
+                    .unwrap_or("virtual-audio-capturer");
                 args.extend([
                     "-f".to_string(),
                     "dshow".to_string(),
@@ -99,7 +102,12 @@ pub(crate) fn build_screen_record_args_for_os(
             args.extend(["-i".to_string(), input]);
             if opts.include_audio {
                 let dev = opts.audio_device.as_deref().unwrap_or("default");
-                args.extend(["-f".to_string(), "pulse".to_string(), "-i".to_string(), dev.to_string()]);
+                args.extend([
+                    "-f".to_string(),
+                    "pulse".to_string(),
+                    "-i".to_string(),
+                    dev.to_string(),
+                ]);
             }
         }
     }

@@ -3,47 +3,39 @@
 use crate::media::HwAccelKind;
 use crate::task::TaskState;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CollisionPolicy {
+    #[default]
     AutoRename,
     Overwrite,
     Skip,
 }
 
-impl Default for CollisionPolicy {
-    fn default() -> Self {
-        Self::AutoRename
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostQueueAction {
+    #[default]
     None,
     OpenOutputFolder,
     Shutdown,
 }
 
-impl Default for PostQueueAction {
-    fn default() -> Self {
-        Self::None
-    }
-}
-
 /// Resolve output path collisions according to policy (`file.mp4` -> `file (1).mp4`).
-pub fn resolve_output_path(desired: &PathBuf, policy: CollisionPolicy) -> Option<PathBuf> {
+pub fn resolve_output_path(desired: &Path, policy: CollisionPolicy) -> Option<PathBuf> {
     if !desired.exists() {
-        return Some(desired.clone());
+        return Some(desired.to_path_buf());
     }
     match policy {
-        CollisionPolicy::Overwrite => Some(desired.clone()),
+        CollisionPolicy::Overwrite => Some(desired.to_path_buf()),
         CollisionPolicy::Skip => None,
         CollisionPolicy::AutoRename => {
-            let parent = desired.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let parent = desired
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
             let stem = desired
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -58,7 +50,7 @@ pub fn resolve_output_path(desired: &PathBuf, policy: CollisionPolicy) -> Option
                     return Some(candidate);
                 }
             }
-            Some(desired.clone())
+            None
         }
     }
 }
@@ -118,22 +110,17 @@ impl OutputNamingPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
+    #[default]
     System,
     Light,
     Dark,
 }
 
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::System
-    }
-}
-
 /// Optional explicit paths for external CLI tools (auto-discovered from `PATH` when `None`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPaths {
     pub ffmpeg: Option<PathBuf>,
     pub ffprobe: Option<PathBuf>,
@@ -157,7 +144,7 @@ fn default_output_dir() -> PathBuf {
 }
 
 /// Application-wide user configuration (no commercial account/auth/telemetry fields).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
     pub theme: ThemeMode,

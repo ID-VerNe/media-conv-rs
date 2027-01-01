@@ -73,9 +73,8 @@ mod tests {
 
     #[test]
     fn extract_frames_args_validate_format_and_fps() {
-        let args =
-            build_extract_frames_args(Path::new("v.mp4"), Path::new("frames"), "jpeg", 2.0)
-                .unwrap();
+        let args = build_extract_frames_args(Path::new("v.mp4"), Path::new("frames"), "jpeg", 2.0)
+            .unwrap();
         assert!(args.iter().any(|a| a == "fps=2"));
         assert!(args.last().unwrap().ends_with("f%05d.jpg"));
         assert!(

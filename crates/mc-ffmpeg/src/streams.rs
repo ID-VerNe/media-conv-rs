@@ -1,8 +1,162 @@
 //! Stream selection mapping and lossless audio/subtitle stream extraction.
 
 use crate::error::FfmpegError;
+use crate::probe::probe_media;
+use mc_core::{AudioCodec, ConversionTask, MediaInfo, StreamSelection, VideoCodec};
+use std::collections::HashSet;
 use std::path::Path;
 use tokio::process::Command;
+
+pub(crate) fn copy_embedded_subtitles(task: &ConversionTask) -> bool {
+    task.output.video_codec == VideoCodec::Copy && task.output.audio_codec == AudioCodec::Copy
+}
+
+fn validate_subtitle_codecs(task: &ConversionTask, info: &MediaInfo) -> Result<(), FfmpegError> {
+    if task
+        .edit
+        .speed
+        .is_some_and(|speed| (speed - 1.0).abs() > 1e-4)
+    {
+        // The setpts/atempo filters only change video and audio timestamps.
+        return Err(FfmpegError::InvalidStreams(
+            "embedded subtitles cannot be retimed; use normal speed or deselect the subtitles"
+                .into(),
+        ));
+    }
+    let container = task.output.container.to_ascii_lowercase();
+    for sub in &info.subtitle_streams {
+        if !task.edit.streams.subtitle_indices.contains(&sub.index) {
+            continue;
+        }
+        let codec = sub.codec_name.as_str();
+        if copy_embedded_subtitles(task) {
+            let incompatible = match container.as_str() {
+                "mp4" | "m4v" | "mov" => {
+                    matches!(
+                        codec,
+                        "subrip" | "ass" | "ssa" | "webvtt" | "hdmv_pgs_subtitle"
+                    )
+                }
+                "mkv" => codec == "mov_text",
+                "webm" => codec != "webvtt",
+                _ => false,
+            };
+            if incompatible {
+                return Err(FfmpegError::InvalidStreams(format!(
+                    "cannot copy subtitle #{} ({codec}) to {container}; choose a compatible container or transcode the subtitles",
+                    sub.index
+                )));
+            }
+        } else if matches!(
+            codec,
+            "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub"
+        ) {
+            return Err(FfmpegError::InvalidStreams(format!(
+                "subtitle #{} ({codec}) is a bitmap; select a text track or use lossless MKV",
+                sub.index
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Duration is best-effort for automatic selection. Explicit absolute indices
+/// require a successful probe: `-map 0:2` alone cannot check the stream type.
+pub async fn probe_task_input(
+    ffprobe: &str,
+    task: &mut ConversionTask,
+) -> Result<Option<MediaInfo>, FfmpegError> {
+    // The output suffix determines FFmpeg's muxer, including for JSON tasks
+    // where the encoding preset may have originally targeted another format.
+    if let Some(ext) = task.output_path.extension().and_then(|e| e.to_str()) {
+        task.output.container = ext.to_ascii_lowercase();
+    }
+    let selection = &task.edit.streams;
+    if task.edit.strip_audio && task.output.video_codec == VideoCodec::None {
+        return Err(FfmpegError::InvalidStreams(
+            "cannot remove audio from an audio-only preset".into(),
+        ));
+    }
+    let Some(input) = task.inputs.first() else {
+        return Err(FfmpegError::InvalidStreams("missing input file".into()));
+    };
+    if selection.is_empty() && task.duration_secs.is_some() {
+        return Ok(None);
+    }
+    if !selection.is_empty() {
+        if task.is_merge() {
+            return Err(FfmpegError::InvalidStreams(
+                "select tracks on individual inputs before merging".into(),
+            ));
+        }
+        if task.output.video_codec == VideoCodec::None
+            && (selection.video_index.is_some() || !selection.subtitle_indices.is_empty())
+        {
+            return Err(FfmpegError::InvalidStreams(
+                "an audio-only preset cannot include video or subtitles".into(),
+            ));
+        }
+        if (task.edit.strip_audio || task.output.audio_codec == AudioCodec::None)
+            && !selection.audio_indices.is_empty()
+        {
+            return Err(FfmpegError::InvalidStreams(
+                "cannot select audio tracks when audio is disabled".into(),
+            ));
+        }
+        if task.output.single_audio_track() && selection.audio_indices.len() > 1 {
+            return Err(FfmpegError::InvalidStreams(format!(
+                "{} accepts only one audio track",
+                task.output.container
+            )));
+        }
+    }
+    let info = match probe_media(ffprobe, input).await {
+        Ok(info) => info,
+        Err(_) if selection.is_empty() => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    validate_stream_selection(selection, &info)?;
+    if !selection.subtitle_indices.is_empty() {
+        validate_subtitle_codecs(task, &info)?;
+    }
+    task.duration_secs = task.duration_secs.or(info.duration_secs);
+    Ok(Some(info))
+}
+
+pub fn validate_stream_selection(
+    selection: &StreamSelection,
+    info: &MediaInfo,
+) -> Result<(), FfmpegError> {
+    let mut seen = HashSet::new();
+    let mut check = |kind: &str, index: u32, found: bool| {
+        if !found {
+            return Err(FfmpegError::InvalidStreams(format!(
+                "no {kind} stream at index {index} in {}",
+                info.path.display()
+            )));
+        }
+        if !seen.insert(index) {
+            return Err(FfmpegError::InvalidStreams(format!(
+                "duplicate {kind} stream index {index}"
+            )));
+        }
+        Ok(())
+    };
+    if let Some(i) = selection.video_index {
+        check("video", i, info.video_streams.iter().any(|s| s.index == i))?;
+    }
+    for &i in &selection.audio_indices {
+        check("audio", i, info.audio_streams.iter().any(|s| s.index == i))?;
+    }
+    for &i in &selection.subtitle_indices {
+        check(
+            "subtitle",
+            i,
+            info.subtitle_streams.iter().any(|s| s.index == i),
+        )?;
+    }
+    Ok(())
+}
 
 /// Run a simple non-progress FFmpeg invocation and return `FfmpegError` on failure.
 pub(crate) async fn run_simple_ffmpeg(ffmpeg: &str, args: &[String]) -> Result<(), FfmpegError> {
@@ -124,16 +278,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_selected_subtitles_are_checked_for_copy_and_transcoding() {
+        let info = crate::parse_ffprobe_json(
+            Path::new("input.mkv"),
+            br#"{
+            "streams":[{"index":1,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle"},
+                       {"index":2,"codec_type":"subtitle","codec_name":"subrip"}]
+        }"#,
+        )
+        .unwrap();
+        let output =
+            serde_json::from_str(r#"{"container":"mp4","video_codec":"h264","audio_codec":"aac"}"#)
+                .unwrap();
+        let mut task = ConversionTask::new(info.path.clone(), "output.mp4".into(), output);
+        task.edit.streams.subtitle_indices = vec![2];
+        validate_subtitle_codecs(&task, &info).unwrap();
+        task.edit.speed = Some(1.5);
+        assert!(validate_subtitle_codecs(&task, &info).is_err());
+        task.edit.speed = None;
+        task.edit.streams.subtitle_indices.push(1);
+        assert!(validate_subtitle_codecs(&task, &info).is_err());
+        task.output.video_codec = VideoCodec::Copy;
+        task.output.audio_codec = AudioCodec::Copy;
+        assert!(validate_subtitle_codecs(&task, &info).is_err());
+        task.output.container = "mkv".into();
+        validate_subtitle_codecs(&task, &info).unwrap();
+    }
+
+    #[test]
+    fn validates_absolute_indices_by_kind_including_sparse_and_duplicate_ids() {
+        let info = crate::parse_ffprobe_json(
+            Path::new("sample.mkv"),
+            br#"{
+            "streams":[{"index":0,"codec_type":"audio"}, {"index":2,"codec_type":"video"},
+                       {"index":4,"codec_type":"subtitle"}, {"index":8,"codec_type":"audio"}]
+        }"#,
+        )
+        .unwrap();
+        let mut selection = StreamSelection {
+            video_index: Some(2),
+            audio_indices: vec![8, 0],
+            subtitle_indices: vec![4],
+        };
+        validate_stream_selection(&selection, &info).unwrap();
+        selection.audio_indices = vec![8, 8];
+        let err = validate_stream_selection(&selection, &info).unwrap_err();
+        assert!(err.to_string().contains("duplicate audio"));
+        selection.audio_indices = vec![2];
+        assert!(validate_stream_selection(&selection, &info).is_err());
+        selection.audio_indices.clear();
+        selection.subtitle_indices = vec![3];
+        assert!(validate_stream_selection(&selection, &info).is_err());
+    }
+
+    #[test]
     fn stream_map_and_extract_args_match_expected_flags() {
         let maps = build_stream_map_args(Some(0), &[1, 3], &[4]);
-        assert_eq!(maps, vec!["-map", "0:0", "-map", "0:1", "-map", "0:3", "-map", "0:4"]);
+        assert_eq!(
+            maps,
+            vec!["-map", "0:0", "-map", "0:1", "-map", "0:3", "-map", "0:4"]
+        );
 
-        let audio_copy = build_extract_audio_args(Path::new("in.mkv"), Path::new("out.aac"), Some(2), true);
+        let audio_copy =
+            build_extract_audio_args(Path::new("in.mkv"), Path::new("out.aac"), Some(2), true);
         assert!(audio_copy.windows(2).any(|w| w == ["-map", "0:2"]));
         assert!(audio_copy.windows(2).any(|w| w == ["-c:a", "copy"]));
         assert!(audio_copy.iter().any(|a| a == "-vn"));
 
-        let audio_default = build_extract_audio_args(Path::new("in.mkv"), Path::new("out.mp3"), None, false);
+        let audio_default =
+            build_extract_audio_args(Path::new("in.mkv"), Path::new("out.mp3"), None, false);
         assert!(audio_default.windows(2).any(|w| w == ["-map", "0:a:0"]));
         assert!(!audio_default.windows(2).any(|w| w == ["-c:a", "copy"]));
 

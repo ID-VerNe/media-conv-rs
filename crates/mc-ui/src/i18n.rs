@@ -3,20 +3,22 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Lang {
+    #[default]
     ZhCn,
     EnUs,
 }
 
-impl Default for Lang {
-    fn default() -> Self {
-        Self::ZhCn
-    }
-}
-
 impl Lang {
+    pub fn text<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+        if self == Self::ZhCn {
+            zh
+        } else {
+            en
+        }
+    }
     pub fn code(self) -> &'static str {
         match self {
             Self::ZhCn => "zh-CN",
@@ -113,10 +115,10 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("compress.mode", "压缩模式"),
     ("compress.mode_crf", "恒定质量 (CRF)"),
     ("compress.mode_bitrate", "目标码率 (kbps)"),
-    ("compress.mode_size", "目标体积 (MB)"),
+    ("compress.mode_size", "目标体积 (MiB)"),
     ("compress.crf", "CRF 值 (越小画质越高)"),
     ("compress.bitrate", "视频码率 (kbps)"),
-    ("compress.target_size", "目标文件大小 (MB)"),
+    ("compress.target_size", "目标文件大小 (MiB)"),
     ("compress.audio_bitrate", "音频码率 (kbps)"),
     ("compress.duration_hint", "源时长 (秒，用于目标体积估算)"),
     ("compress.estimated_br", "估算视频码率"),
@@ -132,8 +134,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("edit.title", "快速编辑"),
     ("edit.input_file", "输入文件"),
     ("edit.output_file", "输出文件"),
-    ("edit.trim_start", "裁剪起始 (秒)"),
-    ("edit.trim_end", "裁剪结束 (秒，留空至结尾)"),
+    ("edit.trim_start", "源起点 (秒)"),
+    ("edit.trim_end", "源终点 (秒，留空至片尾)"),
     ("edit.crop", "画面裁切 (x:y:w:h)"),
     ("edit.scale", "缩放尺寸 (宽x高)"),
     ("edit.rotate", "旋转/翻转"),
@@ -141,12 +143,21 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("edit.volume", "音量倍率"),
     ("edit.subtitle", "字幕文件"),
     ("edit.burn_sub", "硬烧录字幕到画面"),
-    ("edit.strip_audio", "移除音轨"),
+    ("edit.strip_audio", "移除全部音轨"),
     ("edit.watermark", "图片水印路径"),
     ("edit.thumb_time", "缩略图时间 (秒)"),
     ("edit.extract_thumb", "截取预览帧"),
-    ("edit.audio_stream_idx", "音轨索引 (可选)"),
-    ("edit.sub_stream_idx", "字幕轨索引 (可选)"),
+    ("tracks.select", "选择轨道"),
+    ("tracks.hide", "收起轨道"),
+    ("tracks.loading", "正在读取轨道…"),
+    ("tracks.failed", "无法读取轨道。请检查输入文件和 ffprobe 后重试。"),
+    ("tracks.empty", "当前设置下没有可选轨道。请检查输入文件和输出格式。"),
+    ("tracks.video", "视频"),
+    ("tracks.audio", "音轨"),
+    ("tracks.subtitles", "内嵌字幕"),
+    ("tracks.auto", "自动选择"),
+    ("tracks.reset", "恢复自动选择"),
+    ("tracks.hint", "音轨和字幕按勾选顺序导出。手动选轨后，未指定的视频和音频各保留首轨，只保留勾选的内嵌字幕。"),
     // Images view
     ("images.title", "批量图片格式转换"),
     ("images.add_files", "添加图片"),
@@ -172,7 +183,7 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("tools.silence_min_dur", "最小时长 (秒)"),
     ("tools.silence_run", "移除静音"),
     ("tools.input_file", "输入文件"),
-    ("tools.output_path", "输出路径 / 目录"),
+    ("tools.output_path", "输出文件"),
     ("tools.gif_fps", "帧率 (FPS)"),
     ("tools.gif_width", "宽度 (px)"),
     ("tools.gif_quality", "质量 (1-100)"),
@@ -228,8 +239,8 @@ pub const ZH_CN: &[(&str, &str)] = &[
     ("settings.collision_skip", "跳过"),
     ("settings.post_none", "无操作"),
     ("settings.post_open", "打开输出目录"),
-    ("settings.post_shutdown", "关机 (谨慎)"),
-    ("settings.post_shutdown_warn", "注意：批量队列完成后将执行系统关机。"),
+    ("settings.post_shutdown", "关机（暂不可用）"),
+    ("settings.post_shutdown_warn", "当前版本仅保存此偏好，队列完成后不会关机。"),
     ("settings.update_panel", "版本与更新"),
     ("settings.current_version", "当前版本"),
     ("settings.plugin_install_local", "本地安装插件..."),
@@ -296,10 +307,10 @@ pub const EN_US: &[(&str, &str)] = &[
     ("compress.mode", "Mode"),
     ("compress.mode_crf", "Constant Quality (CRF)"),
     ("compress.mode_bitrate", "Target Bitrate (kbps)"),
-    ("compress.mode_size", "Target Size (MB)"),
+    ("compress.mode_size", "Target size (MiB)"),
     ("compress.crf", "CRF (lower = higher quality)"),
     ("compress.bitrate", "Video Bitrate (kbps)"),
-    ("compress.target_size", "Target File Size (MB)"),
+    ("compress.target_size", "Target file size (MiB)"),
     ("compress.audio_bitrate", "Audio Bitrate (kbps)"),
     ("compress.duration_hint", "Duration (secs, for size estimate)"),
     ("compress.estimated_br", "Estimated Video Bitrate"),
@@ -315,8 +326,8 @@ pub const EN_US: &[(&str, &str)] = &[
     ("edit.title", "Quick Edit"),
     ("edit.input_file", "Input File"),
     ("edit.output_file", "Output File"),
-    ("edit.trim_start", "Trim Start (s)"),
-    ("edit.trim_end", "Trim End (s, blank = end)"),
+    ("edit.trim_start", "Source start (s)"),
+    ("edit.trim_end", "Source end (s, blank = end)"),
     ("edit.crop", "Crop (x:y:w:h)"),
     ("edit.scale", "Scale (WxH)"),
     ("edit.rotate", "Rotate / Flip"),
@@ -324,12 +335,21 @@ pub const EN_US: &[(&str, &str)] = &[
     ("edit.volume", "Volume Multiplier"),
     ("edit.subtitle", "Subtitle File"),
     ("edit.burn_sub", "Burn-in subtitles"),
-    ("edit.strip_audio", "Strip audio track"),
+    ("edit.strip_audio", "Remove all audio"),
     ("edit.watermark", "Image watermark path"),
     ("edit.thumb_time", "Thumbnail Time (s)"),
     ("edit.extract_thumb", "Extract Preview Frame"),
-    ("edit.audio_stream_idx", "Audio Stream # (opt)"),
-    ("edit.sub_stream_idx", "Subtitle Stream # (opt)"),
+    ("tracks.select", "Select tracks"),
+    ("tracks.hide", "Hide tracks"),
+    ("tracks.loading", "Reading tracks…"),
+    ("tracks.failed", "Unable to read tracks. Check the input file and ffprobe, then try again."),
+    ("tracks.empty", "No tracks available. Check the input file and output format."),
+    ("tracks.video", "Video"),
+    ("tracks.audio", "Audio"),
+    ("tracks.subtitles", "Embedded subtitles"),
+    ("tracks.auto", "Automatic"),
+    ("tracks.reset", "Reset to automatic"),
+    ("tracks.hint", "Tracks export in selection order. With a manual selection, unspecified video and audio use the first track. Only selected embedded subtitles are included."),
     // Images view
     ("images.title", "Batch Image Conversion"),
     ("images.add_files", "Add Images"),
@@ -355,7 +375,7 @@ pub const EN_US: &[(&str, &str)] = &[
     ("tools.silence_min_dur", "Min silence (s)"),
     ("tools.silence_run", "Remove Silence"),
     ("tools.input_file", "Input File"),
-    ("tools.output_path", "Output Path / Dir"),
+    ("tools.output_path", "Output File"),
     ("tools.gif_fps", "FPS"),
     ("tools.gif_width", "Width (px)"),
     ("tools.gif_quality", "Quality (1-100)"),
@@ -411,8 +431,8 @@ pub const EN_US: &[(&str, &str)] = &[
     ("settings.collision_skip", "Skip"),
     ("settings.post_none", "Do Nothing"),
     ("settings.post_open", "Open Output Folder"),
-    ("settings.post_shutdown", "Shutdown (caution)"),
-    ("settings.post_shutdown_warn", "Caution: system will shut down after the batch queue finishes."),
+    ("settings.post_shutdown", "Shutdown (unavailable)"),
+    ("settings.post_shutdown_warn", "This version saves the preference only. The computer will stay on."),
     ("settings.update_panel", "Version & Updates"),
     ("settings.current_version", "Current Version"),
     ("settings.plugin_install_local", "Install Local Plugin..."),

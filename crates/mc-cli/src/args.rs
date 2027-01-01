@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use mc_core::{
     CollisionPolicy, ConversionTask, CropSpec, HwAccelKind, OutputSpec, RotateMode, ScaleSpec,
-    SubtitleSpec, TrimSpec,
+    StreamSelection, SubtitleSpec, TrimSpec,
 };
 use mc_media_tools::{GifOptions, MediaTags, WaveformOptions};
 use mc_presets::PresetCategory;
@@ -36,7 +36,10 @@ where
         .transpose()
 }
 
-pub fn collect_positional_after_flags<'a>(args: &'a [String], value_flags: &[&str]) -> Vec<&'a str> {
+pub fn collect_positional_after_flags<'a>(
+    args: &'a [String],
+    value_flags: &[&str],
+) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -73,9 +76,7 @@ pub fn parse_category(raw: &str) -> Result<PresetCategory> {
         "web" => Ok(PresetCategory::Web),
         "lossless" => Ok(PresetCategory::Lossless),
         "custom" => Ok(PresetCategory::Custom),
-        other => bail!(
-            "invalid --category `{other}` (expected video|audio|web|lossless|custom)"
-        ),
+        other => bail!("invalid --category `{other}` (expected video|audio|web|lossless|custom)"),
     }
 }
 
@@ -128,7 +129,10 @@ fn parse_dimension(raw: &str, name: &str) -> Result<Option<u32>> {
     if raw.is_empty() || raw == "-1" || raw == "-2" {
         Ok(None)
     } else {
-        Ok(Some(raw.parse().with_context(|| format!("invalid scale {name}"))?))
+        Ok(Some(
+            raw.parse()
+                .with_context(|| format!("invalid scale {name}"))?,
+        ))
     }
 }
 
@@ -144,11 +148,57 @@ pub fn parse_rotate(raw: &str) -> Result<RotateMode> {
     }
 }
 
+fn parse_stream_indices(args: &[String], flag: &str) -> Result<Vec<u32>> {
+    let mut occurrences = args.iter().enumerate().filter(|(_, arg)| *arg == flag);
+    let Some((pos, _)) = occurrences.next() else {
+        return Ok(Vec::new());
+    };
+    if occurrences.next().is_some() {
+        bail!("specify {flag} only once");
+    }
+    let value = args
+        .get(pos + 1)
+        .with_context(|| format!("missing value for {flag}"))?;
+    let mut indices = Vec::new();
+    for part in value.split(',') {
+        let index = part.trim().parse::<u32>().with_context(|| {
+            format!("invalid {flag} index `{part}`; see `media-conv streams <input>`")
+        })?;
+        if indices.contains(&index) {
+            bail!("duplicate {flag} index {index}");
+        }
+        indices.push(index);
+    }
+    Ok(indices)
+}
+
+pub fn parse_single_stream(args: &[String], flag: &str) -> Result<Option<u32>> {
+    let indices = parse_stream_indices(args, flag)?;
+    if indices.len() > 1 {
+        bail!("{flag} accepts only one index");
+    }
+    Ok(indices.first().copied())
+}
+
+pub fn apply_stream_flags(args: &[String], task: &mut ConversionTask) -> Result<()> {
+    task.edit.streams = StreamSelection {
+        video_index: parse_single_stream(args, "--video-stream")?,
+        audio_indices: parse_stream_indices(args, "--audio-streams")?,
+        subtitle_indices: parse_stream_indices(args, "--subtitle-streams")?,
+    };
+    task.edit.strip_audio = has_flag(args, "--no-audio");
+    if task.edit.strip_audio && !task.edit.streams.audio_indices.is_empty() {
+        bail!("--audio-streams and --no-audio cannot be used together");
+    }
+    Ok(())
+}
+
 pub fn apply_convert_flags(
     args: &[String],
     task: &mut ConversionTask,
     out_spec: &mut OutputSpec,
 ) -> Result<()> {
+    apply_stream_flags(args, task)?;
     if let Some(hw) = flag_value(args, "--hw") {
         out_spec.hw_accel = parse_hw(hw)?;
     }
@@ -267,15 +317,57 @@ mod tests {
     }
 
     #[test]
+    fn stream_flags_preserve_order_and_reject_bad_lists() {
+        let output = PresetCatalog::builtin()
+            .get("lossless-mkv")
+            .unwrap()
+            .output
+            .clone();
+        let mut task = ConversionTask::new("in.mkv".into(), "out.mkv".into(), output);
+        let flags = s(&[
+            "--video-stream",
+            "0",
+            "--audio-streams",
+            "3, 1",
+            "--subtitle-streams",
+            "4,5",
+        ]);
+        apply_stream_flags(&flags, &mut task).unwrap();
+        assert_eq!(task.edit.streams.video_index, Some(0));
+        assert_eq!(task.edit.streams.audio_indices, vec![3, 1]);
+        assert_eq!(task.edit.streams.subtitle_indices, vec![4, 5]);
+        for args in [
+            s(&["--audio-streams", "1,1"]),
+            s(&["--video-stream", "0,1"]),
+            s(&["--subtitle-streams", "3,"]),
+            s(&["--audio-streams", "1", "--audio-streams", "2"]),
+            s(&["--audio-streams", "1", "--no-audio"]),
+            s(&["--subtitle-streams", "-2"]),
+            s(&["--video-stream"]),
+        ] {
+            assert!(apply_stream_flags(&args, &mut task).is_err(), "{args:?}");
+        }
+        apply_stream_flags(&[], &mut task).unwrap();
+        assert!(task.edit.streams.is_empty());
+        assert!(!task.edit.strip_audio);
+    }
+
+    #[test]
     fn parses_crop_scale_and_rotate() {
         let crop = parse_crop("10:20:640:480").unwrap();
-        assert_eq!((crop.x, crop.y, crop.width, crop.height), (10, 20, 640, 480));
+        assert_eq!(
+            (crop.x, crop.y, crop.width, crop.height),
+            (10, 20, 640, 480)
+        );
         assert!(parse_crop("10:20:640").is_err());
 
         let scale = parse_scale("1280x720").unwrap();
         assert_eq!((scale.width, scale.height), (Some(1280), Some(720)));
         let scale_auto_h = parse_scale("1280x").unwrap();
-        assert_eq!((scale_auto_h.width, scale_auto_h.height), (Some(1280), None));
+        assert_eq!(
+            (scale_auto_h.width, scale_auto_h.height),
+            (Some(1280), None)
+        );
         assert!(parse_scale("x").is_err());
 
         assert_eq!(parse_rotate("90").unwrap(), RotateMode::Cw90);
@@ -289,14 +381,20 @@ mod tests {
     #[test]
     fn parses_category_hw_and_collision() {
         assert_eq!(parse_category("video").unwrap(), PresetCategory::Video);
-        assert_eq!(parse_category("lossless").unwrap(), PresetCategory::Lossless);
+        assert_eq!(
+            parse_category("lossless").unwrap(),
+            PresetCategory::Lossless
+        );
         assert!(parse_category("burn").is_err());
 
         assert_eq!(parse_hw("nvenc").unwrap(), HwAccelKind::Nvenc);
         assert_eq!(parse_hw("cpu").unwrap(), HwAccelKind::Software);
         assert!(parse_hw("vulkan").is_err());
 
-        assert_eq!(parse_collision(&s(&[])).unwrap(), CollisionPolicy::AutoRename);
+        assert_eq!(
+            parse_collision(&s(&[])).unwrap(),
+            CollisionPolicy::AutoRename
+        );
         assert_eq!(
             parse_collision(&s(&["--overwrite"])).unwrap(),
             CollisionPolicy::Overwrite
@@ -380,19 +478,13 @@ mod tests {
         assert_eq!(gif.duration_secs, Some(2.0));
         assert!(gif.fast && gif.once);
 
-        let wf = parse_waveform_options(&s(&["a.wav", "w.png", "--width", "400", "--height", "120"]))
-            .unwrap();
+        let wf =
+            parse_waveform_options(&s(&["a.wav", "w.png", "--width", "400", "--height", "120"]))
+                .unwrap();
         assert_eq!((wf.width, wf.height), (400, 120));
 
         let tags = parse_meta_tags(&s(&[
-            "a.mp4",
-            "b.mp4",
-            "--title",
-            "Hello",
-            "--artist",
-            "World",
-            "--year",
-            "2026",
+            "a.mp4", "b.mp4", "--title", "Hello", "--artist", "World", "--year", "2026",
         ]));
         assert_eq!(tags.title.as_deref(), Some("Hello"));
         assert_eq!(tags.artist.as_deref(), Some("World"));
