@@ -4,7 +4,7 @@ use crate::i18n::{tr, Lang};
 use crate::state::{SavedTracks, StreamProbe};
 use crate::worker::{WorkerBridge, WorkerCommand};
 use eframe::egui::{self, Ui};
-use mc_core::{AudioCodec, OutputSpec, StreamSelection, VideoCodec};
+use mc_core::{AudioCodec, MediaInfo, OutputSpec, StreamSelection, VideoCodec};
 use mc_ffmpeg::{check_subtitle_compatibility, SubtitleIncompatibility};
 use std::path::Path;
 use uuid::Uuid;
@@ -18,6 +18,7 @@ pub(super) struct TrackPicker<'a> {
     pub strip_audio: &'a mut bool,
     pub speed: Option<f64>,
     pub default_collapsed: bool,
+    pub strip_metadata: &'a mut bool,
 }
 
 impl TrackPicker<'_> {
@@ -95,6 +96,10 @@ impl TrackPicker<'_> {
                     selected.audio_indices.clear();
                 }
             }
+            super::named(
+                ui.checkbox(self.strip_metadata, tr(lang, "edit.strip_metadata")),
+                name("edit.strip_metadata"),
+            );
             if selected.is_empty() && !*self.strip_audio {
                 ui.label(tr(lang, "tracks.auto"));
             } else {
@@ -137,172 +142,176 @@ impl TrackPicker<'_> {
         let has_subs = video_enabled && !info.subtitle_streams.is_empty();
         if !(has_video || has_audio || has_subs) {
             ui.label(tr(lang, "tracks.empty"));
-            return;
-        }
-        let mut edited = false;
+        } else {
+            let mut edited = false;
 
-        if has_video {
-            let section = tr(lang, "tracks.video");
-            super::accesskit_group(
-                ui,
-                ("tracks_video", self.input),
-                egui::accesskit::Role::RadioGroup,
-                section,
-                |ui, _| {
-                    let auto = tr(lang, "tracks.auto");
-                    if super::named(
-                        ui.radio_value(&mut selected.video_index, None, auto),
-                        format!("{section} {auto} {input_display}"),
-                    )
-                    .changed()
-                    {
-                        edited = true;
-                    }
-                    for v in &info.video_streams {
-                        let label =
-                            format!("#{}  {}  {}×{}", v.index, v.codec_name, v.width, v.height);
-                        if super::named(
-                            ui.radio_value(&mut selected.video_index, Some(v.index), &label),
-                            format!("{section} {label} {input_display}"),
-                        )
-                        .changed()
-                        {
-                            edited = true;
-                        }
-                    }
-                },
-            );
-        }
-
-        if has_audio {
-            let section = tr(lang, "tracks.audio");
-            let role = if single_audio {
-                egui::accesskit::Role::RadioGroup
-            } else {
-                egui::accesskit::Role::Group
-            };
-            super::accesskit_group(ui, ("tracks_audio", self.input), role, section, |ui, _| {
-                if single_audio {
-                    let auto = tr(lang, "tracks.auto");
-                    if super::named(
-                        ui.radio_value(&mut selected.audio_indices, Vec::new(), auto),
-                        format!("{section} {auto} {input_display}"),
-                    )
-                    .changed()
-                    {
-                        edited = true;
-                    }
-                }
-                for a in &info.audio_streams {
-                    let mut label = track_label(a.index, &a.codec_name, a.language.as_deref());
-                    if let Some(channels) = a.channels {
-                        label.push_str(&format!("  {channels}ch"));
-                    }
-                    if single_audio {
-                        if super::named(
-                            ui.radio_value(&mut selected.audio_indices, vec![a.index], &label),
-                            format!("{section} {label} {input_display}"),
-                        )
-                        .changed()
-                        {
-                            edited = true;
-                        }
-                    } else if track_checkbox(
-                        ui,
-                        &mut selected.audio_indices,
-                        a.index,
-                        &label,
-                        format!("{section} {label} {input_display}"),
-                        true,
-                    ) {
-                        edited = true;
-                    }
-                }
-            });
-            if !single_audio
-                && selected.audio_indices.len() > 1
-                && render_reorder_controls(
+            if has_video {
+                let section = tr(lang, "tracks.video");
+                super::accesskit_group(
                     ui,
-                    lang,
+                    ("tracks_video", self.input),
+                    egui::accesskit::Role::RadioGroup,
                     section,
-                    &input_display,
-                    &mut selected.audio_indices,
-                )
-            {
-                edited = true;
-            }
-        }
-
-        if has_subs {
-            let section = tr(lang, "tracks.subtitles");
-            let mut has_selected_incompatible = false;
-            super::accesskit_group(
-                ui,
-                ("tracks_subtitles", self.input),
-                egui::accesskit::Role::Group,
-                section,
-                |ui, _| {
-                    for s in &info.subtitle_streams {
-                        let label = track_label(s.index, &s.codec_name, s.language.as_deref());
-                        let incompat =
-                            check_subtitle_compatibility(&s.codec_name, self.output, self.speed);
-                        let is_selected = selected.subtitle_indices.contains(&s.index);
-                        if incompat.is_some() && is_selected {
-                            has_selected_incompatible = true;
+                    |ui, _| {
+                        let auto = tr(lang, "tracks.auto");
+                        if super::named(
+                            ui.radio_value(&mut selected.video_index, None, auto),
+                            format!("{section} {auto} {input_display}"),
+                        )
+                        .changed()
+                        {
+                            edited = true;
                         }
-                        let enabled = incompat.is_none() || is_selected;
-                        let reason_text = incompat.map(|r| subtitle_reason_text(lang, r));
-                        let a11y_label = match reason_text {
-                            Some(reason) => {
-                                format!("{section} {label} ({reason}) {input_display}")
+                        for v in &info.video_streams {
+                            let label =
+                                format!("#{}  {}  {}×{}", v.index, v.codec_name, v.width, v.height);
+                            if super::named(
+                                ui.radio_value(&mut selected.video_index, Some(v.index), &label),
+                                format!("{section} {label} {input_display}"),
+                            )
+                            .changed()
+                            {
+                                edited = true;
                             }
-                            None => format!("{section} {label} {input_display}"),
-                        };
-                        if track_checkbox(
+                        }
+                    },
+                );
+            }
+
+            if has_audio {
+                let section = tr(lang, "tracks.audio");
+                let role = if single_audio {
+                    egui::accesskit::Role::RadioGroup
+                } else {
+                    egui::accesskit::Role::Group
+                };
+                super::accesskit_group(ui, ("tracks_audio", self.input), role, section, |ui, _| {
+                    if single_audio {
+                        let auto = tr(lang, "tracks.auto");
+                        if super::named(
+                            ui.radio_value(&mut selected.audio_indices, Vec::new(), auto),
+                            format!("{section} {auto} {input_display}"),
+                        )
+                        .changed()
+                        {
+                            edited = true;
+                        }
+                    }
+                    for a in &info.audio_streams {
+                        let mut label = track_label(a.index, &a.codec_name, a.language.as_deref());
+                        if let Some(channels) = a.channels {
+                            label.push_str(&format!("  {channels}ch"));
+                        }
+                        if single_audio {
+                            if super::named(
+                                ui.radio_value(&mut selected.audio_indices, vec![a.index], &label),
+                                format!("{section} {label} {input_display}"),
+                            )
+                            .changed()
+                            {
+                                edited = true;
+                            }
+                        } else if track_checkbox(
                             ui,
-                            &mut selected.subtitle_indices,
-                            s.index,
+                            &mut selected.audio_indices,
+                            a.index,
                             &label,
-                            a11y_label,
-                            enabled,
+                            format!("{section} {label} {input_display}"),
+                            true,
                         ) {
                             edited = true;
                         }
-                        if let Some(reason) = reason_text {
-                            ui.label(
-                                egui::RichText::new(format!("({reason})"))
-                                    .size(11.5)
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                        }
                     }
-                },
-            );
-            if has_selected_incompatible {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    tr(lang, "tracks.sub_incompatible_notice"),
-                );
+                });
+                if !single_audio
+                    && selected.audio_indices.len() > 1
+                    && render_reorder_controls(
+                        ui,
+                        lang,
+                        section,
+                        &input_display,
+                        &mut selected.audio_indices,
+                    )
+                {
+                    edited = true;
+                }
             }
-            if selected.subtitle_indices.len() > 1
-                && render_reorder_controls(
-                    ui,
-                    lang,
-                    section,
-                    &input_display,
-                    &mut selected.subtitle_indices,
-                )
-            {
-                edited = true;
-            }
-        }
 
-        if edited {
-            *self.saved_tracks = None;
+            if has_subs {
+                let section = tr(lang, "tracks.subtitles");
+                let mut has_selected_incompatible = false;
+                super::accesskit_group(
+                    ui,
+                    ("tracks_subtitles", self.input),
+                    egui::accesskit::Role::Group,
+                    section,
+                    |ui, _| {
+                        for s in &info.subtitle_streams {
+                            let label = track_label(s.index, &s.codec_name, s.language.as_deref());
+                            let incompat = check_subtitle_compatibility(
+                                &s.codec_name,
+                                self.output,
+                                self.speed,
+                            );
+                            let is_selected = selected.subtitle_indices.contains(&s.index);
+                            if incompat.is_some() && is_selected {
+                                has_selected_incompatible = true;
+                            }
+                            let enabled = incompat.is_none() || is_selected;
+                            let reason_text = incompat.map(|r| subtitle_reason_text(lang, r));
+                            let a11y_label = match reason_text {
+                                Some(reason) => {
+                                    format!("{section} {label} ({reason}) {input_display}")
+                                }
+                                None => format!("{section} {label} {input_display}"),
+                            };
+                            if track_checkbox(
+                                ui,
+                                &mut selected.subtitle_indices,
+                                s.index,
+                                &label,
+                                a11y_label,
+                                enabled,
+                            ) {
+                                edited = true;
+                            }
+                            if let Some(reason) = reason_text {
+                                ui.label(
+                                    egui::RichText::new(format!("({reason})"))
+                                        .size(11.5)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            }
+                        }
+                    },
+                );
+                if has_selected_incompatible {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        tr(lang, "tracks.sub_incompatible_notice"),
+                    );
+                }
+                if selected.subtitle_indices.len() > 1
+                    && render_reorder_controls(
+                        ui,
+                        lang,
+                        section,
+                        &input_display,
+                        &mut selected.subtitle_indices,
+                    )
+                {
+                    edited = true;
+                }
+            }
+
+            if edited {
+                *self.saved_tracks = None;
+            }
+            if video_enabled {
+                ui.label(tr(lang, "tracks.hint"));
+            }
         }
-        if video_enabled {
-            ui.label(tr(lang, "tracks.hint"));
-        }
+        render_mediainfo_drawer(ui, lang, self.input, info);
     }
 }
 
@@ -360,6 +369,108 @@ fn render_reorder_controls(
         swapped = true;
     }
     swapped
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB ({bytes} B)", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB ({bytes} B)", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB ({bytes} B)", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_mediainfo_drawer(ui: &mut Ui, lang: Lang, input: &Path, info: &MediaInfo) {
+    egui::CollapsingHeader::new(tr(lang, "tracks.mediainfo"))
+        .id_salt(("tracks_mediainfo", input))
+        .default_open(false)
+        .show(ui, |ui| {
+            let mut container_parts = vec![format!(
+                "{}: {}",
+                lang.text("容器", "Container"),
+                info.format_name
+            )];
+            if let Some(dur) = info.duration_secs {
+                container_parts.push(format!("{}: {dur:.2} s", lang.text("时长", "Duration")));
+            }
+            if let Some(size) = info.size_bytes {
+                container_parts.push(format!(
+                    "{}: {}",
+                    lang.text("大小", "Size"),
+                    format_bytes(size)
+                ));
+            }
+            if let Some(br) = info.bitrate_kbps {
+                container_parts.push(format!("{}: {br} kbps", lang.text("总码率", "Bitrate")));
+            }
+            ui.label(container_parts.join(" · "));
+
+            for v in &info.video_streams {
+                let mut parts = vec![format!(
+                    "{} #{}  {}  {}×{}",
+                    tr(lang, "tracks.video"),
+                    v.index,
+                    v.codec_name,
+                    v.width,
+                    v.height
+                )];
+                if let Some(fps) = v.fps {
+                    parts.push(format!("{fps:.3} fps"));
+                }
+                if let Some(pix) = &v.pix_fmt {
+                    parts.push(pix.clone());
+                }
+                if let Some(br) = v.bitrate_kbps {
+                    parts.push(format!("{br} kbps"));
+                }
+                ui.label(parts.join(" · "));
+            }
+
+            for a in &info.audio_streams {
+                let mut parts = vec![format!(
+                    "{} #{}  {}",
+                    tr(lang, "tracks.audio"),
+                    a.index,
+                    a.codec_name
+                )];
+                if let Some(lang_tag) = &a.language {
+                    parts.push(lang_tag.clone());
+                }
+                if let Some(sr) = a.sample_rate_hz {
+                    parts.push(format!("{sr} Hz"));
+                }
+                if let Some(ch) = a.channels {
+                    parts.push(format!("{ch}ch"));
+                }
+                if let Some(layout) = &a.channel_layout {
+                    parts.push(layout.clone());
+                }
+                if let Some(br) = a.bitrate_kbps {
+                    parts.push(format!("{br} kbps"));
+                }
+                ui.label(parts.join(" · "));
+            }
+
+            for s in &info.subtitle_streams {
+                let mut parts = vec![format!(
+                    "{} #{}  {}",
+                    tr(lang, "tracks.subtitles"),
+                    s.index,
+                    s.codec_name
+                )];
+                if let Some(lang_tag) = &s.language {
+                    parts.push(lang_tag.clone());
+                }
+                ui.label(parts.join(" · "));
+            }
+        });
 }
 
 fn track_label(index: u32, codec: &str, language: Option<&str>) -> String {
@@ -653,5 +764,122 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(ak_reset.focus, id_ready);
+    }
+
+    #[test]
+    fn mediainfo_inspector_renders_container_and_stream_details_and_strip_metadata_toggles() {
+        let ctx = egui::Context::default();
+        let worker = WorkerBridge::spawn(ctx.clone());
+        let mut state = AppState::default();
+        state.settings.lang = Lang::EnUs;
+        state.add_files(vec!["movie.mkv".into()]);
+        let info = mc_ffmpeg::parse_ffprobe_json(
+            Path::new("movie.mkv"),
+            br#"{
+                "format": {
+                    "format_name": "matroska,webm",
+                    "duration": "120.5",
+                    "size": "2097152",
+                    "bit_rate": "1400000"
+                },
+                "streams": [
+                    {
+                        "index": 0,
+                        "codec_type": "video",
+                        "codec_name": "h264",
+                        "width": 1920,
+                        "height": 1080,
+                        "r_frame_rate": "24000/1001",
+                        "pix_fmt": "yuv420p",
+                        "bit_rate": "1200000"
+                    },
+                    {
+                        "index": 1,
+                        "codec_type": "audio",
+                        "codec_name": "aac",
+                        "sample_rate": "48000",
+                        "channels": 6,
+                        "channel_layout": "5.1(side)",
+                        "bit_rate": "192000",
+                        "tags": { "language": "eng" }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        state.tasks[0].stream_probe = StreamProbe::Ready(info);
+
+        let frame = |state: &mut AppState, events| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(980.0, 720.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                let palette = state.settings.theme.palette();
+                crate::views::render_main_view(ctx, state, &worker, &palette);
+            })
+        };
+        let click = |state: &mut AppState, label: &str| {
+            let output = frame(state, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text().contains(label) => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing control: {label}"));
+            for pressed in [true, false] {
+                frame(
+                    state,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+
+        // Toggle strip_metadata on the queue task
+        assert!(!state.tasks[0].edit.strip_metadata);
+        click(&mut state, tr(Lang::EnUs, "edit.strip_metadata"));
+        assert!(state.tasks[0].edit.strip_metadata);
+        let built = state.build_conversion_task(&state.tasks[0]).unwrap();
+        assert!(built.edit.strip_metadata);
+
+        // Expand MediaInfo drawer and verify rendered text includes container & stream details
+        click(&mut state, tr(Lang::EnUs, "tracks.mediainfo"));
+        let output = frame(&mut state, vec![]);
+        let all_text: String = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(all_text.contains("matroska,webm"), "{all_text}");
+        assert!(all_text.contains("120.50 s"), "{all_text}");
+        assert!(all_text.contains("2.00 MiB"), "{all_text}");
+        assert!(all_text.contains("1400 kbps"), "{all_text}");
+        assert!(all_text.contains("23.976 fps"), "{all_text}");
+        assert!(all_text.contains("yuv420p"), "{all_text}");
+        assert!(all_text.contains("48000 Hz"), "{all_text}");
+        assert!(all_text.contains("6ch"), "{all_text}");
+        assert!(all_text.contains("5.1(side)"), "{all_text}");
+        assert!(all_text.contains("192 kbps"), "{all_text}");
     }
 }

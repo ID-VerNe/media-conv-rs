@@ -722,6 +722,7 @@ pub(super) fn render(
                                     strip_audio: &mut t.edit.strip_audio,
                                     speed: t.edit.speed,
                                     default_collapsed: false,
+                                    strip_metadata: &mut t.edit.strip_metadata,
                                 }
                                 .show(ui, l, worker);
                             }

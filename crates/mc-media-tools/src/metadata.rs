@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaTags {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -21,6 +21,70 @@ pub struct MediaTags {
     pub track: Option<String>,
     #[serde(default)]
     pub extra: BTreeMap<String, String>,
+}
+
+/// Tri-state edit operation for a single metadata tag.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TagEdit {
+    /// Leave the existing container tag untouched.
+    #[default]
+    Keep,
+    /// Write or overwrite the container tag with the given value.
+    Set(String),
+    /// Explicitly remove the container tag (`-metadata key=`).
+    Clear,
+}
+
+impl TagEdit {
+    /// Compute the tri-state edit by comparing a trimmed form field against its baseline value.
+    pub fn diff(baseline: Option<&str>, current: &str) -> Self {
+        let cur = current.trim();
+        let base = baseline.map(str::trim).filter(|s| !s.is_empty());
+        match (base, cur.is_empty()) {
+            (None, true) => Self::Keep,
+            (Some(_), true) => Self::Clear,
+            (Some(b), false) if b == cur => Self::Keep,
+            (_, false) => Self::Set(cur.to_string()),
+        }
+    }
+}
+
+/// Tri-state tag edits for all standard metadata fields plus extra keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaTagEdits {
+    pub title: TagEdit,
+    pub artist: TagEdit,
+    pub album: TagEdit,
+    pub genre: TagEdit,
+    pub year: TagEdit,
+    pub comment: TagEdit,
+    pub track: TagEdit,
+    #[serde(default)]
+    pub extra: BTreeMap<String, TagEdit>,
+}
+
+impl MediaTagEdits {
+    /// Convert a `MediaTags` snapshot into edits where `Some(v)` becomes `Set(v)` and `None` stays `Keep`.
+    pub fn from_tags(tags: &MediaTags) -> Self {
+        let map = |v: &Option<String>| match v {
+            Some(s) => TagEdit::Set(s.clone()),
+            None => TagEdit::Keep,
+        };
+        Self {
+            title: map(&tags.title),
+            artist: map(&tags.artist),
+            album: map(&tags.album),
+            genre: map(&tags.genre),
+            year: map(&tags.year),
+            comment: map(&tags.comment),
+            track: map(&tags.track),
+            extra: tags
+                .extra
+                .iter()
+                .map(|(k, v)| (k.clone(), TagEdit::Set(v.clone())))
+                .collect(),
+        }
+    }
 }
 
 /// Read container tags via `ffprobe -show_format -print_format json`.
@@ -74,48 +138,81 @@ pub fn parse_tags_json(bytes: &[u8]) -> Result<MediaTags, MediaToolError> {
     Ok(tags)
 }
 
-/// Write container tags safely via `ffmpeg -c copy -metadata key=val` (no shell).
-pub async fn write_metadata_ffmpeg(
-    ffmpeg: &str,
+/// Build FFmpeg args for writing tri-state container metadata edits via stream copy.
+///
+/// When `strip_all` is true, `-map_metadata -1` is placed before `-metadata` flags so
+/// existing container tags are stripped while any `Set` tags are written.
+pub fn build_write_metadata_ffmpeg_args(
     input: &Path,
     output: &Path,
-    tags: &MediaTags,
-) -> Result<(), MediaToolError> {
-    let local_input =
-        ffmpeg_local_path(input).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
-    let local_output =
-        ffmpeg_local_path(output).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
+    edits: &MediaTagEdits,
+    strip_all: bool,
+) -> Vec<String> {
     let mut args = ffmpeg_base_args();
     args.extend([
         "-protocol_whitelist".into(),
         "file".into(),
         "-i".into(),
-        local_input,
+        ffmpeg_local_path_lossy(input),
         "-map".into(),
         "0".into(),
         "-c".into(),
         "copy".into(),
     ]);
 
-    let pairs = [
-        ("title", tags.title.as_deref()),
-        ("artist", tags.artist.as_deref()),
-        ("album", tags.album.as_deref()),
-        ("genre", tags.genre.as_deref()),
-        ("date", tags.year.as_deref()),
-        ("comment", tags.comment.as_deref()),
-        ("track", tags.track.as_deref()),
+    if strip_all {
+        args.extend(["-map_metadata".into(), "-1".into()]);
+    }
+
+    let standard = [
+        ("title", &edits.title),
+        ("artist", &edits.artist),
+        ("album", &edits.album),
+        ("genre", &edits.genre),
+        ("date", &edits.year),
+        ("comment", &edits.comment),
+        ("track", &edits.track),
     ];
-    for (k, v) in pairs {
-        if let Some(val) = v {
-            args.extend(["-metadata".into(), format!("{k}={val}")]);
+    for (k, edit) in standard {
+        match edit {
+            TagEdit::Keep => {}
+            TagEdit::Set(val) => {
+                args.extend(["-metadata".into(), format!("{k}={val}")]);
+            }
+            TagEdit::Clear => {
+                args.extend(["-metadata".into(), format!("{k}=")]);
+                if k == "date" {
+                    args.extend(["-metadata".into(), "year=".into()]);
+                }
+            }
         }
     }
-    for (k, v) in &tags.extra {
-        args.extend(["-metadata".into(), format!("{k}={v}")]);
+    for (k, edit) in &edits.extra {
+        match edit {
+            TagEdit::Keep => {}
+            TagEdit::Set(val) => {
+                args.extend(["-metadata".into(), format!("{k}={val}")]);
+            }
+            TagEdit::Clear => {
+                args.extend(["-metadata".into(), format!("{k}=")]);
+            }
+        }
     }
-    args.push(local_output);
+    args.push(ffmpeg_local_path_lossy(output));
+    args
+}
 
+/// Write container tags safely via `ffmpeg -c copy -metadata key=val` (no shell).
+pub async fn write_metadata_ffmpeg(
+    ffmpeg: &str,
+    input: &Path,
+    output: &Path,
+    edits: &MediaTagEdits,
+    strip_all: bool,
+) -> Result<(), MediaToolError> {
+    ffmpeg_local_path(input).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
+    ffmpeg_local_path(output).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
+    let args = build_write_metadata_ffmpeg_args(input, output, edits, strip_all);
     run_command(ffmpeg, &args).await.map(|_| ())
 }
 
@@ -306,5 +403,66 @@ mod tests {
             .windows(2)
             .any(|w| w == ["-i", "file:http://127.0.0.1:1/a.mp3"]));
         assert_eq!(ex.last().map(String::as_str), Some("file:./-cover.jpg"));
+    }
+
+    #[test]
+    fn write_metadata_args_handle_keep_set_clear_and_year_dual_clear() {
+        let mut edits = MediaTagEdits {
+            title: TagEdit::Set("New Title".into()),
+            artist: TagEdit::Keep,
+            comment: TagEdit::Clear,
+            year: TagEdit::Clear,
+            ..Default::default()
+        };
+        edits
+            .extra
+            .insert("encoder".into(), TagEdit::Set("mc".into()));
+        edits.extra.insert("custom_drop".into(), TagEdit::Clear);
+        edits.extra.insert("custom_keep".into(), TagEdit::Keep);
+
+        let args = build_write_metadata_ffmpeg_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &edits,
+            false,
+        );
+
+        assert!(args.windows(2).any(|w| w == ["-map", "0"]));
+        assert!(args.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(!args.iter().any(|a| a == "-map_metadata"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-metadata", "title=New Title"]));
+        assert!(!args.iter().any(|a| a.starts_with("artist=")));
+        assert!(args.windows(2).any(|w| w == ["-metadata", "comment="]));
+        assert!(args.windows(2).any(|w| w == ["-metadata", "date="]));
+        assert!(args.windows(2).any(|w| w == ["-metadata", "year="]));
+        assert!(args.windows(2).any(|w| w == ["-metadata", "encoder=mc"]));
+        assert!(args.windows(2).any(|w| w == ["-metadata", "custom_drop="]));
+        assert!(!args.iter().any(|a| a.starts_with("custom_keep=")));
+        assert_eq!(args.last().map(String::as_str), Some("file:out.mp4"));
+    }
+
+    #[test]
+    fn write_metadata_args_places_strip_all_before_metadata_flags() {
+        let edits = MediaTagEdits {
+            title: TagEdit::Set("Clean".into()),
+            ..Default::default()
+        };
+        let args = build_write_metadata_ffmpeg_args(
+            Path::new("in.mp3"),
+            Path::new("out.mp3"),
+            &edits,
+            true,
+        );
+        let strip_idx = args
+            .windows(2)
+            .position(|w| w == ["-map_metadata", "-1"])
+            .expect("missing -map_metadata -1");
+        let meta_idx = args
+            .windows(2)
+            .position(|w| w == ["-metadata", "title=Clean"])
+            .expect("missing -metadata title=Clean");
+        assert!(strip_idx < meta_idx);
     }
 }

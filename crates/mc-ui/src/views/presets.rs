@@ -350,6 +350,7 @@ pub(super) fn undo(state: &mut AppState) {
                 t.saved_tracks = prev.saved_tracks;
                 t.edit.streams = prev.edit.streams;
                 t.edit.strip_audio = prev.edit.strip_audio;
+                t.edit.strip_metadata = prev.edit.strip_metadata;
                 if let Some(ext) = prev.output_path.extension() {
                     t.output_path.set_extension(ext);
                 }

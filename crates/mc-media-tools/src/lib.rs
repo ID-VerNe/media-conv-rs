@@ -30,8 +30,9 @@ pub use image_tools::{
 };
 pub use metadata::{
     build_atomic_parsley_args, build_embed_cover_art_args, build_extract_cover_art_args,
-    embed_cover_art, extract_cover_art, parse_tags_json, read_metadata,
-    write_metadata_atomic_parsley, write_metadata_ffmpeg, MediaTags,
+    build_write_metadata_ffmpeg_args, embed_cover_art, extract_cover_art, parse_tags_json,
+    read_metadata, write_metadata_atomic_parsley, write_metadata_ffmpeg, MediaTagEdits, MediaTags,
+    TagEdit,
 };
 pub use waveform::{
     build_audiowaveform_args, build_waveform_ffmpeg_args, generate_waveform,

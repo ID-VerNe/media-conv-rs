@@ -252,6 +252,7 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
         strip_audio: &mut q.strip_audio,
         speed: Some(q.speed),
         default_collapsed: true,
+        strip_metadata: &mut q.strip_metadata,
     }
     .show(ui, l, worker);
     let checked = q.validate(video, l);
