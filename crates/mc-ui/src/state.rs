@@ -9,7 +9,9 @@ use mc_core::{
     TaskState, TrimSpec, VideoCodec, WatermarkSpec,
 };
 use mc_ffmpeg::HardwareCaps;
-use mc_media_tools::{GifOptions, MediaTags, OutputImageFormat, WaveformOptions};
+use mc_media_tools::{
+    GifOptions, MediaTagEdits, MediaTags, OutputImageFormat, TagEdit, WaveformOptions,
+};
 use mc_presets::{Preset, PresetCatalog, PresetCategory};
 use mc_update::{StoragePaths, TransactionalFileSaver};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -551,6 +553,7 @@ pub struct QuickEditState {
     pub subtitle_path: String,
     pub burn_sub: bool,
     pub strip_audio: bool,
+    pub strip_metadata: bool,
     pub watermark_path: String,
     pub thumb_timestamp: String,
     pub streams: StreamSelection,
@@ -578,6 +581,7 @@ impl Default for QuickEditState {
             subtitle_path: String::new(),
             burn_sub: false,
             strip_audio: false,
+            strip_metadata: false,
             watermark_path: String::new(),
             thumb_timestamp: "1.0".into(),
             streams: StreamSelection::default(),
@@ -843,6 +847,7 @@ impl QuickEditState {
                 subtitle,
                 watermark,
                 strip_audio: self.strip_audio,
+                strip_metadata: self.strip_metadata,
             },
             duration,
         ))
@@ -1001,10 +1006,16 @@ impl Default for ImageToolState {
 pub struct MetadataState {
     pub request: Option<Uuid>,
     pub source: Option<PathBuf>,
+    pub baseline: Option<MediaTags>,
     pub draft: Option<(PathBuf, MediaTags)>,
+    pub draft_edits: Option<MediaTagEdits>,
+    pub pending_draft: Option<(MediaTags, Option<MediaTagEdits>)>,
     pub error: Option<String>,
     pub input_path: String,
     pub output_path: String,
+    pub strip_metadata: bool,
+    pub cover_image_path: String,
+    pub cover_output_path: String,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -1017,21 +1028,95 @@ pub struct MetadataState {
 impl MetadataState {
     pub fn detach(&mut self) {
         if let Some(source) = self.source.take() {
+            let edits = self.to_tag_edits();
             self.draft = Some((source, self.to_tags()));
+            self.draft_edits = Some(edits);
         }
+        self.baseline = None;
+        self.pending_draft = None;
         self.load_from_tags(&MediaTags::default());
         self.request = None;
         self.error = None;
     }
+
+    pub fn discard_draft(&mut self) {
+        self.draft = None;
+        self.draft_edits = None;
+        self.pending_draft = None;
+    }
+
+    pub fn apply_draft_to_current(
+        &mut self,
+        draft_tags: &MediaTags,
+        draft_edits: Option<&MediaTagEdits>,
+    ) {
+        if let Some(edits) = draft_edits {
+            let apply = |field: &mut String, edit: &TagEdit| match edit {
+                TagEdit::Keep => {}
+                TagEdit::Set(v) => *field = v.clone(),
+                TagEdit::Clear => field.clear(),
+            };
+            apply(&mut self.title, &edits.title);
+            apply(&mut self.artist, &edits.artist);
+            apply(&mut self.album, &edits.album);
+            apply(&mut self.genre, &edits.genre);
+            apply(&mut self.year, &edits.year);
+            apply(&mut self.track, &edits.track);
+            apply(&mut self.comment, &edits.comment);
+        } else {
+            let apply_opt = |field: &mut String, val: &Option<String>| {
+                if let Some(v) = val {
+                    *field = v.clone();
+                }
+            };
+            apply_opt(&mut self.title, &draft_tags.title);
+            apply_opt(&mut self.artist, &draft_tags.artist);
+            apply_opt(&mut self.album, &draft_tags.album);
+            apply_opt(&mut self.genre, &draft_tags.genre);
+            apply_opt(&mut self.year, &draft_tags.year);
+            apply_opt(&mut self.track, &draft_tags.track);
+            apply_opt(&mut self.comment, &draft_tags.comment);
+        }
+    }
+
+    /// Merge the saved draft onto the current input file.
+    ///
+    /// If the target file's tags are already loaded, merges immediately and returns `None`.
+    /// Otherwise stores a pending draft and returns a request `Uuid` so the caller can read
+    /// the target file's existing tags first.
+    pub fn request_apply_draft(&mut self, input: PathBuf) -> Option<Uuid> {
+        let (_, draft_tags) = self.draft.clone()?;
+        let draft_edits = self.draft_edits.clone();
+        if self.source.as_ref() == Some(&input) && self.baseline.is_some() {
+            if let Some(base) = self.baseline.clone() {
+                self.load_from_tags(&base);
+            }
+            self.apply_draft_to_current(&draft_tags, draft_edits.as_ref());
+            self.error = None;
+            None
+        } else {
+            self.error = None;
+            let request = Uuid::new_v4();
+            self.request = Some(request);
+            self.pending_draft = Some((draft_tags, draft_edits));
+            Some(request)
+        }
+    }
+
     pub fn finish(&mut self, id: Uuid, input: PathBuf, result: Result<MediaTags, String>) {
         if self.request != Some(id) || Path::new(self.input_path.trim()) != input {
             return;
         }
         self.request = None;
+        let pending = self.pending_draft.take();
         match result {
             Ok(tags) => {
                 self.source = Some(input);
+                self.baseline = Some(tags.clone());
                 self.load_from_tags(&tags);
+                if let Some((draft_tags, draft_edits)) = pending {
+                    self.apply_draft_to_current(&draft_tags, draft_edits.as_ref());
+                }
             }
             Err(e) => {
                 self.detach();
@@ -1039,6 +1124,7 @@ impl MetadataState {
             }
         }
     }
+
     pub fn load_from_tags(&mut self, tags: &MediaTags) {
         self.title = tags.title.clone().unwrap_or_default();
         self.artist = tags.artist.clone().unwrap_or_default();
@@ -1066,6 +1152,20 @@ impl MetadataState {
             year: opt(&self.year),
             track: opt(&self.track),
             comment: opt(&self.comment),
+            extra: Default::default(),
+        }
+    }
+
+    pub fn to_tag_edits(&self) -> MediaTagEdits {
+        let base = self.baseline.as_ref();
+        MediaTagEdits {
+            title: TagEdit::diff(base.and_then(|b| b.title.as_deref()), &self.title),
+            artist: TagEdit::diff(base.and_then(|b| b.artist.as_deref()), &self.artist),
+            album: TagEdit::diff(base.and_then(|b| b.album.as_deref()), &self.album),
+            genre: TagEdit::diff(base.and_then(|b| b.genre.as_deref()), &self.genre),
+            year: TagEdit::diff(base.and_then(|b| b.year.as_deref()), &self.year),
+            track: TagEdit::diff(base.and_then(|b| b.track.as_deref()), &self.track),
+            comment: TagEdit::diff(base.and_then(|b| b.comment.as_deref()), &self.comment),
             extra: Default::default(),
         }
     }
@@ -1535,6 +1635,7 @@ impl AppState {
             self.quick_edit.speed = t.edit.speed.unwrap_or(1.0);
             self.quick_edit.volume = t.edit.volume.unwrap_or(1.0);
             self.quick_edit.strip_audio = t.edit.strip_audio;
+            self.quick_edit.strip_metadata = t.edit.strip_metadata;
             self.navigate(AppView::QuickEdit);
         }
     }
@@ -1733,6 +1834,112 @@ mod tests {
         assert!(s.contains("theme="));
         assert!(s.contains("lang="));
         assert!(s.contains("presets="));
+    }
+
+    #[test]
+    fn metadata_state_computes_tri_state_edits_against_baseline() {
+        let mut m = MetadataState {
+            input_path: "song.mp3".into(),
+            ..Default::default()
+        };
+        let req = Uuid::new_v4();
+        m.request = Some(req);
+        let mut loaded = MediaTags {
+            title: Some("Original".into()),
+            artist: Some("Alice".into()),
+            comment: Some("Remove me".into()),
+            year: Some("2025".into()),
+            ..Default::default()
+        };
+        loaded.extra.insert("encoder".into(), "Lavf".into());
+        m.finish(req, "song.mp3".into(), Ok(loaded));
+
+        // Leave title unchanged (with whitespace), edit artist, clear comment & year, add album
+        m.title = "  Original  ".into();
+        m.artist = "Bob".into();
+        m.album = "Hits".into();
+        m.comment.clear();
+        m.year = "   ".into();
+
+        let edits = m.to_tag_edits();
+        assert_eq!(edits.title, TagEdit::Keep);
+        assert_eq!(edits.artist, TagEdit::Set("Bob".into()));
+        assert_eq!(edits.album, TagEdit::Set("Hits".into()));
+        assert_eq!(edits.genre, TagEdit::Keep);
+        assert_eq!(edits.track, TagEdit::Keep);
+        assert_eq!(edits.comment, TagEdit::Clear);
+        assert_eq!(edits.year, TagEdit::Clear);
+        assert!(edits.extra.is_empty());
+    }
+
+    #[test]
+    fn metadata_draft_copy_waits_for_target_read_and_preserves_unmodified_target_tags() {
+        let mut m = MetadataState {
+            input_path: "a.mp3".into(),
+            ..Default::default()
+        };
+        let req_a = Uuid::new_v4();
+        m.request = Some(req_a);
+        m.finish(
+            req_a,
+            "a.mp3".into(),
+            Ok(MediaTags {
+                title: Some("Track A".into()),
+                album: Some("Old Album".into()),
+                comment: Some("Secret".into()),
+                ..Default::default()
+            }),
+        );
+        // Edit album, add genre, clear comment; leave title untouched
+        m.album = "Shared Album".into();
+        m.genre = "Jazz".into();
+        m.comment.clear();
+
+        // Switch to file B -> detach saves draft & draft_edits
+        m.input_path = "b.mp3".into();
+        m.detach();
+        assert!(m.source.is_none());
+        assert!(m.baseline.is_none());
+
+        // Request draft copy on unread file B -> must request a read first
+        let req_b = m
+            .request_apply_draft("b.mp3".into())
+            .expect("must read target tags first");
+        assert_eq!(m.request, Some(req_b));
+        assert!(m.source.is_none());
+
+        // Stale response for file A is ignored
+        m.finish(req_a, "a.mp3".into(), Ok(MediaTags::default()));
+        assert_eq!(m.request, Some(req_b));
+
+        // Target file B finishes reading
+        m.finish(
+            req_b,
+            "b.mp3".into(),
+            Ok(MediaTags {
+                title: Some("Track B".into()),
+                track: Some("2".into()),
+                album: Some("Other".into()),
+                comment: Some("Note B".into()),
+                ..Default::default()
+            }),
+        );
+
+        assert_eq!(m.source, Some(PathBuf::from("b.mp3")));
+        // Unmodified target fields preserved
+        assert_eq!(m.title, "Track B");
+        assert_eq!(m.track, "2");
+        // Draft changes merged
+        assert_eq!(m.album, "Shared Album");
+        assert_eq!(m.genre, "Jazz");
+        assert_eq!(m.comment, "");
+
+        let edits = m.to_tag_edits();
+        assert_eq!(edits.title, TagEdit::Keep);
+        assert_eq!(edits.track, TagEdit::Keep);
+        assert_eq!(edits.album, TagEdit::Set("Shared Album".into()));
+        assert_eq!(edits.genre, TagEdit::Set("Jazz".into()));
+        assert_eq!(edits.comment, TagEdit::Clear);
     }
 
     #[test]

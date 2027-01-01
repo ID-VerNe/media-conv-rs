@@ -123,6 +123,8 @@ pub struct AudioStreamInfo {
     pub codec_name: String,
     pub sample_rate_hz: Option<u32>,
     pub channels: Option<u8>,
+    #[serde(default)]
+    pub channel_layout: Option<String>,
     pub bitrate_kbps: Option<u32>,
     pub language: Option<String>,
 }

@@ -227,6 +227,7 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
         selection: &mut q.streams,
         output: &spec,
         strip_audio: &mut q.strip_audio,
+        strip_metadata: &mut q.strip_metadata,
     }
     .show(ui, l, worker);
     let checked = q.validate(video, l);
