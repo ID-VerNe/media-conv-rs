@@ -1,8 +1,11 @@
 //! Batch image format conversion view.
 
-use super::{accent_button, card_frame, card_frame_styled, preview_output_paths};
+use super::{
+    accent_button, accessible_combo, apply_pending_focus, card_frame, card_frame_styled,
+    claim_main_focus, preview_output_paths, FocusUiExt,
+};
 use crate::i18n::tr;
-use crate::state::{AppState, ImageItem, PREVIEW_REFRESH_INTERVAL};
+use crate::state::{AppState, FocusTarget, ImageItem, PendingConfirm, PREVIEW_REFRESH_INTERVAL};
 use crate::theme::SemanticPalette;
 use crate::worker::{WorkerBridge, WorkerCommand};
 use eframe::egui::{self, RichText, Ui};
@@ -105,6 +108,8 @@ pub(super) fn render(
         ui.horizontal_wrapped(|ui| {
             let add = tr(lang, "images.add_files");
             let browse = super::named(ui.button(add), add);
+            claim_main_focus(state, &browse);
+            apply_pending_focus(state, FocusTarget::ImagesAddFiles, &browse);
             if browse.clicked() {
                 if let Some(files) = rfd::FileDialog::new().pick_files() {
                     state
@@ -112,15 +117,36 @@ pub(super) fn render(
                         .inputs
                         .extend(files.into_iter().map(ImageItem::from));
                     state.images.failed_only = false;
+                    state.images.undo_clear = None;
                     state.images.invalidate_cache();
                 }
                 browse.request_focus();
             }
-            if ui.button(tr(lang, "action.clear_all")).clicked() {
-                state.images.inputs.clear();
+            if ui.focus_button(tr(lang, "action.clear_all")).clicked() {
+                if !state.images.inputs.is_empty() {
+                    let cleared = std::mem::take(&mut state.images.inputs);
+                    state.images.undo_clear = Some((cleared, state.images.failed_only));
+                    state.request_focus_with_fallback(
+                        FocusTarget::ImagesUndoClear,
+                        FocusTarget::ImagesAddFiles,
+                    );
+                }
                 state.images.error = None;
                 state.images.failed_only = false;
                 state.images.invalidate_cache();
+            }
+            if state.images.undo_clear.is_some() {
+                let undo_label = tr(lang, "action.undo_clear");
+                let undo = super::named(ui.button(undo_label), undo_label);
+                apply_pending_focus(state, FocusTarget::ImagesUndoClear, &undo);
+                if undo.clicked() {
+                    if let Some((restored, failed_only)) = state.images.undo_clear.take() {
+                        state.images.inputs = restored;
+                        state.images.failed_only = failed_only;
+                        state.images.invalidate_cache();
+                        state.request_focus(FocusTarget::ImagesAddFiles);
+                    }
+                }
             }
         });
 
@@ -141,10 +167,16 @@ pub(super) fn render(
             }
 
             ui.horizontal(|ui| {
-                ui.label(tr(lang, "images.format"));
-                let format = egui::ComboBox::from_id_salt("img_fmt_combo")
-                    .selected_text(state.images.format.extension())
-                    .show_ui(ui, |ui| {
+                let fmt_label = tr(lang, "images.format");
+                let fmt_caption = ui.label(fmt_label);
+                accessible_combo(
+                    ui,
+                    "img_fmt_combo",
+                    fmt_label,
+                    state.images.format.extension(),
+                    None,
+                    Some(fmt_caption.id),
+                    |ui| {
                         for fmt in [
                             OutputImageFormat::Jpg,
                             OutputImageFormat::Png,
@@ -156,20 +188,23 @@ pub(super) fn render(
                         ] {
                             ui.selectable_value(&mut state.images.format, fmt, fmt.extension());
                         }
-                    });
+                    },
+                );
                 if old_format != state.images.format {
                     state.images.invalidate_cache();
                 }
 
-                super::named_combo(
-                    format.response,
-                    tr(lang, "images.format"),
-                    state.images.format.extension(),
-                );
-                ui.label(tr(lang, "images.rotate"));
-                let rotation = egui::ComboBox::from_id_salt("img_rot_combo")
-                    .selected_text(format!("{}°", state.images.rotate_deg))
-                    .show_ui(ui, |ui| {
+                let rot_label = tr(lang, "images.rotate");
+                let rot_caption = ui.label(rot_label);
+                let rot_text = format!("{}°", state.images.rotate_deg);
+                accessible_combo(
+                    ui,
+                    "img_rot_combo",
+                    rot_label,
+                    &rot_text,
+                    None,
+                    Some(rot_caption.id),
+                    |ui| {
                         for deg in [0u16, 90, 180, 270] {
                             ui.selectable_value(
                                 &mut state.images.rotate_deg,
@@ -177,11 +212,7 @@ pub(super) fn render(
                                 format!("{deg}°"),
                             );
                         }
-                    });
-                super::named_combo(
-                    rotation.response,
-                    tr(lang, "images.rotate"),
-                    &format!("{}°", state.images.rotate_deg),
+                    },
                 );
             });
 
@@ -196,9 +227,10 @@ pub(super) fn render(
                 }
             });
 
-            ui.add(
-                egui::Slider::new(&mut state.images.quality, 1..=100)
-                    .text(tr(lang, "images.quality")),
+            ui.focus_slider(
+                &mut state.images.quality,
+                1..=100,
+                tr(lang, "images.quality"),
             );
         });
     });
@@ -237,18 +269,18 @@ pub(super) fn render(
     let mut one = None;
     ui.horizontal_wrapped(|ui| {
         run_all = ui
-            .add_enabled(
+            .focus_add_enabled(
                 ready && !state.images.inputs.is_empty(),
                 accent_button(lang.text("转换全部图片", "Convert all images"), palette),
             )
             .clicked();
         retry = ui
-            .add_enabled(
+            .focus_add_enabled(
                 ready && failed > 0,
                 egui::Button::new(lang.text("仅重试失败项", "Retry failed only")),
             )
             .clicked();
-        ui.checkbox(
+        ui.focus_checkbox(
             &mut state.images.failed_only,
             lang.text("仅失败", "Failed only"),
         );
@@ -270,18 +302,26 @@ pub(super) fn render(
     if state.images.inputs.is_empty() {
         ui.label(RichText::new(tr(lang, "images.empty")).color(palette.text_muted));
     } else {
-        let mut remove_idx: Option<usize> = None;
+        let mut remove_idx: Option<(usize, Option<uuid::Uuid>)> = None;
         let mut replaced: Option<(usize, PathBuf)> = None;
         let total_rows = state.images.cached_visible_indices.len();
+        let visible_ids: Vec<uuid::Uuid> = state
+            .images
+            .cached_visible_indices
+            .iter()
+            .map(|&idx| state.images.inputs[idx].id)
+            .collect();
+        let pending_focus = &mut state.pending_focus;
+        let images = &state.images;
         egui::ScrollArea::vertical()
             .id_salt("image_rows")
             .animated(false)
             .auto_shrink([false, false])
             .show_rows(ui, IMAGE_ROW_HEIGHT, total_rows, |ui, row_range| {
-                let visible = &state.images.cached_visible_indices;
-                let paths = &state.images.cached_preview.1;
-                let labels = &state.images.cached_input_labels;
-                let inputs = &state.images.inputs;
+                let visible = &images.cached_visible_indices;
+                let paths = &images.cached_preview.1;
+                let labels = &images.cached_input_labels;
+                let inputs = &images.inputs;
                 for vis_idx in row_range {
                     let i = visible[vis_idx];
                     let row = &inputs[i];
@@ -352,16 +392,31 @@ pub(super) fn render(
                                         }
                                         browse.request_focus();
                                     }
-                                    if super::named(
+                                    let rem = super::named(
                                         ui.add_enabled(
                                             !busy,
                                             egui::Button::new(tr(lang, "action.remove")),
                                         ),
                                         format!("{} {input_label}", tr(lang, "action.remove")),
-                                    )
-                                    .clicked()
+                                    );
+                                    if pending_focus.as_ref().is_some_and(|pf| {
+                                        pf.target == FocusTarget::ImagesRemove(row.id)
+                                    }) && rem.enabled()
                                     {
-                                        remove_idx = Some(i);
+                                        rem.request_focus();
+                                        rem.scroll_to_me(None);
+                                        *pending_focus = None;
+                                    }
+                                    if rem.clicked() {
+                                        let next_id = visible_ids
+                                            .get(vis_idx + 1)
+                                            .copied()
+                                            .or_else(|| {
+                                                vis_idx
+                                                    .checked_sub(1)
+                                                    .and_then(|prev| visible_ids.get(prev).copied())
+                                            });
+                                        remove_idx = Some((i, next_id));
                                     }
                                 });
                             });
@@ -372,11 +427,21 @@ pub(super) fn render(
             state.images.inputs[i].input = path;
             state.images.inputs[i].result = None;
             state.images.failed_only = false;
+            state.images.undo_clear = None;
             state.images.invalidate_cache();
         }
-        if let Some(i) = remove_idx {
+        if let Some((i, next_id)) = remove_idx {
             state.images.inputs.remove(i);
+            state.images.undo_clear = None;
             state.images.invalidate_cache();
+            if let Some(next_id) = next_id {
+                state.request_focus_with_fallback(
+                    FocusTarget::ImagesRemove(next_id),
+                    FocusTarget::ImagesAddFiles,
+                );
+            } else {
+                state.request_focus(FocusTarget::ImagesAddFiles);
+            }
         }
     }
     if run_all || retry || one.is_some() {
@@ -390,15 +455,37 @@ pub(super) fn render(
         };
         let mut protected = vec![];
         let mut inputs = vec![];
-        for row in &mut state.images.inputs {
+        for row in &state.images.inputs {
             if run_all || one == Some(row.id) || (retry && matches!(row.result, Some(Err(_)))) {
-                row.pending = true;
                 inputs.push((row.id, row.input.clone()));
             } else {
                 protected.push(row.input.clone());
                 if let Some(Ok(Some(path))) = &row.result {
                     protected.push(path.clone());
                 }
+            }
+        }
+        if state.settings.collision_policy == mc_core::CollisionPolicy::Overwrite {
+            let ext = opts.format.extension();
+            let conflicts: Vec<PathBuf> = inputs
+                .iter()
+                .map(|(_, input)| crate::worker::image_target(&output_dir, input, ext))
+                .filter(|target| target.is_file())
+                .collect();
+            if !conflicts.is_empty() {
+                state.pending_confirm = Some(PendingConfirm::OverwriteImages {
+                    inputs,
+                    protected,
+                    output_dir,
+                    opts,
+                    conflicts,
+                });
+                return;
+            }
+        }
+        for row in &mut state.images.inputs {
+            if inputs.iter().any(|(id, _)| *id == row.id) {
+                row.pending = true;
             }
         }
         state.images.error = None;

@@ -1,5 +1,8 @@
 //! Source-time editing, with separate actions for queue edits and copies.
-use super::{accent_button, card_frame, path_picker_row, text_field, tracks::TrackPicker, Picker};
+use super::{
+    accent_button, accessible_combo, card_frame, claim_main_focus, path_picker_row, text_field,
+    tracks::TrackPicker, FocusUiExt, Picker,
+};
 use crate::i18n::tr;
 use crate::state::{AppState, AppView, StreamProbe};
 use crate::theme::SemanticPalette;
@@ -34,12 +37,15 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
             Picker::Open,
         )
     });
-    fields.insert("input", source.inner);
+    let source_resp = source.inner;
+    fields.insert("input", source_resp.clone());
     if prior != q.input_path {
         q.change_source();
         state.exported.remove(&AppView::QuickEdit);
         state.queue.last_single.remove(&AppView::QuickEdit);
     }
+    claim_main_focus(state, &source_resp);
+    let q = &mut state.quick_edit;
     if q.changed_source {
         ui.label(l.text(
             "已换源。已清除旧目标、选轨、字幕、水印和编辑参数。",
@@ -54,7 +60,7 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
         }
         StreamProbe::Failed(e) => {
             super::diagnostic(ui, l, e);
-            if ui.button(tr(l, "action.refresh_probe")).clicked() {
+            if ui.focus_button(tr(l, "action.refresh_probe")).clicked() {
                 q.source_info = StreamProbe::Idle;
             }
         }
@@ -135,7 +141,7 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
     if video {
         ui.horizontal_wrapped(|ui| {
             let label = tr(l, "edit.rotate");
-            ui.label(label);
+            let rot_caption = ui.label(label);
             let angle = |r| match r {
                 RotateMode::Cw90 => "90°",
                 RotateMode::Cw180 => "180°",
@@ -144,9 +150,14 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
                 RotateMode::VFlip => l.text("垂直翻转", "Flip vertically"),
                 RotateMode::None => "0°",
             };
-            let combo = egui::ComboBox::from_id_salt("rotate_combo")
-                .selected_text(angle(q.rotate))
-                .show_ui(ui, |ui| {
+            accessible_combo(
+                ui,
+                "rotate_combo",
+                label,
+                angle(q.rotate),
+                None,
+                Some(rot_caption.id),
+                |ui| {
                     for r in [
                         RotateMode::None,
                         RotateMode::Cw90,
@@ -157,30 +168,41 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
                     ] {
                         ui.selectable_value(&mut q.rotate, r, angle(r));
                     }
-                });
-            super::named_combo(combo.response, label, angle(q.rotate));
+                },
+            );
             let label = tr(l, "edit.crop");
-            ui.label(label);
-            fields.insert("crop", text_field(ui, &mut q.crop, 144., label));
+            let crop_caption = ui.label(label);
+            let crop_field = text_field(ui, &mut q.crop, 144., label).labelled_by(crop_caption.id);
+            let crop_hint = ui.small(tr(l, "edit.crop_hint"));
+            ui.ctx().accesskit_node_builder(crop_field.id, |node| {
+                node.push_described_by(super::ak_id(crop_hint.id));
+            });
+            fields.insert("crop", crop_field);
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(tr(l, "edit.scale"));
-            fields.insert(
-                "width",
-                text_field(ui, &mut q.scale_w, 65., l.text("宽度", "Width")),
-            );
+            let w_label = tr(l, "edit.scale_width");
+            let w_caption = ui.label(w_label);
+            let w_field = text_field(ui, &mut q.scale_w, 65., w_label).labelled_by(w_caption.id);
             ui.label("×");
-            fields.insert(
-                "height",
-                text_field(ui, &mut q.scale_h, 65., l.text("高度", "Height")),
-            );
+            let h_label = tr(l, "edit.scale_height");
+            let h_caption = ui.label(h_label);
+            let h_field = text_field(ui, &mut q.scale_h, 65., h_label).labelled_by(h_caption.id);
+            let scale_hint = ui.small(tr(l, "edit.scale_hint"));
+            for field in [&w_field, &h_field] {
+                ui.ctx().accesskit_node_builder(field.id, |node| {
+                    node.push_described_by(super::ak_id(scale_hint.id));
+                });
+            }
+            fields.insert("width", w_field);
+            fields.insert("height", h_field);
             if !q.scale_w.is_empty() && !q.scale_h.is_empty() {
-                ui.radio_value(
+                ui.focus_radio_value(
                     &mut q.crop_to_fill,
                     false,
                     l.text("等比补边", "Fit and pad"),
                 );
-                ui.radio_value(&mut q.crop_to_fill, true, l.text("居中裁切", "Center crop"));
+                ui.focus_radio_value(&mut q.crop_to_fill, true, l.text("居中裁切", "Center crop"));
             }
         });
         if origin.is_some() && (!q.scale_w.is_empty() || !q.scale_h.is_empty()) {
@@ -192,11 +214,11 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
     }
     fields.insert(
         "speed",
-        ui.add(egui::Slider::new(&mut q.speed, 0.25..=4.).text(tr(l, "edit.speed"))),
+        ui.focus_slider(&mut q.speed, 0.25..=4., tr(l, "edit.speed")),
     );
     fields.insert(
         "volume",
-        ui.add(egui::Slider::new(&mut q.volume, 0.0..=3.).text(tr(l, "edit.volume"))),
+        ui.focus_slider(&mut q.volume, 0.0..=3., tr(l, "edit.volume")),
     );
     if video {
         fields.insert(
@@ -209,7 +231,7 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
                 Picker::Open,
             ),
         );
-        ui.checkbox(&mut q.burn_sub, tr(l, "edit.burn_sub"));
+        ui.focus_checkbox(&mut q.burn_sub, tr(l, "edit.burn_sub"));
         fields.insert(
             "watermark",
             path_picker_row(
@@ -223,10 +245,13 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
     }
     TrackPicker {
         input: &input,
-        probe: &mut q.stream_probe,
+        probe: &mut q.source_info,
         selection: &mut q.streams,
+        saved_tracks: &mut q.saved_tracks,
         output: &spec,
         strip_audio: &mut q.strip_audio,
+        speed: Some(q.speed),
+        default_collapsed: true,
     }
     .show(ui, l, worker);
     let checked = q.validate(video, l);
@@ -238,7 +263,10 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
         let ts = q.thumb_timestamp.trim().parse::<f64>().ok().filter(|v| {
             v.is_finite() && *v >= 0. && matches!(&q.source_info, StreamProbe::Ready(i) if i.duration_secs.is_none_or(|s| *v < s))
         });
-        let extract = ui.add_enabled(ts.is_some() && !busy, egui::Button::new(tr(l, "edit.extract_thumb")));
+        let extract = ui.focus_add_enabled(
+            ts.is_some() && !busy,
+            egui::Button::new(tr(l, "edit.extract_thumb")),
+        );
         if extract.clicked() {
             let path = rfd::FileDialog::new().add_filter("PNG", &["png"]).save_file();
             thumb = path.zip(ts);
@@ -248,7 +276,7 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
     let crop = q.crop_to_fill;
     let saved = q.saved_tracks.clone();
     if let Some((path, ts)) = thumb {
-        state.export(worker, input, path, Export::Thumbnail(ts));
+        state.request_export(worker, input, path, Export::Thumbnail(ts));
         return;
     }
     if let Ok((_, Some(duration))) = &checked {
@@ -295,6 +323,7 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
     });
     if let Some((key, msg)) = issue {
         if !matches!(state.quick_edit.source_info, StreamProbe::Loading(_)) {
+            let err_resp = ui.colored_label(p.status_danger, msg);
             if let Some(r) = fields.get(key) {
                 ui.painter().rect_stroke(
                     r.rect.expand(1.),
@@ -302,20 +331,23 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
                     egui::Stroke::new(1.0_f32, p.status_danger),
                     egui::StrokeKind::Outside,
                 );
+                ui.ctx().accesskit_node_builder(r.id, |node| {
+                    node.set_error_message(super::ak_id(err_resp.id));
+                    node.push_described_by(super::ak_id(err_resp.id));
+                });
             }
-            ui.colored_label(p.status_danger, msg);
         }
     }
     super::destination(ui, state, &state.quick_edit.output_path);
     let apply = origin.is_some()
         && ui
-            .add_enabled(
+            .focus_add_enabled(
                 can_apply,
                 egui::Button::new(l.text("应用到原任务", "Apply to original task")),
             )
             .clicked();
     let copy = ui
-        .add_enabled(
+        .focus_add_enabled(
             state.queue.run.is_none() && !state.exporting.contains_key(&AppView::QuickEdit),
             accent_button(l.text("导出副本", "Export a copy"), p),
         )
@@ -336,12 +368,10 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
         row.edit = edit;
         row.crop_to_fill = crop;
         row.saved_tracks = saved;
-        // In-flight requests belong to the editor alone. Copying their IDs
-        // would leave the second receiver waiting forever after the reply.
-        row.stream_probe = match &state.quick_edit.stream_probe {
-            StreamProbe::Loading(_) => state.quick_edit.source_info.clone(),
-            probe => probe.clone(),
-        };
+        // Preserve any already-probed queue streams unless Quick Edit has fresh Ready probe data.
+        if matches!(&state.quick_edit.source_info, StreamProbe::Ready(_)) {
+            row.stream_probe = state.quick_edit.source_info.clone();
+        }
         row.state = mc_core::TaskState::Idle;
         row.percent = 0.;
         row.error = None;

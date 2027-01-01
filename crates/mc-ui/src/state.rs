@@ -2,14 +2,16 @@
 
 use crate::i18n::Lang;
 use crate::theme::ThemeMode;
-use crate::worker::Published;
+use crate::worker::{Export, Published};
 use mc_core::{
     AudioCodec, CollisionPolicy, ConversionTask, CropSpec, EditSpec, HwAccelKind, MediaInfo,
     OutputSpec, PostQueueAction, RotateMode, ScaleSpec, StreamSelection, SubtitleSpec, TaskSource,
     TaskState, TrimSpec, VideoCodec, WatermarkSpec,
 };
 use mc_ffmpeg::HardwareCaps;
-use mc_media_tools::{GifOptions, MediaTags, OutputImageFormat, WaveformOptions};
+use mc_media_tools::{
+    GifOptions, ImageConvertOptions, MediaTags, OutputImageFormat, WaveformOptions,
+};
 use mc_presets::{Preset, PresetCatalog, PresetCategory};
 use mc_update::{StoragePaths, TransactionalFileSaver};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -248,9 +250,24 @@ impl CompressState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct MergeItem {
+    pub id: Uuid,
+    pub path: PathBuf,
+}
+
+impl From<PathBuf> for MergeItem {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            path,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MergeState {
-    pub inputs: Vec<PathBuf>,
+    pub inputs: Vec<MergeItem>,
     pub output_path: String,
 }
 
@@ -277,7 +294,6 @@ pub struct QuickEditState {
     pub watermark_path: String,
     pub thumb_timestamp: String,
     pub streams: StreamSelection,
-    pub stream_probe: StreamProbe,
 }
 
 impl Default for QuickEditState {
@@ -304,7 +320,6 @@ impl Default for QuickEditState {
             watermark_path: String::new(),
             thumb_timestamp: "1.0".into(),
             streams: StreamSelection::default(),
-            stream_probe: StreamProbe::Idle,
         }
     }
 }
@@ -655,6 +670,7 @@ impl From<PathBuf> for ImageItem {
 #[derive(Debug, Clone)]
 pub struct ImageToolState {
     pub inputs: Vec<ImageItem>,
+    pub undo_clear: Option<(Vec<ImageItem>, bool)>,
     pub failed_only: bool,
     pub busy: bool,
     pub error: Option<String>,
@@ -694,6 +710,7 @@ impl Default for ImageToolState {
             .into_owned();
         Self {
             inputs: Vec::new(),
+            undo_clear: None,
             failed_only: false,
             busy: false,
             error: None,
@@ -725,6 +742,7 @@ pub struct MetadataState {
     pub request: Option<Uuid>,
     pub source: Option<PathBuf>,
     pub draft: Option<(PathBuf, MediaTags)>,
+    pub undo_discard: Option<(PathBuf, MediaTags)>,
     pub error: Option<String>,
     pub input_path: String,
     pub output_path: String,
@@ -826,6 +844,7 @@ pub struct SettingsState {
     pub plugin_statuses: Vec<mc_plugins::PluginStatus>,
     pub plugin_request: Option<Uuid>,
     pub plugin_remove_request: Option<Uuid>,
+    pub plugin_remove_error: Option<String>,
     pub shell_menu_registered: bool,
     pub shell_menu_request: Option<Uuid>,
     pub shell_menu_mutate_request: Option<Uuid>,
@@ -904,6 +923,7 @@ impl Default for SettingsState {
             plugin_statuses: Vec::new(),
             plugin_request: None,
             plugin_remove_request: None,
+            plugin_remove_error: None,
             shell_menu_registered: false,
             shell_menu_request: None,
             shell_menu_mutate_request: None,
@@ -976,11 +996,63 @@ impl QueueUi {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusTarget {
+    MainContent(AppView),
+    ConvertAddFiles,
+    ConvertBatchPreset,
+    ConvertClearAll,
+    ConvertTaskRemove(Uuid),
+    ConvertUndoRemove,
+    MergeAddFiles,
+    MergeRemove(Uuid),
+    MergeMoveUp(Uuid),
+    MergeMoveDown(Uuid),
+    ImagesAddFiles,
+    ImagesUndoClear,
+    ImagesRemove(Uuid),
+    MetadataReadTags,
+    MetadataInput,
+    MetadataUndoDiscard,
+    SettingsPluginInstall(String),
+    SettingsOpenPluginsDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingFocus {
+    pub target: FocusTarget,
+    pub fallback: Option<FocusTarget>,
+    pub offered: bool,
+}
+
+pub enum PendingConfirm {
+    RemovePlugin {
+        id: String,
+        display_name: String,
+        plugins_dir: PathBuf,
+    },
+    OverwriteExport {
+        view: AppView,
+        input: PathBuf,
+        output: PathBuf,
+        kind: Export,
+    },
+    OverwriteImages {
+        inputs: Vec<(Uuid, PathBuf)>,
+        protected: Vec<PathBuf>,
+        output_dir: PathBuf,
+        opts: ImageConvertOptions,
+        conflicts: Vec<PathBuf>,
+    },
+}
+
 pub struct AppState {
     pub queue: QueueUi,
     pub exporting: HashMap<AppView, Uuid>,
     pub exported: HashMap<AppView, Published>,
     pub view: AppView,
+    pub pending_focus: Option<PendingFocus>,
+    pub pending_confirm: Option<PendingConfirm>,
     pub catalog: PresetCatalog,
     pub selected_preset_id: String,
     pub preset_filter: Option<PresetCategory>,
@@ -1007,6 +1079,8 @@ impl Default for AppState {
             .unwrap_or_else(|| "mp4-h264-1080p".into());
         Self {
             view: AppView::Convert,
+            pending_focus: None,
+            pending_confirm: None,
             queue: QueueUi::default(),
             exporting: Default::default(),
             exported: Default::default(),
@@ -1031,10 +1105,27 @@ impl Default for AppState {
 impl AppState {
     pub fn navigate(&mut self, view: AppView) {
         self.status_message.clear();
+        self.pending_focus = None;
         if view == AppView::Settings && self.view != AppView::Settings {
             self.settings.needs_settings_refresh = true;
         }
         self.view = view;
+    }
+
+    pub fn request_focus(&mut self, target: FocusTarget) {
+        self.pending_focus = Some(PendingFocus {
+            target,
+            fallback: None,
+            offered: false,
+        });
+    }
+
+    pub fn request_focus_with_fallback(&mut self, target: FocusTarget, fallback: FocusTarget) {
+        self.pending_focus = Some(PendingFocus {
+            target,
+            fallback: Some(fallback),
+            offered: false,
+        });
     }
 
     pub fn show_queue_task(&mut self, id: Uuid) {
@@ -1185,8 +1276,7 @@ impl AppState {
         }
         // A user can replace the input, close a picker or remove a task while
         // ffprobe is running. Only the original, still-open picker may update.
-        let probes = std::iter::once(&mut self.quick_edit.stream_probe)
-            .chain(std::iter::once(&mut self.quick_edit.source_info))
+        let probes = std::iter::once(&mut self.quick_edit.source_info)
             .chain(self.tasks.iter_mut().map(|t| &mut t.stream_probe));
         for probe in probes {
             if matches!(probe, StreamProbe::Loading(id) if *id == request) {
@@ -1209,7 +1299,6 @@ impl AppState {
             self.quick_edit.crop_to_fill = t.crop_to_fill;
             self.quick_edit.streams = t.edit.streams.clone();
             if let StreamProbe::Ready(info) = &t.stream_probe {
-                self.quick_edit.stream_probe = StreamProbe::Ready(info.clone());
                 self.quick_edit.source_info = StreamProbe::Ready(info.clone());
             }
             if let Some(first) = t.inputs.first() {
@@ -1414,11 +1503,11 @@ mod tests {
         let queue_id = Uuid::new_v4();
         let edit_id = Uuid::new_v4();
         state.tasks[0].stream_probe = StreamProbe::Loading(queue_id);
-        state.quick_edit.stream_probe = StreamProbe::Loading(edit_id);
+        state.quick_edit.source_info = StreamProbe::Loading(edit_id);
         state.quick_edit.streams.audio_indices = vec![1];
         state.quick_edit.change_source();
         state.finish_stream_probe(edit_id, Err("old file".into()));
-        assert!(matches!(state.quick_edit.stream_probe, StreamProbe::Idle));
+        assert!(matches!(state.quick_edit.source_info, StreamProbe::Idle));
         assert!(state.quick_edit.streams.is_empty());
         assert!(matches!(state.tasks[0].stream_probe, StreamProbe::Loading(id) if id == queue_id));
         state.finish_stream_probe(queue_id, Err("probe error".into()));

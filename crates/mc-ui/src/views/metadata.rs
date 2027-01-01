@@ -1,8 +1,10 @@
 //! Metadata read/edit view.
 
-use super::{accent_button, card_frame, path_picker_row};
+use super::{
+    accent_button, apply_pending_focus, card_frame, claim_main_focus, path_picker_row, FocusUiExt,
+};
 use crate::i18n::tr;
-use crate::state::AppState;
+use crate::state::{AppState, FocusTarget};
 use crate::theme::SemanticPalette;
 use crate::worker::{Export, WorkerBridge, WorkerCommand};
 use eframe::egui::{self, Ui};
@@ -21,37 +23,41 @@ pub(super) fn render(
     card_frame(palette, 14).show(ui, |ui| {
         let prior = state.metadata.input_path.clone();
         let busy = state.exporting.contains_key(&state.view);
-        ui.add_enabled_ui(!busy, |ui| {
-            let previous_output = state.metadata.output_path.clone();
-            path_picker_row(
-                ui,
-                lang,
-                tr(lang, "meta.input_file"),
-                &mut state.metadata.input_path,
-                super::Picker::Open,
-            );
-            if prior != state.metadata.input_path {
-                state.metadata.detach();
-                state.metadata.output_path.clear();
-                state.exported.remove(&state.view);
-            }
-            path_picker_row(
-                ui,
-                lang,
-                tr(lang, "meta.output_file"),
-                &mut state.metadata.output_path,
-                super::Picker::Save,
-            );
-            if previous_output != state.metadata.output_path {
-                state.exported.remove(&state.view);
-            }
-        });
+        let input_resp = ui
+            .add_enabled_ui(!busy, |ui| {
+                let previous_output = state.metadata.output_path.clone();
+                let input_field = path_picker_row(
+                    ui,
+                    lang,
+                    tr(lang, "meta.input_file"),
+                    &mut state.metadata.input_path,
+                    super::Picker::Open,
+                );
+                if prior != state.metadata.input_path {
+                    state.metadata.detach();
+                    state.metadata.output_path.clear();
+                    state.exported.remove(&state.view);
+                }
+                path_picker_row(
+                    ui,
+                    lang,
+                    tr(lang, "meta.output_file"),
+                    &mut state.metadata.output_path,
+                    super::Picker::Save,
+                );
+                if previous_output != state.metadata.output_path {
+                    state.exported.remove(&state.view);
+                }
+                input_field
+            })
+            .inner;
+        claim_main_focus(state, &input_resp);
+        apply_pending_focus(state, FocusTarget::MetadataInput, &input_resp);
         let input = PathBuf::from(state.metadata.input_path.trim());
         let readable = !input.as_os_str().is_empty() && !busy && state.metadata.request.is_none();
-        if ui
-            .add_enabled(readable, egui::Button::new(tr(lang, "meta.read")))
-            .clicked()
-        {
+        let read_btn = ui.focus_add_enabled(readable, egui::Button::new(tr(lang, "meta.read")));
+        apply_pending_focus(state, FocusTarget::MetadataReadTags, &read_btn);
+        if read_btn.clicked() {
             state.metadata.detach();
             state.exported.remove(&state.view);
             let request = uuid::Uuid::new_v4();
@@ -80,7 +86,7 @@ pub(super) fn render(
             ));
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(
+                    .focus_add_enabled(
                         readable && input.is_file(),
                         egui::Button::new(
                             lang.text("复制草稿标签到当前文件", "Copy draft tags to current file"),
@@ -93,10 +99,28 @@ pub(super) fn render(
                     state.metadata.error = None;
                     state.exported.remove(&state.view);
                 }
-                if ui.button(lang.text("舍弃草稿", "Discard draft")).clicked() {
-                    state.metadata.draft = None;
+                if ui
+                    .focus_button(lang.text("舍弃草稿", "Discard draft"))
+                    .clicked()
+                {
+                    state.metadata.undo_discard = state.metadata.draft.take();
+                    state.request_focus_with_fallback(
+                        FocusTarget::MetadataUndoDiscard,
+                        FocusTarget::MetadataReadTags,
+                    );
                 }
             });
+        } else if state.metadata.undo_discard.is_some() {
+            let undo_label = tr(lang, "action.undo_discard");
+            let undo = super::named(ui.button(undo_label), undo_label);
+            apply_pending_focus(state, FocusTarget::MetadataUndoDiscard, &undo);
+            if undo.clicked() {
+                state.metadata.draft = state.metadata.undo_discard.take();
+                state.request_focus_with_fallback(
+                    FocusTarget::MetadataReadTags,
+                    FocusTarget::MetadataInput,
+                );
+            }
         }
         let valid = readable && state.metadata.source.as_ref() == Some(&input);
         if valid {
@@ -157,14 +181,24 @@ pub(super) fn render(
                 });
         });
         super::destination(ui, state, &state.metadata.output_path);
-        if ui
-            .add_enabled(
-                valid && !state.metadata.output_path.trim().is_empty(),
-                accent_button(tr(lang, "meta.write"), palette),
-            )
-            .clicked()
-        {
-            state.export(
+        let output_empty = state.metadata.output_path.trim().is_empty();
+        let write_clicked = ui
+            .horizontal_wrapped(|ui| {
+                let write_resp = ui.focus_add_enabled(
+                    valid && !output_empty,
+                    accent_button(tr(lang, "meta.write"), palette),
+                );
+                if valid && output_empty {
+                    let hint = ui.small(tr(lang, "meta.output_required_hint"));
+                    ui.ctx().accesskit_node_builder(write_resp.id, |node| {
+                        node.push_described_by(super::ak_id(hint.id));
+                    });
+                }
+                write_resp.clicked()
+            })
+            .inner;
+        if write_clicked {
+            state.request_export(
                 worker,
                 input,
                 PathBuf::from(state.metadata.output_path.trim()),

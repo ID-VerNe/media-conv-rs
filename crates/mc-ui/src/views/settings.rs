@@ -1,8 +1,11 @@
 //! Application settings, live hardware/tools probe, and optional plugins panel.
 
-use super::{card_frame, open_folder_in_os};
+use super::{
+    accessible_combo, apply_pending_focus, card_frame, claim_main_focus, open_folder_in_os,
+    FocusUiExt,
+};
 use crate::i18n::{tr, Lang};
-use crate::state::AppState;
+use crate::state::{AppState, FocusTarget, PendingConfirm};
 use crate::theme::{SemanticPalette, ThemeMode};
 use crate::worker::{WorkerBridge, WorkerCommand};
 use eframe::egui::{self, RichText, Ui};
@@ -31,12 +34,13 @@ pub(super) fn render(
             .show(ui, |ui| {
                 ui.label(tr(lang, "settings.theme"));
                 ui.horizontal(|ui| {
-                    ui.radio_value(
+                    let dark = ui.focus_radio_value(
                         &mut state.settings.theme,
                         ThemeMode::Dark,
                         tr(lang, "settings.theme_dark"),
                     );
-                    ui.radio_value(
+                    claim_main_focus(state, &dark);
+                    ui.focus_radio_value(
                         &mut state.settings.theme,
                         ThemeMode::Light,
                         tr(lang, "settings.theme_light"),
@@ -46,12 +50,12 @@ pub(super) fn render(
 
                 ui.label(tr(lang, "settings.language"));
                 ui.horizontal(|ui| {
-                    ui.radio_value(
+                    ui.focus_radio_value(
                         &mut state.settings.lang,
                         Lang::ZhCn,
                         Lang::ZhCn.display_name(),
                     );
-                    ui.radio_value(
+                    ui.focus_radio_value(
                         &mut state.settings.lang,
                         Lang::EnUs,
                         Lang::EnUs.display_name(),
@@ -70,7 +74,8 @@ pub(super) fn render(
                 );
                 ui.end_row();
 
-                ui.label(tr(lang, "settings.hw_accel"));
+                let hw_label = tr(lang, "settings.hw_accel");
+                let hw_caption = ui.label(hw_label);
                 let hw_name = |hw| match hw {
                     HwAccelKind::Auto => lang.text("自动", "Auto"),
                     HwAccelKind::Nvenc => "NVENC",
@@ -78,9 +83,14 @@ pub(super) fn render(
                     HwAccelKind::Amf => "AMF",
                     HwAccelKind::Software => lang.text("软件编码", "Software"),
                 };
-                let hw = egui::ComboBox::from_id_salt("hw_accel_combo")
-                    .selected_text(hw_name(state.settings.hw_accel))
-                    .show_ui(ui, |ui| {
+                accessible_combo(
+                    ui,
+                    "hw_accel_combo",
+                    hw_label,
+                    hw_name(state.settings.hw_accel),
+                    None,
+                    Some(hw_caption.id),
+                    |ui| {
                         for hw in [
                             HwAccelKind::Auto,
                             HwAccelKind::Nvenc,
@@ -90,23 +100,25 @@ pub(super) fn render(
                         ] {
                             ui.selectable_value(&mut state.settings.hw_accel, hw, hw_name(hw));
                         }
-                    });
-                super::named_combo(
-                    hw.response,
-                    tr(lang, "settings.hw_accel"),
-                    hw_name(state.settings.hw_accel),
+                    },
                 );
                 ui.end_row();
 
-                ui.label(tr(lang, "settings.collision"));
+                let col_label = tr(lang, "settings.collision");
+                let col_caption = ui.label(col_label);
                 let policy = |p| match p {
                     CollisionPolicy::AutoRename => tr(lang, "settings.collision_rename"),
                     CollisionPolicy::Overwrite => tr(lang, "settings.collision_overwrite"),
                     CollisionPolicy::Skip => tr(lang, "settings.collision_skip"),
                 };
-                let collision = egui::ComboBox::from_id_salt("collision_combo")
-                    .selected_text(policy(state.settings.collision_policy))
-                    .show_ui(ui, |ui| {
+                accessible_combo(
+                    ui,
+                    "collision_combo",
+                    col_label,
+                    policy(state.settings.collision_policy),
+                    None,
+                    Some(col_caption.id),
+                    |ui| {
                         for p in [
                             CollisionPolicy::AutoRename,
                             CollisionPolicy::Overwrite,
@@ -114,23 +126,25 @@ pub(super) fn render(
                         ] {
                             ui.selectable_value(&mut state.settings.collision_policy, p, policy(p));
                         }
-                    });
-                super::named_combo(
-                    collision.response,
-                    tr(lang, "settings.collision"),
-                    policy(state.settings.collision_policy),
+                    },
                 );
                 ui.end_row();
 
-                ui.label(tr(lang, "settings.post_action"));
+                let post_label = tr(lang, "settings.post_action");
+                let post_caption = ui.label(post_label);
                 let action = |a| match a {
                     PostQueueAction::None => tr(lang, "settings.post_none"),
                     PostQueueAction::OpenOutputFolder => tr(lang, "settings.post_open"),
                     PostQueueAction::Shutdown => tr(lang, "settings.post_shutdown"),
                 };
-                let post = egui::ComboBox::from_id_salt("post_action_combo")
-                    .selected_text(action(state.settings.post_action))
-                    .show_ui(ui, |ui| {
+                accessible_combo(
+                    ui,
+                    "post_action_combo",
+                    post_label,
+                    action(state.settings.post_action),
+                    None,
+                    Some(post_caption.id),
+                    |ui| {
                         for a in [
                             PostQueueAction::None,
                             PostQueueAction::OpenOutputFolder,
@@ -140,11 +154,7 @@ pub(super) fn render(
                                 ui.selectable_value(&mut state.settings.post_action, a, action(a));
                             });
                         }
-                    });
-                super::named_combo(
-                    post.response,
-                    tr(lang, "settings.post_action"),
-                    action(state.settings.post_action),
+                    },
                 );
                 ui.end_row();
 
@@ -201,7 +211,7 @@ pub(super) fn render(
 
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        if ui.button(tr(lang, "action.save_settings")).clicked() {
+        if ui.focus_button(tr(lang, "action.save_settings")).clicked() {
             match state.save_config() {
                 Ok(p) => {
                     state.settings.saved = state.settings.config();
@@ -240,7 +250,7 @@ pub(super) fn render(
                 mc_update::current_version()
             ));
             if ui
-                .add_enabled(
+                .focus_add_enabled(
                     !state.settings.checking_update,
                     egui::Button::new(tr(lang, "action.check_updates")),
                 )
@@ -345,7 +355,7 @@ pub(super) fn render(
     });
 
     ui.add_space(10.0);
-    let mut remove_plugin_id: Option<String> = None;
+    let mut confirm_remove_plugin: Option<(String, String)> = None;
     card_frame(palette, 12).show(ui, |ui| {
         let plugins_dir = state.settings.plugins_dir.clone();
         ui.horizontal(|ui| {
@@ -357,14 +367,13 @@ pub(super) fn render(
                 })
                 .strong(),
             );
-            if ui
-                .button(if lang == Lang::ZhCn {
-                    "打开插件目录"
-                } else {
-                    "Open Plugins Dir"
-                })
-                .clicked()
-            {
+            let open_dir_btn = ui.focus_button(if lang == Lang::ZhCn {
+                "打开插件目录"
+            } else {
+                "Open Plugins Dir"
+            });
+            apply_pending_focus(state, FocusTarget::SettingsOpenPluginsDir, &open_dir_btn);
+            if open_dir_btn.clicked() {
                 let _ = std::fs::create_dir_all(&plugins_dir);
                 open_folder_in_os(&plugins_dir);
             }
@@ -374,8 +383,13 @@ pub(super) fn render(
                 .size(11.0)
                 .color(palette.text_muted),
         );
+        if let Some(err) = &state.settings.plugin_remove_error {
+            ui.colored_label(palette.status_danger, err);
+        }
         ui.add_space(4.0);
         let removing = state.settings.plugin_remove_request.is_some();
+        let custom_paths = state.settings.plugin_custom_paths();
+        let pending_focus = &mut state.pending_focus;
         for st in &state.settings.plugin_statuses {
             let (badge, color) = match st.source {
                 mc_plugins::PluginSource::CustomPath => {
@@ -392,65 +406,79 @@ pub(super) fn render(
                     (lang.text("缺失", "Missing"), palette.status_warning)
                 }
             };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(badge).color(color).strong());
-                ui.label(&st.spec.display_name);
-                if let Some(p) = &st.resolved_path {
-                    ui.label(
-                        RichText::new(p.to_string_lossy())
+            ui.push_id(&st.spec.id, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(badge).color(color).strong());
+                    ui.label(&st.spec.display_name);
+                    if let Some(p) = &st.resolved_path {
+                        ui.label(
+                            RichText::new(p.to_string_lossy())
+                                .size(11.0)
+                                .color(palette.text_muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(lang.text(
+                                &st.spec.fallback_note,
+                                if matches!(
+                                    st.spec.id.as_str(),
+                                    "gifski" | "audiowaveform" | "atomicparsley"
+                                ) {
+                                    "Uses FFmpeg when unavailable"
+                                } else {
+                                    "Install to enable this optional feature"
+                                },
+                            ))
                             .size(11.0)
                             .color(palette.text_muted),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(lang.text(
-                            &st.spec.fallback_note,
-                            if matches!(
-                                st.spec.id.as_str(),
-                                "gifski" | "audiowaveform" | "atomicparsley"
-                            ) {
-                                "Uses FFmpeg when unavailable"
-                            } else {
-                                "Install to enable this optional feature"
-                            },
-                        ))
-                        .size(11.0)
-                        .color(palette.text_muted),
-                    );
-                }
-                if st.source == mc_plugins::PluginSource::Missing {
-                    let label = tr(lang, "settings.plugin_install_local");
-                    let browse = super::named(
-                        ui.button(label),
-                        format!("{label} {}", st.spec.display_name),
-                    );
-                    if browse.clicked() {
-                        if let Some(file) = rfd::FileDialog::new().pick_file() {
-                            worker.send(WorkerCommand::InstallPluginLocal {
-                                id: st.spec.id.clone(),
-                                source_path: file,
-                                custom_paths: state.settings.plugin_custom_paths(),
-                            });
+                        );
+                    }
+                    if st.source == mc_plugins::PluginSource::Missing {
+                        let label = tr(lang, "settings.plugin_install_local");
+                        let browse = super::named(
+                            ui.button(label),
+                            format!("{label} {}", st.spec.display_name),
+                        );
+                        if pending_focus.as_ref().is_some_and(|pf| {
+                            pf.target == FocusTarget::SettingsPluginInstall(st.spec.id.clone())
+                        }) {
+                            browse.request_focus();
+                            browse.scroll_to_me(None);
+                            *pending_focus = None;
                         }
-                        browse.request_focus();
+                        if browse.clicked() {
+                            if let Some(file) = rfd::FileDialog::new().pick_file() {
+                                worker.send(WorkerCommand::InstallPluginLocal {
+                                    id: st.spec.id.clone(),
+                                    source_path: file,
+                                    custom_paths: custom_paths.clone(),
+                                });
+                            }
+                            browse.request_focus();
+                        }
                     }
-                }
-                if st.source == mc_plugins::PluginSource::PluginDataDir {
-                    let label = lang.text("卸载", "Remove");
-                    if super::named(
-                        ui.add_enabled(!removing, egui::Button::new(label)),
-                        format!("{label} {}", st.spec.display_name),
-                    )
-                    .clicked()
-                    {
-                        remove_plugin_id = Some(st.spec.id.clone());
+                    if st.source == mc_plugins::PluginSource::PluginDataDir {
+                        let label = lang.text("卸载", "Remove");
+                        if super::named(
+                            ui.add_enabled(!removing, egui::Button::new(label)),
+                            format!("{label} {}", st.spec.display_name),
+                        )
+                        .clicked()
+                        {
+                            confirm_remove_plugin =
+                                Some((st.spec.id.clone(), st.spec.display_name.clone()));
+                        }
                     }
-                }
+                });
             });
         }
     });
-    if let Some(id) = remove_plugin_id {
-        state.remove_plugin(worker, id);
+    if let Some((id, display_name)) = confirm_remove_plugin {
+        state.pending_confirm = Some(PendingConfirm::RemovePlugin {
+            id,
+            display_name,
+            plugins_dir: state.settings.plugins_dir.clone(),
+        });
     }
 
     ui.add_space(10.0);
@@ -489,7 +517,7 @@ pub(super) fn render(
         let mutating = state.settings.shell_menu_mutate_request.is_some();
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(
+                .focus_add_enabled(
                     !mutating,
                     egui::Button::new(if lang == Lang::ZhCn {
                         "注册右键菜单"
@@ -502,7 +530,7 @@ pub(super) fn render(
                 register_menu = true;
             }
             if ui
-                .add_enabled(
+                .focus_add_enabled(
                     !mutating,
                     egui::Button::new(if lang == Lang::ZhCn {
                         "卸载右键菜单"

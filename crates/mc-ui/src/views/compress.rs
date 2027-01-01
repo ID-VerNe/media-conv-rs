@@ -1,6 +1,6 @@
 //! Video compression view (CRF / target bitrate / target size MB).
 
-use super::{accent_button, card_frame, path_picker_row};
+use super::{accent_button, card_frame, claim_main_focus, path_picker_row, FocusUiExt};
 use crate::i18n::tr;
 use crate::state::{AppState, CompressMode, StreamProbe};
 use crate::theme::SemanticPalette;
@@ -21,13 +21,14 @@ pub(super) fn render(
 
     card_frame(palette, 14).show(ui, |ui| {
         let previous = state.compress.input_path.clone();
-        path_picker_row(
+        let input_resp = path_picker_row(
             ui,
             lang,
             tr(lang, "compress.input_file"),
             &mut state.compress.input_path,
             super::Picker::Open,
         );
+        claim_main_focus(state, &input_resp);
         if previous != state.compress.input_path {
             state.queue.last_single.remove(&state.view);
             state.compress.probe = StreamProbe::Idle;
@@ -86,7 +87,7 @@ pub(super) fn render(
                     ),
                     label,
                 );
-                if ui.button(tr(lang, "action.refresh_probe")).clicked() {
+                if ui.focus_button(tr(lang, "action.refresh_probe")).clicked() {
                     state.compress.probe = StreamProbe::Idle;
                     state.compress.duration_secs = 0.;
                 }
@@ -96,17 +97,17 @@ pub(super) fn render(
 
         ui.horizontal_wrapped(|ui| {
             ui.label(tr(lang, "compress.mode"));
-            ui.radio_value(
+            ui.focus_radio_value(
                 &mut state.compress.mode,
                 CompressMode::Crf,
                 tr(lang, "compress.mode_crf"),
             );
-            ui.radio_value(
+            ui.focus_radio_value(
                 &mut state.compress.mode,
                 CompressMode::TargetBitrate,
                 tr(lang, "compress.mode_bitrate"),
             );
-            ui.radio_value(
+            ui.focus_radio_value(
                 &mut state.compress.mode,
                 CompressMode::TargetSizeMb,
                 tr(lang, "compress.mode_size"),
@@ -116,10 +117,7 @@ pub(super) fn render(
 
         match state.compress.mode {
             CompressMode::Crf => {
-                ui.add(
-                    egui::Slider::new(&mut state.compress.crf, 14..=40)
-                        .text(tr(lang, "compress.crf")),
-                );
+                ui.focus_slider(&mut state.compress.crf, 14..=40, tr(lang, "compress.crf"));
             }
             CompressMode::TargetBitrate => {
                 super::named(
@@ -171,7 +169,7 @@ pub(super) fn render(
                 "Size depends on the content. CRF uses one pass.",
             ));
         }
-        ui.add_enabled(
+        ui.focus_add_enabled(
             !crf,
             egui::Checkbox::new(&mut state.compress.two_pass, tr(lang, "compress.two_pass")),
         );
@@ -215,7 +213,7 @@ pub(super) fn render(
 
         ui.add_space(10.0);
         if ui
-            .add_enabled(
+            .focus_add_enabled(
                 ready && state.queue.run.is_none() && !state.compress.output_path.trim().is_empty(),
                 accent_button(tr(lang, "action.run"), palette),
             )
