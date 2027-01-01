@@ -1,7 +1,7 @@
 //! Fixed batch controls above an independently scrollable, searchable queue.
 use super::{
     accent_button, card_frame, diagnostic, named, open_folder_in_os, policy_label,
-    preview_output_paths, reveal_file_in_os, skipped, status_badge, tracks::TrackPicker,
+    preview_output_paths, reveal_file_in_os, skipped, task_status_badge, tracks::TrackPicker,
 };
 use crate::{
     i18n::tr,
@@ -503,7 +503,7 @@ pub(super) fn render(
                             ))
                             .wrap(),
                         );
-                        let (badge, color) = status_badge(l, t.state, p);
+                        let (badge, color) = task_status_badge(l, t, p);
                         ui.horizontal_wrapped(|ui| {
                             ui.colored_label(color, badge);
                             if t.can_edit() {

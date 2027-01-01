@@ -8,7 +8,8 @@ use mc_core::{
     PostQueueAction, ProgressUpdate, TaskState,
 };
 use mc_ffmpeg::{
-    probe_task_input, run_ffmpeg_cancellable, run_two_pass_cancellable, FfmpegError, HardwareCaps,
+    probe_task_input, run_ffmpeg_cancellable_with_info, run_two_pass_cancellable, FfmpegError,
+    HardwareCaps,
 };
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{broadcast, watch, Mutex, Notify, Semaphore};
@@ -173,6 +174,19 @@ impl BatchScheduler {
         t.state = TaskState::Waiting;
         self.emit(t);
         true
+    }
+    pub async fn retry_failed_all(&self) -> usize {
+        let mut tasks = self.tasks.lock().await;
+        let mut count = 0;
+        for t in tasks.iter_mut() {
+            if t.state == TaskState::Failed {
+                t.last_error = None;
+                t.state = TaskState::Waiting;
+                self.emit(t);
+                count += 1;
+            }
+        }
+        count
     }
     pub async fn stats(&self) -> BatchStats {
         let tasks = self.tasks.lock().await;
@@ -513,18 +527,28 @@ impl BatchScheduler {
         rx: &watch::Receiver<bool>,
     ) -> Result<(), FfmpegError> {
         let cfg = &self.config;
-        let merge = if task.is_merge() {
-            Some(mc_ffmpeg::inspect_merge(&cfg.ffprobe_bin, task, rx.clone()).await?)
+        let (merge, media_info) = if task.is_merge() {
+            let check = mc_ffmpeg::inspect_merge(&cfg.ffprobe_bin, task, rx.clone()).await?;
+            let first_info = task.inputs.first().map(|p| check.first_clip_media_info(p));
+            (Some(check), first_info)
         } else {
             let mut cancel = rx.clone();
             if *cancel.borrow() {
                 return Err(FfmpegError::Cancelled);
             }
-            tokio::select! {
-                _=cancel.changed()=>return Err(FfmpegError::Cancelled),
-                result=probe_task_input(&cfg.ffprobe_bin,task)=>{result?;}
-            }
-            None
+            let probe_fut = probe_task_input(&cfg.ffprobe_bin, task);
+            tokio::pin!(probe_fut);
+            let info = loop {
+                tokio::select! {
+                    changed = cancel.changed() => {
+                        if changed.is_ok() && *cancel.borrow() {
+                            return Err(FfmpegError::Cancelled);
+                        }
+                    }
+                    result = &mut probe_fut => break result?,
+                }
+            };
+            (None, info)
         };
         let progress = |mut p: ProgressUpdate| {
             p.percent = p.percent.clamp(0., 99.);
@@ -548,14 +572,16 @@ impl BatchScheduler {
                 &self.caps,
                 bitrate,
                 rx.clone(),
+                timeout,
                 progress,
             )
             .await?;
-        } else if let Err(err) = run_ffmpeg_cancellable(
+        } else if let Err(err) = run_ffmpeg_cancellable_with_info(
             &cfg.ffmpeg_bin,
             task,
             &self.caps,
             false,
+            media_info.as_ref(),
             rx.clone(),
             timeout,
             progress,
@@ -574,11 +600,12 @@ impl BatchScheduler {
                 task_id: task.id,
                 reason: err.to_string(),
             });
-            run_ffmpeg_cancellable(
+            run_ffmpeg_cancellable_with_info(
                 &cfg.ffmpeg_bin,
                 task,
                 &self.caps,
                 true,
+                media_info.as_ref(),
                 rx.clone(),
                 timeout,
                 progress,
@@ -586,8 +613,9 @@ impl BatchScheduler {
             .await?;
         }
         if let Some(merge) = merge {
+            let _ = self.events.send(QueueEvent::Verifying { task_id: task.id });
             merge
-                .verify(&cfg.ffprobe_bin, &cfg.ffmpeg_bin, task, rx.clone())
+                .verify(&cfg.ffprobe_bin, &cfg.ffmpeg_bin, task, rx.clone(), timeout)
                 .await?;
         }
         Ok(())

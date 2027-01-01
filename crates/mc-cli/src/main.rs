@@ -95,7 +95,7 @@ fn print_usage() {
              [--year ...] [--genre ...] [--comment ...] [--track ...] [--strip-metadata]\n  \
            cover-extract <input> <output>\n  \
            cover-embed <input> <cover> <output>\n  \
-           batch <manifest.json> [--concurrency 2] [--state <state.json>] [--open-folder] [--overwrite|--skip]",
+           batch [<manifest.json>] [--concurrency 2] [--state <state.json>] [--resume] [--retry-failed] [--open-folder] [--overwrite|--skip]",
         mc_update::current_version()
     );
 }

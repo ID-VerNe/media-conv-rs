@@ -4,11 +4,20 @@ use crate::filters::{
     build_audio_filters, build_audio_filters_ext, build_video_filters, AudioFxOptions,
 };
 use crate::hw_caps::{select_hwaccel_decode, HardwareCaps};
-use crate::remux::can_lossless_remux;
+use crate::remux::can_lossless_remux_for_selection;
 use crate::streams::{build_stream_map_args, copy_embedded_subtitles};
 use mc_core::os::{ffmpeg_local_path_lossy, is_safe_ffmpeg_token};
 use mc_core::{AudioCodec, ConversionTask, HwAccelKind, MediaInfo, VideoCodec};
 use std::path::Path;
+
+/// Returns `true` when a multi-clip merge task is re-encoding (rather than
+/// pure stream-copy) and should use a normalized `concat` filtergraph instead
+/// of the strict concat demuxer.
+pub(crate) fn merge_uses_concat_filter(task: &ConversionTask) -> bool {
+    task.is_merge()
+        && !(task.output.video_codec == VideoCodec::Copy
+            && task.output.audio_codec == AudioCodec::Copy)
+}
 
 #[inline]
 fn push_kv(args: &mut Vec<String>, flag: &str, val: impl Into<String>) {
@@ -133,27 +142,40 @@ pub fn build_ffmpeg_args_with_options(
         push_kv(&mut args, "-hwaccel", hw);
     }
 
-    if let Some(trim) = &task.edit.trim {
-        if trim.start_secs > 0.0 {
-            push_kv(&mut args, "-ss", format!("{:.3}", trim.start_secs));
-        }
-        if let Some(end) = trim.end_secs.filter(|end| *end > trim.start_secs) {
-            push_kv(&mut args, "-t", format!("{:.3}", end - trim.start_secs));
+    let use_concat_filter = concat_list_path.is_none() && merge_uses_concat_filter(task);
+
+    if !use_concat_filter {
+        if let Some(trim) = &task.edit.trim {
+            if trim.start_secs > 0.0 {
+                push_kv(&mut args, "-ss", format!("{:.3}", trim.start_secs));
+            }
+            if let Some(end) = trim.end_secs.filter(|end| *end > trim.start_secs) {
+                push_kv(&mut args, "-t", format!("{:.3}", end - trim.start_secs));
+            }
         }
     }
 
-    if let Some(list_path) = concat_list_path {
+    let mut next_input_idx = if let Some(list_path) = concat_list_path {
         push_kv(&mut args, "-protocol_whitelist", "file");
         push_kv(&mut args, "-f", "concat");
         push_kv(&mut args, "-safe", "0");
         push_kv(&mut args, "-i", ffmpeg_local_path_lossy(list_path));
+        1usize
+    } else if use_concat_filter {
+        for input in &task.inputs {
+            push_kv(&mut args, "-protocol_whitelist", "file,pipe");
+            push_kv(&mut args, "-i", ffmpeg_local_path_lossy(input));
+        }
+        task.inputs.len()
     } else if let Some(first) = task.inputs.first() {
         push_kv(&mut args, "-protocol_whitelist", "file,pipe");
         push_kv(&mut args, "-i", ffmpeg_local_path_lossy(first));
-    }
+        1usize
+    } else {
+        0usize
+    };
 
     // Track extra inputs (watermark image, soft subtitle file).
-    let mut next_input_idx = 1usize;
     let watermark_input_idx = task.edit.watermark.as_ref().map(|wm| {
         push_kv(&mut args, "-protocol_whitelist", "file");
         push_kv(&mut args, "-i", ffmpeg_local_path_lossy(&wm.image_path));
@@ -175,7 +197,181 @@ pub fn build_ffmpeg_args_with_options(
     }
 
     // Remux decision for automatic bitstream filters when copying streams.
-    let remux = media_info.map(|info| can_lossless_remux(info, &task.output.container));
+    let remux = media_info.map(|info| {
+        can_lossless_remux_for_selection(
+            info,
+            &task.output.container,
+            &task.edit.streams,
+            task.edit.strip_audio,
+        )
+    });
+
+    let has_extra_af = audio_fx
+        .map(|fx| {
+            fx.volume_db.is_some()
+                || fx.fade_in_secs.is_some()
+                || fx.fade_out_secs.is_some()
+                || fx.loudnorm
+        })
+        .unwrap_or(false);
+    let audio_enabled = !task.edit.strip_audio && task.output.audio_codec != AudioCodec::None;
+    let af = if audio_enabled {
+        match audio_fx {
+            Some(fx) => build_audio_filters_ext(task, fx),
+            None => build_audio_filters(task),
+        }
+    } else {
+        Vec::new()
+    };
+
+    // Normalized concat filtergraph for transcode merges.
+    if use_concat_filter {
+        let has_video = effective_vcodec != VideoCodec::None;
+        let has_audio = audio_enabled;
+        let n = task.inputs.len();
+        let mut graph_parts = Vec::new();
+
+        let target_dims = match &task.edit.scale {
+            Some(s) if s.width.is_some() && s.height.is_some() => {
+                Some((s.width.unwrap(), s.height.unwrap()))
+            }
+            _ => media_info
+                .and_then(|m| m.primary_video())
+                .filter(|v| v.width > 0 && v.height > 0)
+                .map(|v| (v.width, v.height)),
+        };
+        let applied_scale_per_clip = target_dims.is_some() && task.edit.scale.is_some();
+
+        if has_video {
+            let pix = task
+                .output
+                .pixel_format
+                .as_deref()
+                .filter(|p| is_safe_ffmpeg_token(p))
+                .unwrap_or("yuv420p");
+            let mut v_norm = if let Some((w, h)) = target_dims {
+                format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+            } else {
+                "setsar=1".to_string()
+            };
+            if let Some(fps) = task.output.fps {
+                v_norm.push_str(&format!(",fps={fps}"));
+            }
+            v_norm.push_str(&format!(",format={pix},setpts=PTS-STARTPTS"));
+            for i in 0..n {
+                graph_parts.push(format!("[{i}:v:0]{v_norm}[v{i}]"));
+            }
+        }
+
+        if has_audio {
+            let sr = task.output.sample_rate_hz.unwrap_or(48_000);
+            let layout = if task.output.channels == Some(1) {
+                "mono"
+            } else {
+                "stereo"
+            };
+            for i in 0..n {
+                graph_parts.push(format!(
+                    "[{i}:a:0]aresample={sr}:async=1,aformat=channel_layouts={layout},asetpts=PTS-STARTPTS[a{i}]"
+                ));
+            }
+        }
+
+        let mut concat_inputs = String::new();
+        for i in 0..n {
+            if has_video {
+                concat_inputs.push_str(&format!("[v{i}]"));
+            }
+            if has_audio {
+                concat_inputs.push_str(&format!("[a{i}]"));
+            }
+        }
+        let v_flag = usize::from(has_video);
+        let a_flag = usize::from(has_audio);
+        let mut concat_outputs = String::new();
+        if has_video {
+            concat_outputs.push_str("[vcat]");
+        }
+        if has_audio {
+            concat_outputs.push_str("[acat]");
+        }
+        graph_parts.push(format!(
+            "{concat_inputs}concat=n={n}:v={v_flag}:a={a_flag}{concat_outputs}"
+        ));
+
+        let v_final = if has_video {
+            let mut post_task = task.clone();
+            if applied_scale_per_clip {
+                post_task.edit.scale = None;
+            }
+            let vf = build_video_filters(&post_task);
+            if let (Some(wm), Some(wm_idx)) = (&task.edit.watermark, watermark_input_idx) {
+                let base_label = if vf.is_empty() {
+                    "[vcat]".to_string()
+                } else {
+                    graph_parts.push(format!("[vcat]{}[vbase]", vf.join(",")));
+                    "[vbase]".to_string()
+                };
+                let wm_label = if wm.opacity < 0.999 {
+                    let op = wm.opacity.clamp(0.0, 1.0);
+                    graph_parts.push(format!(
+                        "[{wm_idx}:v]format=rgba,colorchannelmixer=aa={op:.2}[wm]"
+                    ));
+                    "[wm]".to_string()
+                } else {
+                    format!("[{wm_idx}:v]")
+                };
+                graph_parts.push(format!(
+                    "{base_label}{wm_label}overlay={}:{}:format=auto[vout]",
+                    wm.x, wm.y
+                ));
+                Some("[vout]")
+            } else if !vf.is_empty() {
+                graph_parts.push(format!("[vcat]{}[vout]", vf.join(",")));
+                Some("[vout]")
+            } else {
+                Some("[vcat]")
+            }
+        } else {
+            None
+        };
+
+        let a_final = if has_audio {
+            if !af.is_empty() {
+                graph_parts.push(format!("[acat]{}[aout]", af.join(",")));
+                Some("[aout]")
+            } else {
+                Some("[acat]")
+            }
+        } else {
+            None
+        };
+
+        push_kv(&mut args, "-filter_complex", graph_parts.join(";"));
+        if let Some(v_lbl) = v_final {
+            push_kv(&mut args, "-map", v_lbl);
+        }
+        if let Some(a_lbl) = a_final {
+            push_kv(&mut args, "-map", a_lbl);
+        }
+        if let Some(sub_idx) = soft_sub_input_idx {
+            push_kv(&mut args, "-map", format!("{sub_idx}:s?"));
+            let text_codec = match task.output.container.to_ascii_lowercase().as_str() {
+                "mp4" | "mov" | "m4v" => "mov_text",
+                "webm" => "webvtt",
+                _ => "srt",
+            };
+            push_kv(&mut args, "-c:s", text_codec);
+        }
+        if let Some(trim) = &task.edit.trim {
+            if trim.start_secs > 0.0 {
+                push_kv(&mut args, "-ss", format!("{:.3}", trim.start_secs));
+            }
+            if let Some(end) = trim.end_secs.filter(|end| *end > trim.start_secs) {
+                push_kv(&mut args, "-t", format!("{:.3}", end - trim.start_secs));
+            }
+        }
+    }
 
     // Video codec selection & filters
     let vf = build_video_filters(task);
@@ -187,35 +383,37 @@ pub fn build_ffmpeg_args_with_options(
             push_kv(&mut args, "-bsf:v", bsf.clone());
         }
     } else {
-        if let (Some(wm), Some(wm_idx)) = (&task.edit.watermark, watermark_input_idx) {
-            let mut graph_parts = Vec::new();
-            let source = task
-                .edit
-                .streams
-                .video_index
-                .map_or_else(|| "[0:v]".to_string(), |index| format!("[0:{index}]"));
-            let base_label = if vf.is_empty() {
-                source
-            } else {
-                graph_parts.push(format!("{source}{}[base]", vf.join(",")));
-                "[base]".to_string()
-            };
-            let wm_label = if wm.opacity < 0.999 {
-                let op = wm.opacity.clamp(0.0, 1.0);
+        if !use_concat_filter {
+            if let (Some(wm), Some(wm_idx)) = (&task.edit.watermark, watermark_input_idx) {
+                let mut graph_parts = Vec::new();
+                let source = task
+                    .edit
+                    .streams
+                    .video_index
+                    .map_or_else(|| "[0:v]".to_string(), |index| format!("[0:{index}]"));
+                let base_label = if vf.is_empty() {
+                    source
+                } else {
+                    graph_parts.push(format!("{source}{}[base]", vf.join(",")));
+                    "[base]".to_string()
+                };
+                let wm_label = if wm.opacity < 0.999 {
+                    let op = wm.opacity.clamp(0.0, 1.0);
+                    graph_parts.push(format!(
+                        "[{wm_idx}:v]format=rgba,colorchannelmixer=aa={op:.2}[wm]"
+                    ));
+                    "[wm]".to_string()
+                } else {
+                    format!("[{wm_idx}:v]")
+                };
                 graph_parts.push(format!(
-                    "[{wm_idx}:v]format=rgba,colorchannelmixer=aa={op:.2}[wm]"
+                    "{base_label}{wm_label}overlay={}:{}:format=auto[vout]",
+                    wm.x, wm.y
                 ));
-                "[wm]".to_string()
-            } else {
-                format!("[{wm_idx}:v]")
-            };
-            graph_parts.push(format!(
-                "{base_label}{wm_label}overlay={}:{}:format=auto[vout]",
-                wm.x, wm.y
-            ));
-            push_kv(&mut args, "-filter_complex", graph_parts.join(";"));
-        } else if !vf.is_empty() {
-            push_kv(&mut args, "-vf", vf.join(","));
+                push_kv(&mut args, "-filter_complex", graph_parts.join(";"));
+            } else if !vf.is_empty() {
+                push_kv(&mut args, "-vf", vf.join(","));
+            }
         }
 
         push_kv(&mut args, "-c:v", enc);
@@ -248,25 +446,19 @@ pub fn build_ffmpeg_args_with_options(
         }
     }
 
-    push_stream_maps(
-        &mut args,
-        task,
-        watermark_input_idx.is_some() && effective_vcodec != VideoCodec::None,
-        soft_sub_input_idx,
-    );
+    if !use_concat_filter {
+        push_stream_maps(
+            &mut args,
+            task,
+            watermark_input_idx.is_some() && effective_vcodec != VideoCodec::None,
+            soft_sub_input_idx,
+        );
+    }
 
     // Audio codec selection
-    if task.edit.strip_audio || task.output.audio_codec == AudioCodec::None {
+    if !audio_enabled {
         args.push("-an".to_string());
     } else {
-        let has_extra_af = audio_fx
-            .map(|fx| {
-                fx.volume_db.is_some()
-                    || fx.fade_in_secs.is_some()
-                    || fx.fade_out_secs.is_some()
-                    || fx.loudnorm
-            })
-            .unwrap_or(false);
         let effective_acodec = if task.output.audio_codec == AudioCodec::Copy
             && (task.edit.requires_audio_reencode() || has_extra_af)
         {
@@ -300,11 +492,7 @@ pub fn build_ffmpeg_args_with_options(
             if let Some(ch) = task.output.channels {
                 push_kv(&mut args, "-ac", ch.to_string());
             }
-            let af = match audio_fx {
-                Some(fx) => build_audio_filters_ext(task, fx),
-                None => build_audio_filters(task),
-            };
-            if !af.is_empty() {
+            if !use_concat_filter && !af.is_empty() {
                 push_kv(&mut args, "-af", af.join(","));
             }
         }
@@ -533,5 +721,79 @@ mod tests {
         assert!(stripped_args
             .windows(2)
             .any(|w| w == ["-map_metadata", "-1"]));
+    }
+
+    #[test]
+    fn transcode_merge_uses_normalized_concat_filtergraph() {
+        let mut task = ConversionTask::new(
+            PathBuf::from("clip1.mp4"),
+            PathBuf::from("merged.mp4"),
+            OutputSpec {
+                container: "mp4".into(),
+                video_codec: VideoCodec::H264,
+                audio_codec: AudioCodec::Aac,
+                crf: Some(23),
+                video_bitrate_kbps: None,
+                audio_bitrate_kbps: Some(128),
+                sample_rate_hz: Some(48_000),
+                channels: Some(2),
+                fps: None,
+                pixel_format: Some("yuv420p".into()),
+                faststart: true,
+                hw_accel: HwAccelKind::Software,
+                encoder_preset: Some("medium".into()),
+            },
+        );
+        task.inputs = vec![PathBuf::from("clip1.mp4"), PathBuf::from("clip2.mov")];
+
+        let info = mc_core::MediaInfo {
+            path: PathBuf::from("clip1.mp4"),
+            format_name: "mp4".into(),
+            duration_secs: Some(5.0),
+            size_bytes: None,
+            bitrate_kbps: None,
+            video_streams: vec![mc_core::VideoStreamInfo {
+                index: 0,
+                codec_name: "h264".into(),
+                width: 1920,
+                height: 1080,
+                fps: Some(30.0),
+                bitrate_kbps: None,
+                pix_fmt: Some("yuv420p".into()),
+            }],
+            audio_streams: vec![mc_core::AudioStreamInfo {
+                index: 1,
+                codec_name: "aac".into(),
+                sample_rate_hz: Some(48_000),
+                channels: Some(2),
+                channel_layout: None,
+                bitrate_kbps: Some(128),
+                language: None,
+            }],
+            subtitle_streams: vec![],
+        };
+
+        assert!(merge_uses_concat_filter(&task));
+        let args = build_ffmpeg_args_with_options(
+            &task,
+            &HardwareCaps::default(),
+            false,
+            None,
+            Some(&info),
+            None,
+        );
+        let inputs: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "-i")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(inputs, ["file:clip1.mp4", "file:clip2.mov"]);
+        let fc = args
+            .windows(2)
+            .find(|w| w[0] == "-filter_complex")
+            .map(|w| w[1].as_str())
+            .expect("expected -filter_complex for transcode merge");
+        assert!(fc.contains("concat=n=2:v=1:a=1"), "got {fc}");
+        assert!(fc.contains("scale=1920:1080"), "got {fc}");
     }
 }

@@ -107,6 +107,7 @@ impl AppState {
             standalone: Some(task.clone()),
             saved_tracks: None,
             crop_to_fill: task.crop_to_fill,
+            verifying: false,
         });
         self.queue.invalidate_all();
         self.start(worker, vec![task]);
@@ -128,6 +129,7 @@ impl AppState {
             t.percent = 0.;
             t.speed = None;
             t.eta_secs = None;
+            t.verifying = false;
         }
         self.queue.invalidate_all();
         worker.send(WorkerCommand::RunBatch {
@@ -168,6 +170,7 @@ impl AppState {
             }
             t.state = state;
             t.error = error;
+            t.verifying = false;
             if state == TaskState::Finished {
                 t.percent = 100.;
             }
@@ -205,9 +208,20 @@ impl AppState {
                         .iter_mut()
                         .find(|t| t.id == p.task_id && t.state == TaskState::Running)
                     {
+                        t.verifying = false;
                         t.percent = p.percent.min(99.);
                         t.speed = p.speed;
                         t.eta_secs = p.eta_secs;
+                    }
+                }
+                QueueEvent::Verifying { task_id } => {
+                    if let Some(t) = self
+                        .tasks
+                        .iter_mut()
+                        .find(|t| t.id == task_id && t.state == TaskState::Running)
+                    {
+                        t.verifying = true;
+                        self.queue.invalidate_all();
                     }
                 }
                 QueueEvent::RetryingSoftware { task_id, .. } => {
@@ -216,6 +230,7 @@ impl AppState {
                         .iter_mut()
                         .find(|t| t.id == task_id && t.state == TaskState::Running)
                     {
+                        t.verifying = false;
                         t.percent = 0.;
                         t.speed = None;
                         t.eta_secs = None;
