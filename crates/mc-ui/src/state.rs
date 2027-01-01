@@ -845,6 +845,7 @@ impl QuickEditState {
             || !self.subtitle_path.trim().is_empty()
             || self.burn_sub
             || self.strip_audio
+            || self.strip_metadata
             || !self.watermark_path.trim().is_empty()
             || !self.streams.is_empty()
             || self.saved_tracks.is_some()
@@ -2505,5 +2506,26 @@ mod tests {
             }
             other => panic!("expected NeedsReencode, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn quick_edit_has_edits_tracks_strip_metadata_across_source_change() {
+        let mut q = QuickEditState {
+            input_path: "a.mp4".into(),
+            committed_input_path: "a.mp4".into(),
+            ..Default::default()
+        };
+        assert!(!q.has_edits());
+
+        q.strip_metadata = true;
+        assert!(q.has_edits());
+
+        q.input_path = "b.mp4".into();
+        q.change_source();
+        assert!(q.changed_source);
+        assert!(!q.strip_metadata);
+        assert!(q.undo_source_change());
+        assert_eq!(q.input_path, "a.mp4");
+        assert!(q.strip_metadata);
     }
 }
