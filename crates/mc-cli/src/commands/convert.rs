@@ -6,22 +6,160 @@ use crate::args::{
 };
 use crate::commands::print_progress;
 use anyhow::{bail, Result};
-use mc_core::{ConversionTask, TaskSource};
+use mc_core::{ConversionTask, OutputSpec, TaskSource, VideoCodec};
 use mc_ffmpeg::{
-    can_lossless_remux, load_or_probe_hw_caps, probe_task_input, run_ffmpeg, task_needs_hw_caps,
-    HardwareCaps,
+    can_lossless_remux_for_selection, load_or_probe_hw_caps, probe_task_input,
+    run_ffmpeg_with_info, task_needs_hw_caps, HardwareCaps,
 };
-use mc_presets::PresetCatalog;
+use mc_presets::{validate_preset, IssueSeverity, Preset, PresetCatalog};
 use mc_update::StoragePaths;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+pub(crate) fn output_extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+}
+
+pub(crate) fn sync_output_container(output_path: &Path, spec: &mut OutputSpec) {
+    if let Some(ext) = output_extension(output_path) {
+        if !matches!(ext.as_str(), "mp4" | "mov" | "m4a" | "m4v") {
+            spec.faststart = false;
+        }
+        spec.container = ext;
+    }
+}
+
+pub(crate) fn resolve_default_preset(
+    output_path: &Path,
+    allow_audio: bool,
+) -> Result<(&'static str, bool)> {
+    let ext = output_extension(output_path);
+    let preset_id = match ext.as_deref() {
+        None | Some("mp4" | "m4v") => "mp4-h264-1080p",
+        Some("webm") => "webm-vp9",
+        Some("mkv") => "mkv-av1",
+        Some("mov") => "mov-h264",
+        Some("avi") => "avi-h264",
+        Some("ts" | "m2ts" | "mts") if allow_audio => "lossless-ts",
+        Some(audio_ext @ ("mp3" | "m4a" | "flac" | "wav" | "ogg" | "opus" | "ac3")) => {
+            if !allow_audio {
+                bail!(
+                    "cannot compress to audio-only format `.{audio_ext}`; use `media-conv convert` or `media-conv extract-audio` instead"
+                );
+            }
+            match audio_ext {
+                "mp3" => "mp3-320k",
+                "m4a" => "m4a-aac-256k",
+                "flac" => "flac-lossless",
+                "wav" => "wav-pcm16",
+                "ogg" => "ogg-vorbis-192k",
+                "opus" => "opus-128k",
+                "ac3" => "ac3-384k",
+                _ => unreachable!(),
+            }
+        }
+        _ => "mp4-h264-1080p",
+    };
+    let announce = ext.as_deref().is_some_and(|e| e != "mp4");
+    Ok((preset_id, announce))
+}
+
+pub(crate) fn suggest_presets_for_container(
+    catalog: &PresetCatalog,
+    container: &str,
+    video_only: bool,
+) -> Vec<String> {
+    let target = container
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let mut matches: Vec<String> = catalog
+        .presets
+        .iter()
+        .filter(|p| p.output.container.eq_ignore_ascii_case(&target))
+        .filter(|p| {
+            !video_only || !matches!(p.output.video_codec, VideoCodec::Copy | VideoCodec::None)
+        })
+        .map(|p| p.id.clone())
+        .collect();
+    if matches.is_empty() && video_only {
+        matches = catalog
+            .presets
+            .iter()
+            .filter(|p| !matches!(p.output.video_codec, VideoCodec::Copy | VideoCodec::None))
+            .take(5)
+            .map(|p| p.id.clone())
+            .collect();
+    }
+    matches
+}
+
+pub(crate) fn validate_cli_task(
+    catalog: &PresetCatalog,
+    base_preset: &Preset,
+    task: &ConversionTask,
+    video_only: bool,
+) -> Result<()> {
+    let mut effective = base_preset.clone();
+    effective.output = task.output.clone();
+    effective.scale = task.edit.scale.clone();
+
+    let issues = validate_preset(&effective);
+    let mut errors = Vec::new();
+    for issue in issues {
+        match issue.severity {
+            IssueSeverity::Warning => {
+                eprintln!("warning [{}]: {}", issue.code, issue.message);
+            }
+            IssueSeverity::Error => {
+                errors.push(format!("[{}] {}", issue.code, issue.message));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        let suggestions =
+            suggest_presets_for_container(catalog, &task.output.container, video_only);
+        let hint = if suggestions.is_empty() {
+            String::new()
+        } else {
+            let list = suggestions
+                .iter()
+                .map(|id| format!("--preset {id}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "\ncompatible presets for `.{}`: {list}",
+                task.output.container
+            )
+        };
+        bail!(
+            "invalid conversion settings:\n  - {}{hint}",
+            errors.join("\n  - ")
+        );
+    }
+    Ok(())
+}
 
 pub async fn cmd_convert(args: &[String]) -> Result<()> {
     let input = PathBuf::from(require_arg(args, 0, "<input>")?);
     let desired_output = PathBuf::from(require_arg(args, 1, "<output>")?);
     let policy = parse_collision(args)?;
 
-    let preset_id = flag_value(args, "--preset").unwrap_or("mp4-h264-1080p");
+    let explicit_preset = flag_value(args, "--preset");
+    let preset_id = match explicit_preset {
+        Some(id) => id,
+        None => {
+            let (resolved, announce) = resolve_default_preset(&desired_output, true)?;
+            if announce {
+                eprintln!("auto-selected preset: {resolved}");
+            }
+            resolved
+        }
+    };
     let catalog = PresetCatalog::builtin();
     let preset = catalog.get(preset_id)?;
 
@@ -33,9 +171,12 @@ pub async fn cmd_convert(args: &[String]) -> Result<()> {
     if flag_value(args, "--scale").is_some() {
         task.limit_scale = false;
     }
+    sync_output_container(&task.output_path, &mut out_spec);
     task.output = out_spec;
 
-    probe_task_input("ffprobe", &mut task).await?;
+    validate_cli_task(&catalog, preset, &task, false)?;
+
+    let media_info = probe_task_input("ffprobe", &mut task).await?;
 
     let caps = if task_needs_hw_caps(&task) {
         let cache = StoragePaths::default_paths().hw_probe_cache_file();
@@ -49,7 +190,15 @@ pub async fn cmd_convert(args: &[String]) -> Result<()> {
         return Ok(());
     };
     task.output_path = out.path().into();
-    run_ffmpeg("ffmpeg", &task, &caps, false, print_progress).await?;
+    run_ffmpeg_with_info(
+        "ffmpeg",
+        &task,
+        &caps,
+        false,
+        media_info.as_ref(),
+        print_progress,
+    )
+    .await?;
     if let Some(path) = out.commit()? {
         eprintln!("\ndone -> {}", path.display());
     } else {
@@ -65,17 +214,14 @@ pub async fn cmd_remux(args: &[String]) -> Result<()> {
     let preset = catalog.get("lossless-mp4")?;
     let mut task = ConversionTask::new(input, output, preset.output.clone());
     apply_stream_flags(args, &mut task)?;
-    if let Some(mut info) = probe_task_input("ffprobe", &mut task).await? {
-        if let Some(index) = task.edit.streams.video_index {
-            info.video_streams.retain(|v| v.index == index);
-        }
-        if task.edit.strip_audio {
-            info.audio_streams.clear();
-        } else if !task.edit.streams.audio_indices.is_empty() {
-            info.audio_streams
-                .retain(|a| task.edit.streams.audio_indices.contains(&a.index));
-        }
-        let decision = can_lossless_remux(&info, &task.output.container);
+    let media_info = probe_task_input("ffprobe", &mut task).await?;
+    if let Some(ref info) = media_info {
+        let decision = can_lossless_remux_for_selection(
+            info,
+            &task.output.container,
+            &task.edit.streams,
+            task.edit.strip_audio,
+        );
         if let Some(ref reason) = decision.reason {
             eprintln!("remux compatibility warning: {reason}");
         }
@@ -88,7 +234,15 @@ pub async fn cmd_remux(args: &[String]) -> Result<()> {
         return Ok(());
     };
     task.output_path = out.path().into();
-    run_ffmpeg("ffmpeg", &task, &HardwareCaps::default(), true, |_| {}).await?;
+    run_ffmpeg_with_info(
+        "ffmpeg",
+        &task,
+        &HardwareCaps::default(),
+        true,
+        media_info.as_ref(),
+        |_| {},
+    )
+    .await?;
     if let Some(path) = out.commit()? {
         println!("remux complete -> {}", path.display());
     } else {
@@ -184,5 +338,54 @@ mod tests {
         sw_task.output.hw_accel = HwAccelKind::Auto;
         assert!(!merge_needs_hw_caps(false, &sw_task));
         assert!(merge_needs_hw_caps(true, &sw_task));
+    }
+
+    #[test]
+    fn resolve_default_preset_matches_extensions_and_rejects_audio_when_disallowed() {
+        let (id, auto) = resolve_default_preset(Path::new("out.mp4"), true).unwrap();
+        assert_eq!(id, "mp4-h264-1080p");
+        assert!(!auto);
+
+        let (id, auto) = resolve_default_preset(Path::new("out.webm"), true).unwrap();
+        assert_eq!(id, "webm-vp9");
+        assert!(auto);
+
+        let (id, auto) = resolve_default_preset(Path::new("out.mp3"), true).unwrap();
+        assert_eq!(id, "mp3-320k");
+        assert!(auto);
+
+        assert!(resolve_default_preset(Path::new("out.mp3"), false).is_err());
+        assert!(resolve_default_preset(Path::new("out.flac"), false).is_err());
+    }
+
+    #[test]
+    fn sync_output_container_and_preflight_validate_cli_task() {
+        let catalog = PresetCatalog::builtin();
+        let h264 = catalog.get("mp4-h264-1080p").unwrap();
+        let mut task = ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.webm"),
+            h264.output.clone(),
+        );
+        sync_output_container(Path::new("out.webm"), &mut task.output);
+        assert_eq!(task.output.container, "webm");
+        assert!(!task.output.faststart);
+
+        // H.264 in WebM must fail preflight validation with suggestions
+        let err = validate_cli_task(&catalog, h264, &task, false).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("webm"), "got {msg}");
+        assert!(
+            msg.contains("--preset"),
+            "expected preset suggestion: {msg}"
+        );
+
+        // Valid MP4 task passes preflight
+        let valid_task = ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            h264.output.clone(),
+        );
+        assert!(validate_cli_task(&catalog, h264, &valid_task, false).is_ok());
     }
 }

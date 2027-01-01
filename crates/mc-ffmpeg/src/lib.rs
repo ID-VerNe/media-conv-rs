@@ -37,8 +37,13 @@ pub use hw_caps::{
 pub use probe::{parse_ffprobe_json, probe_media};
 pub use progress::ProgressParser;
 pub use record::{build_screen_record_args, ScreenRecordOptions};
-pub use remux::{can_lossless_remux, estimate_bitrate_for_target_size, RemuxDecision};
-pub use runner::{run_ffmpeg, run_ffmpeg_cancellable};
+pub use remux::{
+    can_lossless_remux, can_lossless_remux_for_selection, estimate_bitrate_for_target_size,
+    filter_media_info_for_task, RemuxDecision,
+};
+pub use runner::{
+    run_ffmpeg, run_ffmpeg_cancellable, run_ffmpeg_cancellable_with_info, run_ffmpeg_with_info,
+};
 pub use streams::{
     build_extract_audio_args, build_extract_subtitle_args, build_stream_map_args,
     extract_audio_stream, extract_subtitle_stream, probe_task_input, validate_stream_selection,
@@ -46,5 +51,5 @@ pub use streams::{
 pub use thumb::{build_thumbnail_args, extract_thumbnail_frame};
 pub use two_pass::{
     build_two_pass_args, estimate_output_size_bytes, null_sink, run_ffmpeg_two_pass,
-    run_two_pass_cancellable,
+    run_two_pass_cancellable, validate_two_pass_codec,
 };

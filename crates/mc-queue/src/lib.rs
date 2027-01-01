@@ -516,4 +516,43 @@ exit 0
         assert_eq!((ok, failed, skipped), (3, 0, 0));
         assert_eq!(sched.stats().await.cancelled, 1);
     }
+
+    #[tokio::test]
+    async fn retry_failed_all_resets_only_failed_tasks_to_waiting() {
+        let sched = BatchScheduler::new(SchedulerConfig::default(), HardwareCaps::default());
+        let id_fail = sched.enqueue(make_task("fail")).await;
+        let id_done = sched.enqueue(make_task("done")).await;
+        let id_cancel = sched.enqueue(make_task("cancel")).await;
+
+        {
+            let h = sched.tasks_handle();
+            let mut tasks = h.lock().await;
+            for t in tasks.iter_mut() {
+                if t.id == id_fail {
+                    t.state = TaskState::Failed;
+                    t.last_error = Some("boom".into());
+                } else if t.id == id_done {
+                    t.state = TaskState::Finished;
+                } else if t.id == id_cancel {
+                    t.state = TaskState::Cancelled;
+                }
+            }
+        }
+
+        let retried = sched.retry_failed_all().await;
+        assert_eq!(retried, 1);
+
+        let tasks = sched.list_tasks().await;
+        let fail = tasks.iter().find(|t| t.id == id_fail).unwrap();
+        assert_eq!(fail.state, TaskState::Waiting);
+        assert!(fail.last_error.is_none());
+        assert_eq!(
+            tasks.iter().find(|t| t.id == id_done).unwrap().state,
+            TaskState::Finished
+        );
+        assert_eq!(
+            tasks.iter().find(|t| t.id == id_cancel).unwrap().state,
+            TaskState::Cancelled
+        );
+    }
 }
