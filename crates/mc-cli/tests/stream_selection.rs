@@ -188,6 +188,8 @@ async fn select_and_validate_tracks_end_to_end() {
             "convert",
             "sample.mkv",
             "mixed.mkv",
+            "--preset",
+            "mp4-h264-1080p",
             "--hw",
             "software",
             "--scale",

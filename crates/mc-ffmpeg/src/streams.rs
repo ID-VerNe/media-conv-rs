@@ -81,7 +81,9 @@ pub async fn probe_task_input(
     let Some(input) = task.inputs.first() else {
         return Err(FfmpegError::InvalidStreams("missing input file".into()));
     };
-    if selection.is_empty() && task.duration_secs.is_some() {
+    let needs_copy_probe =
+        task.output.video_codec == VideoCodec::Copy || task.output.audio_codec == AudioCodec::Copy;
+    if selection.is_empty() && task.duration_secs.is_some() && !needs_copy_probe {
         return Ok(None);
     }
     if !selection.is_empty() {

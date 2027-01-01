@@ -93,11 +93,19 @@ impl MediaConvApp {
                     }
                 }
                 state::AppView::Merge => {
-                    self.state
+                    if !self
+                        .state
                         .queue
-                        .standalone_last
-                        .remove(&state::AppView::Merge);
-                    self.state.merge.inputs.extend(dropped);
+                        .standalone_active
+                        .as_ref()
+                        .is_some_and(|s| s.view == state::AppView::Merge)
+                    {
+                        self.state
+                            .queue
+                            .standalone_last
+                            .remove(&state::AppView::Merge);
+                        self.state.merge.inputs.extend(dropped);
+                    }
                 }
                 _ => {
                     self.state.add_files(dropped);

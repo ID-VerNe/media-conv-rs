@@ -145,6 +145,7 @@ pub struct UiTaskItem {
     pub standalone: Option<ConversionTask>,
     pub saved_tracks: Option<SavedTracks>,
     pub crop_to_fill: bool,
+    pub verifying: bool,
 }
 
 impl UiTaskItem {
@@ -479,10 +480,286 @@ impl CompressState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MergeMode {
+    #[default]
+    FastCopy,
+    Reencode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeCompat {
+    NotEnoughClips,
+    Probing,
+    Compatible,
+    NeedsReencode(Vec<String>),
+    ProbeFailed(Vec<String>),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MergeState {
     pub inputs: Vec<PathBuf>,
     pub output_path: String,
+    pub mode: MergeMode,
+    pub probes: HashMap<PathBuf, StreamProbe>,
+}
+
+impl MergeState {
+    pub fn retain_active_probes(&mut self) {
+        let active: HashSet<&PathBuf> = self.inputs.iter().collect();
+        self.probes.retain(|path, _| active.contains(path));
+    }
+
+    pub fn take_unprobed_paths(&mut self) -> Vec<(Uuid, PathBuf)> {
+        let mut requests = Vec::new();
+        for path in &self.inputs {
+            let needs_probe = matches!(self.probes.get(path), None | Some(StreamProbe::Idle));
+            if needs_probe {
+                let id = Uuid::new_v4();
+                self.probes.insert(path.clone(), StreamProbe::Loading(id));
+                requests.push((id, path.clone()));
+            }
+        }
+        requests
+    }
+
+    pub fn compatibility(&self, lang: Lang) -> MergeCompat {
+        if self.inputs.len() < 2 {
+            return MergeCompat::NotEnoughClips;
+        }
+        let mut ready: Vec<(usize, &MediaInfo)> = Vec::with_capacity(self.inputs.len());
+        let mut failed = Vec::new();
+        for (idx, path) in self.inputs.iter().enumerate() {
+            match self.probes.get(path) {
+                Some(StreamProbe::Ready(info)) => ready.push((idx + 1, info)),
+                Some(StreamProbe::Failed(err)) => {
+                    failed.push(format!(
+                        "{}: {err}",
+                        lang.text(&format!("第 {} 段", idx + 1), &format!("Clip {}", idx + 1))
+                    ));
+                }
+                None | Some(StreamProbe::Idle | StreamProbe::Loading(_)) => {
+                    return MergeCompat::Probing;
+                }
+            }
+        }
+        if !failed.is_empty() {
+            return MergeCompat::ProbeFailed(failed);
+        }
+
+        let first = ready[0].1;
+        let mut reasons = Vec::new();
+        for &(clip_num, info) in &ready[1..] {
+            let prefix = match lang {
+                Lang::ZhCn => format!("第 {clip_num} 段"),
+                Lang::EnUs => format!("Clip {clip_num}"),
+            };
+            if info.video_streams.len() != first.video_streams.len()
+                || info.audio_streams.len() != first.audio_streams.len()
+            {
+                reasons.push(format!(
+                    "{prefix}: {}",
+                    lang.text(
+                        "音视频轨道数量与首段不同",
+                        "track count differs from clip 1"
+                    )
+                ));
+                continue;
+            }
+            if let (Some(v0), Some(vn)) = (first.video_streams.first(), info.video_streams.first())
+            {
+                if !v0.codec_name.eq_ignore_ascii_case(&vn.codec_name) {
+                    reasons.push(format!(
+                        "{prefix}: {} ({} vs {})",
+                        lang.text("视频编码不一致", "video codec differs"),
+                        v0.codec_name,
+                        vn.codec_name
+                    ));
+                }
+                if (v0.width, v0.height) != (vn.width, vn.height) {
+                    reasons.push(format!(
+                        "{prefix}: {} ({}x{} vs {}x{})",
+                        lang.text("分辨率不一致", "resolution differs"),
+                        v0.width,
+                        v0.height,
+                        vn.width,
+                        vn.height
+                    ));
+                }
+                if let (Some(f0), Some(fn_)) = (v0.fps, vn.fps) {
+                    if (f0 - fn_).abs() > 0.05 {
+                        reasons.push(format!(
+                            "{prefix}: {} ({:.2}fps vs {:.2}fps)",
+                            lang.text("帧率不一致", "frame rate differs"),
+                            f0,
+                            fn_
+                        ));
+                    }
+                }
+            }
+            if let (Some(a0), Some(an)) = (first.audio_streams.first(), info.audio_streams.first())
+            {
+                if !a0.codec_name.eq_ignore_ascii_case(&an.codec_name) {
+                    reasons.push(format!(
+                        "{prefix}: {} ({} vs {})",
+                        lang.text("音频编码不一致", "audio codec differs"),
+                        a0.codec_name,
+                        an.codec_name
+                    ));
+                }
+                if a0.sample_rate_hz != an.sample_rate_hz || a0.channels != an.channels {
+                    reasons.push(format!(
+                        "{prefix}: {}",
+                        lang.text(
+                            "音频采样率或声道数不一致",
+                            "audio sample rate or channel count differs"
+                        )
+                    ));
+                }
+            }
+        }
+
+        if reasons.is_empty() {
+            MergeCompat::Compatible
+        } else {
+            MergeCompat::NeedsReencode(reasons)
+        }
+    }
+
+    pub fn output_spec(&self) -> OutputSpec {
+        let ext = Path::new(self.output_path.trim())
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "mp4".into());
+        let faststart = matches!(ext.as_str(), "mp4" | "m4a" | "mov");
+
+        match self.mode {
+            MergeMode::FastCopy => OutputSpec {
+                container: ext,
+                video_codec: VideoCodec::Copy,
+                audio_codec: AudioCodec::Copy,
+                crf: None,
+                video_bitrate_kbps: None,
+                audio_bitrate_kbps: None,
+                sample_rate_hz: None,
+                channels: None,
+                fps: None,
+                pixel_format: None,
+                faststart,
+                hw_accel: HwAccelKind::Software,
+                encoder_preset: None,
+            },
+            MergeMode::Reencode => match ext.as_str() {
+                "webm" => OutputSpec {
+                    container: ext,
+                    video_codec: VideoCodec::Vp9,
+                    audio_codec: AudioCodec::Opus,
+                    crf: Some(30),
+                    video_bitrate_kbps: None,
+                    audio_bitrate_kbps: Some(128),
+                    sample_rate_hz: Some(48_000),
+                    channels: Some(2),
+                    fps: None,
+                    pixel_format: Some("yuv420p".into()),
+                    faststart: false,
+                    hw_accel: HwAccelKind::Auto,
+                    encoder_preset: None,
+                },
+                "mp3" => OutputSpec {
+                    container: ext,
+                    video_codec: VideoCodec::None,
+                    audio_codec: AudioCodec::Mp3,
+                    crf: None,
+                    video_bitrate_kbps: None,
+                    audio_bitrate_kbps: Some(192),
+                    sample_rate_hz: Some(48_000),
+                    channels: Some(2),
+                    fps: None,
+                    pixel_format: None,
+                    faststart: false,
+                    hw_accel: HwAccelKind::Software,
+                    encoder_preset: None,
+                },
+                "flac" => OutputSpec {
+                    container: ext,
+                    video_codec: VideoCodec::None,
+                    audio_codec: AudioCodec::Flac,
+                    crf: None,
+                    video_bitrate_kbps: None,
+                    audio_bitrate_kbps: None,
+                    sample_rate_hz: Some(48_000),
+                    channels: Some(2),
+                    fps: None,
+                    pixel_format: None,
+                    faststart: false,
+                    hw_accel: HwAccelKind::Software,
+                    encoder_preset: None,
+                },
+                "wav" => OutputSpec {
+                    container: ext,
+                    video_codec: VideoCodec::None,
+                    audio_codec: AudioCodec::PcmS16le,
+                    crf: None,
+                    video_bitrate_kbps: None,
+                    audio_bitrate_kbps: None,
+                    sample_rate_hz: Some(48_000),
+                    channels: Some(2),
+                    fps: None,
+                    pixel_format: None,
+                    faststart: false,
+                    hw_accel: HwAccelKind::Software,
+                    encoder_preset: None,
+                },
+                "m4a" => OutputSpec {
+                    container: ext,
+                    video_codec: VideoCodec::None,
+                    audio_codec: AudioCodec::Aac,
+                    crf: None,
+                    video_bitrate_kbps: None,
+                    audio_bitrate_kbps: Some(192),
+                    sample_rate_hz: Some(48_000),
+                    channels: Some(2),
+                    fps: None,
+                    pixel_format: None,
+                    faststart: true,
+                    hw_accel: HwAccelKind::Software,
+                    encoder_preset: None,
+                },
+                "ogg" | "opus" => OutputSpec {
+                    container: ext,
+                    video_codec: VideoCodec::None,
+                    audio_codec: AudioCodec::Opus,
+                    crf: None,
+                    video_bitrate_kbps: None,
+                    audio_bitrate_kbps: Some(128),
+                    sample_rate_hz: Some(48_000),
+                    channels: Some(2),
+                    fps: None,
+                    pixel_format: None,
+                    faststart: false,
+                    hw_accel: HwAccelKind::Software,
+                    encoder_preset: None,
+                },
+                _ => OutputSpec {
+                    container: ext,
+                    video_codec: VideoCodec::H264,
+                    audio_codec: AudioCodec::Aac,
+                    crf: Some(23),
+                    video_bitrate_kbps: None,
+                    audio_bitrate_kbps: Some(128),
+                    sample_rate_hz: Some(48_000),
+                    channels: Some(2),
+                    fps: None,
+                    pixel_format: Some("yuv420p".into()),
+                    faststart,
+                    hw_accel: HwAccelKind::Auto,
+                    encoder_preset: Some("medium".into()),
+                },
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1388,6 +1665,7 @@ impl AppState {
                 standalone: None,
                 saved_tracks: None,
                 crop_to_fill: false,
+                verifying: false,
             });
         }
         self.queue.invalidate_all();
@@ -1572,6 +1850,7 @@ impl AppState {
         // ffprobe is running. Only the original, still-open picker may update.
         let probes = std::iter::once(&mut self.quick_edit.stream_probe)
             .chain(std::iter::once(&mut self.quick_edit.source_info))
+            .chain(self.merge.probes.values_mut())
             .chain(self.tasks.iter_mut().map(|t| &mut t.stream_probe));
         for probe in probes {
             if matches!(probe, StreamProbe::Loading(id) if *id == request) {
@@ -1955,5 +2234,68 @@ mod tests {
         ]);
         assert_eq!(state.tasks.len(), 2);
         assert_eq!(state.images.inputs.len(), 2);
+    }
+
+    #[test]
+    fn merge_state_output_spec_and_compatibility_follow_extension_and_probes() {
+        let mut state = AppState::default();
+        let p1 = PathBuf::from("a.mp4");
+        let p2 = PathBuf::from("b.mp4");
+        state.merge.inputs = vec![p1.clone(), p2.clone()];
+
+        state.merge.output_path = "out.mkv".into();
+        let spec_mkv = state.merge.output_spec();
+        assert_eq!(spec_mkv.container, "mkv");
+        assert!(!spec_mkv.faststart);
+        assert_eq!(spec_mkv.video_codec, VideoCodec::Copy);
+
+        state.merge.output_path = "out.mov".into();
+        let spec_mov = state.merge.output_spec();
+        assert_eq!(spec_mov.container, "mov");
+        assert!(spec_mov.faststart);
+
+        state.merge.mode = MergeMode::Reencode;
+        state.merge.output_path = "out.webm".into();
+        let spec_webm = state.merge.output_spec();
+        assert_eq!(spec_webm.container, "webm");
+        assert_eq!(spec_webm.video_codec, VideoCodec::Vp9);
+        assert_eq!(spec_webm.audio_codec, AudioCodec::Opus);
+        assert!(!spec_webm.faststart);
+
+        let reqs = state.merge.take_unprobed_paths();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(state.merge.compatibility(Lang::EnUs), MergeCompat::Probing);
+
+        let info1 = MediaInfo {
+            path: p1,
+            format_name: "mp4".into(),
+            duration_secs: Some(3.0),
+            size_bytes: None,
+            bitrate_kbps: None,
+            video_streams: vec![mc_core::VideoStreamInfo {
+                index: 0,
+                codec_name: "h264".into(),
+                width: 1920,
+                height: 1080,
+                fps: Some(30.0),
+                bitrate_kbps: None,
+                pix_fmt: Some("yuv420p".into()),
+            }],
+            audio_streams: vec![],
+            subtitle_streams: vec![],
+        };
+        let mut info2 = info1.clone();
+        info2.path = p2;
+        info2.video_streams[0].width = 1280;
+        info2.video_streams[0].height = 720;
+
+        state.finish_stream_probe(reqs[0].0, Ok(info1));
+        state.finish_stream_probe(reqs[1].0, Ok(info2));
+        match state.merge.compatibility(Lang::EnUs) {
+            MergeCompat::NeedsReencode(reasons) => {
+                assert!(reasons.iter().any(|r| r.contains("resolution differs")));
+            }
+            other => panic!("expected NeedsReencode, got {other:?}"),
+        }
     }
 }

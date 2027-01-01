@@ -196,7 +196,7 @@ pub fn render_bottom_status(
             if let Some(slot) = state.queue.standalone_active.clone() {
                 ui.horizontal_wrapped(|ui| {
                     let view_label = tr(lang, slot.view.i18n_key());
-                    let (badge, color) = status_badge(lang, slot.item.state, palette);
+                    let (badge, color) = task_status_badge(lang, &slot.item, palette);
                     ui.colored_label(
                         color,
                         format!("{view_label} · {badge} {:.0}%", slot.item.percent),
@@ -288,7 +288,7 @@ pub fn render_main_view(
                         AppView::Settings => settings::render(ui, state, worker, palette),
                     }
                     if let Some(t) = state.queue.standalone_last.get(&state.view).cloned() {
-                        let (badge, color) = status_badge(l, t.state, palette);
+                        let (badge, color) = task_status_badge(l, &t, palette);
                         ui.colored_label(
                             color,
                             format!(
@@ -645,10 +645,24 @@ fn merge_diagnostic(l: Lang, detail: &str) -> Option<String> {
         .split_once(" (")?;
     let n = number.parse::<usize>().ok()?;
     let (_, reason) = rest.split_once("): ")?;
-    let issue = if reason.starts_with("stream count ") {
+    let issue = if reason.starts_with("stream count ") || reason.starts_with("track count ") {
         l.text(
             "轨道数与首段不同",
             "track count differs from the first clip",
+        )
+    } else if reason.contains("resolution differs") || reason.contains("aspect ratio differs") {
+        l.text("画面尺寸或比例不一致", "frame size or aspect ratio differs")
+    } else if reason.contains("audio format differs") {
+        l.text("音频参数不一致", "audio settings differ")
+    } else if reason.contains("frame rate or time base differs") {
+        l.text("时间基或帧率不一致", "time base or frame rate differs")
+    } else if reason.contains("codec differs")
+        || reason.contains("track type differs")
+        || reason.contains("track #")
+    {
+        l.text(
+            "轨道类型或编码参数不一致",
+            "track type or codec settings differ",
         )
     } else if let Some(stream) = reason.strip_prefix("stream #") {
         match stream.split_whitespace().nth(1)?.trim_end_matches(':') {
@@ -742,6 +756,17 @@ fn diagnostic(ui: &mut Ui, l: Lang, detail: &str) {
     named(disclosure.header_response, label);
 }
 
+pub(super) fn task_status_badge(
+    lang: Lang,
+    task: &crate::state::UiTaskItem,
+    palette: &SemanticPalette,
+) -> (&'static str, egui::Color32) {
+    if task.state == TaskState::Running && task.verifying {
+        return (tr(lang, "status.verifying"), palette.status_info);
+    }
+    status_badge(lang, task.state, palette)
+}
+
 pub(super) fn status_badge(
     lang: Lang,
     state: TaskState,
@@ -814,5 +839,31 @@ mod tests {
         assert_eq!(paths[1], existing);
         assert_eq!(paths[2], existing);
         assert_eq!(paths[3], fresh);
+    }
+
+    #[test]
+    fn merge_diagnostic_recognizes_plain_language_mismatches() {
+        use super::merge_diagnostic;
+        use crate::i18n::Lang;
+
+        let res = merge_diagnostic(
+            Lang::EnUs,
+            "invalid stream selection: clip 2 (b.mp4): track #1 resolution differs (1920x1080 vs 1280x720)",
+        )
+        .expect("should parse plain-language resolution mismatch");
+        assert!(
+            res.contains("Clip 2") && res.contains("frame size"),
+            "got {res}"
+        );
+
+        let audio = merge_diagnostic(
+            Lang::ZhCn,
+            "invalid stream selection: clip 3 (c.mp4): track #2 audio format differs (48000 Hz 2 ch vs 44100 Hz 2 ch)",
+        )
+        .expect("should parse plain-language audio mismatch");
+        assert!(
+            audio.contains("第 3 段") && audio.contains("音频参数"),
+            "got {audio}"
+        );
     }
 }
