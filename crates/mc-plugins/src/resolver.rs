@@ -36,7 +36,7 @@ pub(crate) fn resolve_tool(
         }
     }
 
-    if let Some(found) = find_in_path(&spec.binary_name) {
+    if let Some(found) = mc_core::os::find_in_path(&spec.binary_name) {
         return (PluginSource::SystemPath, Some(found));
     }
 
@@ -59,7 +59,8 @@ pub(crate) fn default_exe_name(binary_name: &str) -> String {
 }
 
 pub(crate) fn find_binary_in_dir(dir: &Path, binary_name: &str) -> Option<PathBuf> {
-    if !dir.is_dir() {
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return None;
     }
     find_binary_recursive(dir, binary_name)
@@ -72,38 +73,26 @@ pub(crate) fn find_binary_recursive(dir: &Path, binary_name: &str) -> Option<Pat
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 let lower = name.to_ascii_lowercase();
                 if lower == target_lower || lower == target_exe {
                     return Some(path);
                 }
             }
-        } else if path.is_dir() {
+        } else if meta.is_dir() {
             subdirs.push(path);
         }
     }
     for sub in subdirs {
         if let Some(found) = find_binary_recursive(&sub, binary_name) {
             return Some(found);
-        }
-    }
-    None
-}
-
-pub(crate) fn find_in_path(binary_name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let direct = dir.join(binary_name);
-        if direct.is_file() {
-            return Some(direct);
-        }
-        #[cfg(windows)]
-        {
-            let with_exe = dir.join(format!("{binary_name}.exe"));
-            if with_exe.is_file() {
-                return Some(with_exe);
-            }
         }
     }
     None
