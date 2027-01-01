@@ -2,6 +2,7 @@
 
 use crate::error::FfmpegError;
 use crate::streams::run_simple_ffmpeg;
+use mc_core::os::ffmpeg_local_path_lossy;
 use std::path::Path;
 
 /// Build FFmpeg args to extract a single scaled PNG frame at `timestamp_secs`.
@@ -20,15 +21,17 @@ pub fn build_thumbnail_args(
     vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
         "-ss".to_string(),
         format!("{ts:.3}"),
         "-i".to_string(),
-        input.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(input),
         "-frames:v".to_string(),
         "1".to_string(),
         "-vf".to_string(),
         format!("scale='min({width},iw)':-2"),
-        out_png.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(out_png),
     ]
 }
 
@@ -56,7 +59,7 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|w| w == ["-vf", "scale='min(480,iw)':-2"]));
-        assert_eq!(args.last().map(String::as_str), Some("t.png"));
+        assert_eq!(args.last().map(String::as_str), Some("file:t.png"));
 
         let clamped = build_thumbnail_args(Path::new("v.mp4"), Path::new("t.png"), -2.0, 4);
         assert!(clamped.windows(2).any(|w| w == ["-ss", "0.000"]));

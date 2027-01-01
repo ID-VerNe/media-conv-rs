@@ -133,18 +133,23 @@ impl PluginManager {
     }
 
     pub fn remove(&self, id: &str) -> Result<bool, PluginError> {
-        installer::remove_plugin(&self.plugin_dir(id), &self.registry_file(), id)
+        installer::remove_plugin(&self.plugins_dir(), &self.registry_file(), id)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn temp_dir(label: &str) -> PathBuf {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let d = std::env::temp_dir().join(format!(
-            "mc-plugins-test-{label}-{}",
-            installer::timestamp_millis()
+            "mc-plugins-test-{label}-{}-{seq}",
+            mc_core::os::unix_now_millis()
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -177,6 +182,7 @@ mod tests {
             .await
             .unwrap();
         assert!(rec.binary_path.is_file());
+        assert!(rec.installed_at_unix > 0);
         let (src, resolved) = mgr.resolve_tool("gifski", None);
         assert_eq!(src, PluginSource::PluginDataDir);
         assert_eq!(resolved.unwrap(), rec.binary_path);
@@ -213,7 +219,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn local_install_offloads_blocking_io_without_stalling_timer() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::AtomicUsize;
         use std::sync::Arc;
         use std::time::Duration;
 
@@ -243,6 +249,218 @@ mod tests {
 
         timer.await.unwrap();
         assert_eq!(ticks.load(Ordering::Relaxed), 20);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_rejects_traversal_absolute_dot_and_empty_ids() {
+        let root = temp_dir("remove-guard");
+        let data_dir = root.join("data");
+        let outside_rel = root.join("outside-rel");
+        let outside_abs = root.join("outside-abs");
+        std::fs::create_dir_all(data_dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(&outside_rel).unwrap();
+        std::fs::create_dir_all(&outside_abs).unwrap();
+
+        let mgr = PluginManager::with_exe_dir(StoragePaths::new(&data_dir), None);
+        let abs_str = outside_abs.to_string_lossy().into_owned();
+
+        for bad_id in ["../../outside-rel", "../outside-rel", &abs_str, ".", ""] {
+            let err = mgr.remove(bad_id).unwrap_err();
+            assert!(
+                matches!(err, PluginError::UnknownPlugin(_)),
+                "expected UnknownPlugin for `{bad_id}`, got {err:?}"
+            );
+        }
+
+        assert!(outside_rel.is_dir());
+        assert!(outside_abs.is_dir());
+        assert!(mgr.plugins_dir().is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_rejects_symlinked_plugin_directory() {
+        let root = temp_dir("remove-symlink");
+        let data_dir = root.join("data");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(data_dir.join("plugins")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+
+        let symlink_path = data_dir.join("plugins").join("gifski");
+        std::os::unix::fs::symlink(&outside, &symlink_path).unwrap();
+
+        let mgr = PluginManager::with_exe_dir(StoragePaths::new(&data_dir), None);
+        let err = mgr.remove("gifski").unwrap_err();
+        assert!(matches!(err, PluginError::Io(_)));
+        assert!(outside.join("keep.txt").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn install_from_url_rejects_unsafe_urls() {
+        let root = temp_dir("url-validation");
+        let data_dir = root.join("data");
+        let mgr = PluginManager::with_exe_dir(StoragePaths::new(&data_dir), None);
+
+        let bad_urls = [
+            "",
+            "   ",
+            "-K/tmp/curl.cfg",
+            "--config=/tmp/curl.cfg",
+            "file:///etc/passwd",
+            "http://example.com/gifski.zip",
+            "HTTP://example.com/gifski.zip",
+            "FTP://example.com/gifski.zip",
+            "https://",
+            "https:///no-host.zip",
+            "https://example.com/a b.zip",
+            "https://example.com/a\nb.zip",
+            "https://example.com/a\0b.zip",
+        ];
+
+        for bad in bad_urls {
+            let err = mgr.install_from_url("gifski", bad, None).await.unwrap_err();
+            assert!(
+                matches!(err, PluginError::DownloadFailed { .. }),
+                "expected DownloadFailed for `{bad:?}`, got {err:?}"
+            );
+        }
+
+        // Validation must fail before creating plugins_dir or temp files
+        assert!(!mgr.plugins_dir().exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn install_from_local_file_rejects_blank_and_malformed_sha256() {
+        let root = temp_dir("sha256-validation");
+        let data_dir = root.join("data");
+        let src_bin = root.join("gifski.exe");
+        std::fs::write(&src_bin, b"fake-gifski-binary").unwrap();
+
+        let mgr = PluginManager::with_exe_dir(StoragePaths::new(&data_dir), None);
+        let invalid_non_hex = "g".repeat(64);
+        let too_long = "a".repeat(65);
+
+        for bad_sha in ["", "   ", "\t\n", "abcd", &invalid_non_hex, &too_long] {
+            let err = mgr
+                .install_from_local_file("gifski", &src_bin, Some(bad_sha))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, PluginError::Sha256Mismatch { .. }),
+                "expected Sha256Mismatch for `{bad_sha:?}`, got {err:?}"
+            );
+        }
+        assert!(mgr.load_registry().installed.is_empty());
+
+        // None still installs without SHA-256 verification
+        let rec = mgr
+            .install_from_local_file("gifski", &src_bin, None)
+            .await
+            .unwrap();
+        assert!(rec.binary_path.is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn zip_install_rejects_traversal_and_symlink_entries() {
+        let root = temp_dir("zip-unsafe");
+        let data_dir = root.join("data");
+        let mgr = PluginManager::with_exe_dir(StoragePaths::new(&data_dir), None);
+
+        // 1. Archive with ../ traversal entry
+        let traversal_zip = root.join("traversal.zip");
+        {
+            let f = std::fs::File::create(&traversal_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("../escape.txt", opts).unwrap();
+            writer.write_all(b"escaped").unwrap();
+            writer.finish().unwrap();
+        }
+        let err = mgr
+            .install_from_local_file("gifski", &traversal_zip, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::ExtractFailed { .. }));
+        assert!(!root.join("escape.txt").exists());
+        assert!(!data_dir.join("escape.txt").exists());
+
+        // 2. Archive with Unix symlink entry (S_IFLNK | 0o777)
+        let symlink_zip = root.join("symlink.zip");
+        {
+            let f = std::fs::File::create(&symlink_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o777);
+            writer.add_symlink("gifski", "/etc/passwd", opts).unwrap();
+            writer.finish().unwrap();
+        }
+        let err = mgr
+            .install_from_local_file("gifski", &symlink_zip, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::ExtractFailed { .. }));
+        assert!(mgr.load_registry().installed.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn zip_install_handles_leading_dash_and_unicode_quote_filenames() {
+        let root = temp_dir("zip-valid-names");
+        let data_dir = root.join("data");
+        let mgr = PluginManager::with_exe_dir(StoragePaths::new(&data_dir), None);
+
+        for filename in ["-v.zip", "plugin\u{2019}s.zip"] {
+            let zip_path = root.join(filename);
+            {
+                let f = std::fs::File::create(&zip_path).unwrap();
+                let mut writer = zip::ZipWriter::new(f);
+                let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+                writer.start_file("nested/gifski", opts).unwrap();
+                writer.write_all(b"#!/bin/sh\necho ok\n").unwrap();
+                writer.finish().unwrap();
+            }
+
+            let rec = mgr
+                .install_from_local_file("gifski", &zip_path, None)
+                .await
+                .unwrap();
+            assert!(rec.binary_path.is_file());
+            assert!(rec.binary_path.starts_with(mgr.plugin_dir("gifski")));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&rec.binary_path)
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_ne!(mode & 0o111, 0, "executable bit should be preserved");
+            }
+            assert!(mgr.remove("gifski").unwrap());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolver_skips_symlinks_in_plugin_dir() {
+        let root = temp_dir("resolver-symlink");
+        let data_dir = root.join("data");
+        let outside_bin = root.join("outside-gifski");
+        std::fs::write(&outside_bin, b"outside").unwrap();
+
+        let plugin_dir = data_dir.join("plugins").join("gifski");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_bin, plugin_dir.join("gifski")).unwrap();
+
+        let found = resolver::find_binary_in_dir(&plugin_dir, "gifski");
+        assert_eq!(found, None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

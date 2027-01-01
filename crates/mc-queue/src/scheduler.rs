@@ -1,6 +1,7 @@
 use crate::persistence::{load_queue_file, save_queue_file, QueueError};
 use crate::{
-    compute_batch_stats, open_folder, BatchStats, OutputFile, QueueEvent, SchedulerConfig,
+    compute_batch_stats, open_folder, BatchStats, OutputFile, ProtectedPaths, QueueEvent,
+    SchedulerConfig,
 };
 use mc_core::{
     os::unix_now_secs, CollisionPolicy, ConversionTask, EncodingState, HistoryEntry, HwAccelKind,
@@ -209,11 +210,18 @@ impl BatchScheduler {
         };
         let permits = Arc::new(Semaphore::new(concurrency));
         let snapshot = self.list_tasks().await;
-        let sources = Arc::new(
-            snapshot
-                .iter()
-                .flat_map(ConversionTask::source_paths)
-                .collect::<Vec<_>>(),
+        let protected = Arc::new(
+            if self.config.collision_policy == CollisionPolicy::Overwrite {
+                let sources: Vec<_> = snapshot
+                    .iter()
+                    .flat_map(ConversionTask::source_paths)
+                    .collect();
+                tokio::task::spawn_blocking(move || ProtectedPaths::from_paths(&sources))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                ProtectedPaths::default()
+            },
         );
         let mut pending: Vec<Uuid> = snapshot
             .iter()
@@ -268,10 +276,10 @@ impl BatchScheduler {
                 continue;
             };
 
-            let sources_clone = Arc::clone(&sources);
+            let protected_clone = Arc::clone(&protected);
             let policy = self.config.collision_policy;
             let reserve_res = tokio::task::spawn_blocking(move || {
-                OutputFile::reserve(&desired_output, &sources_clone, policy)
+                OutputFile::reserve_with_protected(&desired_output, &protected_clone, policy)
             })
             .await;
 

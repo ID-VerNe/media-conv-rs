@@ -15,7 +15,7 @@ mod stats;
 pub use config::SchedulerConfig;
 pub use events::QueueEvent;
 pub use os::{cancel_shutdown_command_args, open_folder, reveal_in_folder, shutdown_command_args};
-pub use part_file::{same_path, OutputFile, OutputPlan};
+pub use part_file::{same_path, OutputFile, OutputPlan, ProtectedPaths};
 pub use persistence::QueueError;
 pub use scheduler::BatchScheduler;
 pub use stats::{compute_batch_stats, BatchStats};
@@ -363,8 +363,9 @@ mod tests {
             dir.path(),
             "fake-ffmpeg.sh",
             r#"
-# Last argument is the output temp path; write non-empty bytes so commit succeeds.
+# Last argument is the output temp path (with optional file: prefix); write non-empty bytes so commit succeeds.
 for last; do :; done
+last="${last#file:}"
 sleep 0.05
 printf 'ok' > "$last"
 exit 0
@@ -461,6 +462,7 @@ exit 0
             "fake-ffmpeg-ctrl.sh",
             r#"
 for last; do :; done
+last="${last#file:}"
 sleep 0.25
 printf 'ok' > "$last"
 exit 0

@@ -38,26 +38,85 @@ pub fn build_drawtext_filter(spec: &DrawTextSpec) -> String {
         parts.push(format!("fontfile='{}'", escape_ffmpeg_path(font)));
     }
     parts.push(format!("fontsize={}", spec.font_size.max(1)));
-    parts.push(format!("fontcolor={}", spec.font_color));
-    parts.push(format!("x={}", spec.x));
-    parts.push(format!("y={}", spec.y));
+    parts.push(format!(
+        "fontcolor={}",
+        sanitize_font_color(&spec.font_color)
+    ));
+    parts.push(format!("x='{}'", escape_filter_expr(&spec.x)));
+    parts.push(format!("y='{}'", escape_filter_expr(&spec.y)));
     format!("drawtext={}", parts.join(":"))
 }
 
+fn sanitize_font_color(color: &str) -> &str {
+    let trimmed = color.trim();
+    if !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '#' | '@' | '.'))
+    {
+        trimmed
+    } else {
+        "white"
+    }
+}
+
 pub(crate) fn escape_ffmpeg_path(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "/")
-        .replace(':', "\\:")
-        .replace('\'', "\\'")
-        .replace('[', "\\[")
-        .replace(']', "\\]")
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\0' | '\r' | '\n' => {}
+            '\\' => out.push('/'),
+            ':' => out.push_str("\\:"),
+            '\'' => out.push_str(r"'\\\''"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            ',' => out.push_str("\\,"),
+            ';' => out.push_str("\\;"),
+            '=' => out.push_str("\\="),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 pub(crate) fn escape_filter_value(val: &str) -> String {
-    val.replace('\\', "\\\\")
-        .replace(':', "\\:")
-        .replace('\'', "\\'")
-        .replace('%', "\\%")
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\0' | '\r' | '\n' => {}
+            '\\' => out.push_str("\\\\"),
+            ':' => out.push_str("\\:"),
+            '\'' => out.push_str(r"'\\\''"),
+            '%' => out.push_str("\\%"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            ',' => out.push_str("\\,"),
+            ';' => out.push_str("\\;"),
+            '=' => out.push_str("\\="),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn escape_filter_expr(expr: &str) -> String {
+    let mut out = String::with_capacity(expr.len());
+    for ch in expr.chars() {
+        match ch {
+            '\0' | '\r' | '\n' => {}
+            '\\' => out.push_str("\\\\"),
+            ':' => out.push_str("\\:"),
+            '\'' => out.push_str(r"'\\\''"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            ',' => out.push_str("\\,"),
+            ';' => out.push_str("\\;"),
+            '=' => out.push_str("\\="),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 pub fn build_video_filters(task: &ConversionTask) -> Vec<String> {
@@ -273,5 +332,82 @@ mod tests {
         });
         assert!(dt.contains("text='Hello\\: 100\\%'"));
         assert!(dt.contains("fontfile='C\\:/Windows/Fonts/arial.ttf'"));
+        assert!(dt.contains("fontcolor=white"));
+        assert!(dt.contains("x='10'"));
+        assert!(dt.contains("y='10'"));
+    }
+
+    /// Minimal model of FFmpeg's `av_get_token` single-quote and backslash rules
+    /// at the filtergraph level (splitting on `,` and `;`).
+    fn split_ffmpeg_filtergraph_tokens(graph: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut cur = String::new();
+        let mut chars = graph.chars().peekable();
+        let mut in_single_quote = false;
+        while let Some(ch) = chars.next() {
+            if in_single_quote {
+                if ch == '\'' {
+                    in_single_quote = false;
+                } else {
+                    cur.push(ch);
+                }
+            } else {
+                match ch {
+                    '\'' => in_single_quote = true,
+                    '\\' => {
+                        if let Some(next) = chars.next() {
+                            cur.push(next);
+                        }
+                    }
+                    ',' | ';' => {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                    other => cur.push(other),
+                }
+            }
+        }
+        tokens.push(cur);
+        tokens
+    }
+
+    #[test]
+    fn subtitle_path_with_quotes_and_delimiters_stays_single_filter_token() {
+        let mut task = sample_task();
+        task.edit.subtitle = Some(mc_core::SubtitleSpec {
+            path: PathBuf::from("a',null,format='b;c[0]:d=1\n\r\0.srt"),
+            burn_in: true,
+        });
+        let vf = build_video_filters(&task);
+        assert_eq!(vf.len(), 1);
+        assert!(!vf[0].contains('\n') && !vf[0].contains('\r') && !vf[0].contains('\0'));
+        let tokens = split_ffmpeg_filtergraph_tokens(&vf[0]);
+        assert_eq!(
+            tokens.len(),
+            1,
+            "escaped subtitle filter split into multiple tokens: {tokens:?}"
+        );
+        assert!(tokens[0].starts_with("subtitles="));
+        assert!(tokens[0].contains(r"a\'"));
+    }
+
+    #[test]
+    fn drawtext_blocks_injection_across_all_fields() {
+        let dt = build_drawtext_filter(&DrawTextSpec {
+            text: "hi',null;scale=1:1[x]".into(),
+            x: "10',null:fontcolor=red".into(),
+            y: "20;format=gray\n".into(),
+            font_size: 18,
+            font_color: "red:text=pwned,null".into(),
+            font_file: Some(PathBuf::from("font',null;bad.ttf")),
+        });
+        assert!(!dt.contains('\n') && !dt.contains('\r') && !dt.contains('\0'));
+        let tokens = split_ffmpeg_filtergraph_tokens(&dt);
+        assert_eq!(
+            tokens.len(),
+            1,
+            "drawtext split into multiple filters: {tokens:?}"
+        );
+        assert!(dt.contains("fontcolor=white"));
+        assert!(!dt.contains("text=pwned"));
     }
 }

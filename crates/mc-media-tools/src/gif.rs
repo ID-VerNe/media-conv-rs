@@ -1,9 +1,8 @@
 //! GIF conversion via `gifski` with FFmpeg two-pass `palettegen`/`paletteuse` fallback.
 
 use crate::error::MediaToolError;
-use crate::exec::{
-    ffmpeg_base_args, resolve_optional_tool, run_command, unique_temp_path, validate_fps,
-};
+use crate::exec::{ffmpeg_base_args, resolve_optional_tool, run_command, validate_fps};
+use mc_core::os::{ffmpeg_local_path_lossy, normalize_leading_dash_path_lossy};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -50,7 +49,12 @@ fn push_ffmpeg_gif_input_args(args: &mut Vec<String>, input: &Path, opts: &GifOp
     if let Some(ss) = opts.start_secs {
         args.extend(["-ss".into(), format!("{ss:.3}")]);
     }
-    args.extend(["-i".into(), input.to_string_lossy().into_owned()]);
+    args.extend([
+        "-protocol_whitelist".into(),
+        "file".into(),
+        "-i".into(),
+        ffmpeg_local_path_lossy(input),
+    ]);
     if let Some(dur) = opts.duration_secs {
         args.extend(["-t".into(), format!("{dur:.3}")]);
     }
@@ -69,9 +73,9 @@ pub fn build_gifski_args(frames: &[PathBuf], output: &Path, opts: &GifOptions) -
         args.push("--once".into());
     }
     args.push("-o".into());
-    args.push(output.to_string_lossy().into_owned());
+    args.push(normalize_leading_dash_path_lossy(output));
     for f in frames {
-        args.push(f.to_string_lossy().into_owned());
+        args.push(normalize_leading_dash_path_lossy(f));
     }
     args
 }
@@ -89,7 +93,7 @@ pub fn build_gif_ffmpeg_palette_args(
         "{},palettegen=stats_mode=diff",
         build_gif_video_filter(opts)
     );
-    args.extend(["-vf".into(), vf, palette.to_string_lossy().into_owned()]);
+    args.extend(["-vf".into(), vf, ffmpeg_local_path_lossy(palette)]);
     Ok(args)
 }
 
@@ -103,7 +107,12 @@ pub fn build_gif_ffmpeg_render_args(
     validate_fps(opts.fps)?;
     let mut args = ffmpeg_base_args();
     push_ffmpeg_gif_input_args(&mut args, input, opts);
-    args.extend(["-i".into(), palette.to_string_lossy().into_owned()]);
+    args.extend([
+        "-protocol_whitelist".into(),
+        "file".into(),
+        "-i".into(),
+        ffmpeg_local_path_lossy(palette),
+    ]);
     let filter = format!(
         "{} [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle",
         build_gif_video_filter(opts)
@@ -114,7 +123,7 @@ pub fn build_gif_ffmpeg_render_args(
     } else {
         args.extend(["-loop".into(), "0".into()]);
     }
-    args.push(output.to_string_lossy().into_owned());
+    args.push(ffmpeg_local_path_lossy(output));
     Ok(args)
 }
 
@@ -128,10 +137,9 @@ pub async fn video_to_gif(
     opts: &GifOptions,
 ) -> Result<(), MediaToolError> {
     validate_fps(opts.fps)?;
-    let tmp_dir = unique_temp_path("mc-gif", "");
-    tokio::fs::create_dir_all(&tmp_dir).await?;
+    let tmp_dir = tempfile::Builder::new().prefix("mc-gif-").tempdir()?;
 
-    let frame_pattern = tmp_dir.join("f%05d.png");
+    let frame_pattern = tmp_dir.path().join("f%05d.png");
     let mut ff_args = ffmpeg_base_args();
     push_ffmpeg_gif_input_args(&mut ff_args, input, opts);
     ff_args.extend([
@@ -140,13 +148,10 @@ pub async fn video_to_gif(
         frame_pattern.to_string_lossy().into_owned(),
     ]);
 
-    if let Err(err) = run_command(ffmpeg, &ff_args).await {
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-        return Err(err);
-    }
+    run_command(ffmpeg, &ff_args).await?;
 
     let mut frames: Vec<PathBuf> = Vec::new();
-    let mut rd = tokio::fs::read_dir(&tmp_dir).await?;
+    let mut rd = tokio::fs::read_dir(tmp_dir.path()).await?;
     while let Some(entry) = rd.next_entry().await? {
         let p = entry.path();
         if p.extension().and_then(|e| e.to_str()) == Some("png") {
@@ -157,7 +162,7 @@ pub async fn video_to_gif(
 
     let gs_args = build_gifski_args(&frames, output, opts);
     let gs_res = run_command(gifski, &gs_args).await;
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    drop(tmp_dir);
     gs_res.map(|_| ())
 }
 
@@ -169,15 +174,13 @@ pub async fn video_to_gif_ffmpeg(
     output: &Path,
     opts: &GifOptions,
 ) -> Result<(), MediaToolError> {
-    let palette = unique_temp_path("mc-palette", "png");
+    let tmp_dir = tempfile::Builder::new().prefix("mc-palette-").tempdir()?;
+    let palette = tmp_dir.path().join("palette.png");
     let pass1 = build_gif_ffmpeg_palette_args(input, &palette, opts)?;
-    if let Err(err) = run_command(ffmpeg, &pass1).await {
-        let _ = tokio::fs::remove_file(&palette).await;
-        return Err(err);
-    }
+    run_command(ffmpeg, &pass1).await?;
     let pass2 = build_gif_ffmpeg_render_args(input, &palette, output, opts)?;
     let res = run_command(ffmpeg, &pass2).await;
-    let _ = tokio::fs::remove_file(&palette).await;
+    drop(tmp_dir);
     res.map(|_| ())
 }
 
@@ -266,6 +269,49 @@ mod tests {
         assert!(
             build_gif_ffmpeg_palette_args(Path::new("in.mp4"), Path::new("pal.png"), &opts)
                 .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gif_ffmpeg_uses_exclusive_private_tempdir_for_palette() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("args.log");
+        let stub = dir.path().join("stub-ffmpeg.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nexit 0\n",
+            log_file.display()
+        );
+        std::fs::write(&stub, script).unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        video_to_gif_ffmpeg(
+            stub.to_str().unwrap(),
+            &dir.path().join("in.mp4"),
+            &dir.path().join("out.gif"),
+            &GifOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("-protocol_whitelist\nfile\n-i\nfile:"));
+        // Palette must be placed inside a private mc-palette-* directory, not directly in TMPDIR.
+        let palette_line = logged
+            .lines()
+            .find(|l| l.ends_with("/palette.png"))
+            .expect("expected palette.png inside private tempdir");
+        assert!(palette_line.contains("mc-palette-"));
+        let palette_dir = Path::new(palette_line.trim_start_matches("file:"))
+            .parent()
+            .unwrap();
+        assert!(
+            !palette_dir.exists(),
+            "private palette tempdir should be cleaned up after exit"
         );
     }
 }

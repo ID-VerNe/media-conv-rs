@@ -1,6 +1,7 @@
 //! Media container and stream probing via `ffprobe -print_format json`.
 
 use crate::error::FfmpegError;
+use mc_core::os::ffmpeg_local_path;
 use mc_core::{AudioStreamInfo, MediaInfo, SubtitleStreamInfo, VideoStreamInfo};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -9,17 +10,22 @@ use tokio::process::Command;
 
 /// Probe media container and streams via `ffprobe -print_format json`.
 pub async fn probe_media(ffprobe: &str, path: &Path) -> Result<MediaInfo, FfmpegError> {
+    let local_path =
+        ffmpeg_local_path(path).map_err(|msg| FfmpegError::InvalidStreams(msg.into()))?;
     let output = Command::new(ffprobe)
         .kill_on_drop(true)
         .args([
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file",
             "-print_format",
             "json",
             "-show_format",
             "-show_streams",
+            "-i",
         ])
-        .arg(path)
+        .arg(&local_path)
         .output()
         .await
         .map_err(|source| FfmpegError::Spawn {

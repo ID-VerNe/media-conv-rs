@@ -4,6 +4,7 @@ use crate::args::build_ffmpeg_args;
 use crate::error::{FfmpegError, StderrTail, STDERR_TAIL_LINES};
 use crate::hw_caps::HardwareCaps;
 use crate::progress::ProgressParser;
+use crate::runner::validate_task_args;
 use mc_core::{ConversionTask, ProgressUpdate};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -194,6 +195,7 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
     cancel: watch::Receiver<bool>,
     mut on_progress: F,
 ) -> Result<(), FfmpegError> {
+    validate_task_args(task)?;
     let prefix = format!("mc-2pass-{}-", task.id);
     let temp_dir =
         tokio::task::spawn_blocking(move || tempfile::Builder::new().prefix(&prefix).tempdir())
@@ -327,7 +329,7 @@ mod tests {
         assert!(p2.windows(2).any(|w| w == ["-b:v", "1500k"]));
         assert!(p2.windows(2).any(|w| w == ["-pass", "2"]));
         assert!(p2.windows(2).any(|w| w == ["-c:a", "aac"]));
-        assert_eq!(p2.last().map(String::as_str), Some("out.mp4"));
+        assert_eq!(p2.last().map(String::as_str), Some("file:out.mp4"));
     }
 
     #[cfg(unix)]

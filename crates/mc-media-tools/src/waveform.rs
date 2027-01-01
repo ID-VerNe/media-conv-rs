@@ -2,6 +2,7 @@
 
 use crate::error::MediaToolError;
 use crate::exec::{ffmpeg_base_args, resolve_optional_tool, run_command};
+use mc_core::os::ffmpeg_local_path;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -76,15 +77,21 @@ pub fn build_waveform_ffmpeg_args(
         "showwavespic=s={}x{}:split_channels={split}",
         opts.width, opts.height
     );
+    let local_input =
+        ffmpeg_local_path(input).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
+    let local_output =
+        ffmpeg_local_path(output).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
     let mut args = ffmpeg_base_args();
     args.extend([
+        "-protocol_whitelist".into(),
+        "file".into(),
         "-i".into(),
-        input.to_string_lossy().into_owned(),
+        local_input,
         "-filter_complex".into(),
         filter,
         "-frames:v".into(),
         "1".into(),
-        output.to_string_lossy().into_owned(),
+        local_output,
     ]);
     Ok(args)
 }

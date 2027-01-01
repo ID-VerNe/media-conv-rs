@@ -1,5 +1,5 @@
 //! UI ownership of queue runs and request-scoped results.
-use crate::state::{AppState, AppView, StreamProbe, UiTaskItem};
+use crate::state::{AppState, StreamProbe, UiTaskItem};
 use crate::worker::{Export, UiEvent, WorkerBridge, WorkerCommand};
 use mc_core::{ConversionTask, TaskState};
 use mc_queue::{QueueEvent, SchedulerConfig};
@@ -20,6 +20,53 @@ impl AppState {
             request,
             force_refresh,
         });
+    }
+    pub fn refresh_plugins(&mut self, worker: &WorkerBridge) {
+        let request = Uuid::new_v4();
+        self.settings.plugin_request = Some(request);
+        self.settings.last_plugin_tools = self.settings.saved.tools.clone();
+        worker.send(WorkerCommand::ListPlugins {
+            request,
+            custom_paths: self.settings.plugin_custom_paths(),
+        });
+    }
+    pub fn refresh_shell_menu(&mut self, worker: &WorkerBridge) {
+        let request = Uuid::new_v4();
+        self.settings.shell_menu_request = Some(request);
+        worker.send(WorkerCommand::QueryShellMenu { request });
+    }
+    pub fn refresh_settings(&mut self, worker: &WorkerBridge) {
+        self.settings.needs_settings_refresh = false;
+        self.refresh_plugins(worker);
+        self.refresh_shell_menu(worker);
+    }
+    pub fn remove_plugin(&mut self, worker: &WorkerBridge, id: String) {
+        if self.settings.plugin_remove_request.is_some() {
+            return;
+        }
+        let request = Uuid::new_v4();
+        self.settings.plugin_remove_request = Some(request);
+        worker.send(WorkerCommand::RemovePlugin {
+            request,
+            id,
+            custom_paths: self.settings.plugin_custom_paths(),
+        });
+    }
+    pub fn register_shell_menu(&mut self, worker: &WorkerBridge) {
+        if self.settings.shell_menu_mutate_request.is_some() {
+            return;
+        }
+        let request = Uuid::new_v4();
+        self.settings.shell_menu_mutate_request = Some(request);
+        worker.send(WorkerCommand::RegisterShellMenu { request });
+    }
+    pub fn unregister_shell_menu(&mut self, worker: &WorkerBridge) {
+        if self.settings.shell_menu_mutate_request.is_some() {
+            return;
+        }
+        let request = Uuid::new_v4();
+        self.settings.shell_menu_mutate_request = Some(request);
+        worker.send(WorkerCommand::UnregisterShellMenu { request });
     }
     pub fn export(&mut self, worker: &WorkerBridge, input: PathBuf, output: PathBuf, kind: Export) {
         if self.exporting.contains_key(&self.view) {
@@ -61,6 +108,7 @@ impl AppState {
             saved_tracks: None,
             crop_to_fill: task.crop_to_fill,
         });
+        self.queue.invalidate_all();
         self.start(worker, vec![task]);
     }
     pub fn start(&mut self, worker: &WorkerBridge, tasks: Vec<ConversionTask>) {
@@ -81,6 +129,7 @@ impl AppState {
             t.speed = None;
             t.eta_secs = None;
         }
+        self.queue.invalidate_all();
         worker.send(WorkerCommand::RunBatch {
             run,
             tasks,
@@ -105,6 +154,7 @@ impl AppState {
                 self.queue.removing.insert(id);
             }
             t.state = TaskState::Cancelling;
+            self.queue.invalidate_all();
             worker.send(WorkerCommand::CancelTask(id));
         }
     }
@@ -128,6 +178,7 @@ impl AppState {
                     self.remove_matching(|t| t.id == id);
                 }
             }
+            self.queue.invalidate_all();
         }
     }
     pub fn receive(&mut self, event: UiEvent) {
@@ -140,6 +191,7 @@ impl AppState {
                         t.id == task_id && t.state != TaskState::Idle && !t.state.is_terminal()
                     }) {
                         t.output_path = path;
+                        self.queue.invalidate_all();
                     }
                 }
                 QueueEvent::StateChanged {
@@ -202,6 +254,7 @@ impl AppState {
                     self.queue.clearing = false;
                     self.queue.summary = None;
                 }
+                self.queue.invalidate_all();
             }
             StreamsProbed { request, result } => self.finish_stream_probe(request, result),
             MetadataLoaded(id, input, result) => self.metadata.finish(id, input, result),
@@ -218,6 +271,7 @@ impl AppState {
                 {
                     row.result = Some(result);
                     row.pending = false;
+                    self.images.invalidate_cache();
                 }
             }
             ImagesEnded(result) => {
@@ -226,6 +280,7 @@ impl AppState {
                 for row in &mut self.images.inputs {
                     row.pending = false;
                 }
+                self.images.invalidate_cache();
             }
             ToolsProbed(id, caps, tools) if self.settings.request == Some(id) => {
                 self.settings.request = None;
@@ -236,14 +291,111 @@ impl AppState {
                 self.settings.checking_update = false;
                 self.settings.update_status = Some(res);
             }
-            PluginInstalled(res) if self.view == AppView::Settings => {
-                self.status_message = match res {
+            PluginInstalled {
+                result,
+                plugins_dir,
+                statuses,
+            } => {
+                if !plugins_dir.as_os_str().is_empty() {
+                    self.settings.plugins_dir = plugins_dir;
+                }
+                self.settings.plugin_statuses = statuses;
+                self.settings.plugin_request = None;
+                self.status_message = match result {
                     Ok(path) => format!("{}: {path}", l.text("插件已安装", "Plugin installed")),
                     Err(e) => format!(
                         "{}: {e}",
                         l.text("无法安装，请检查文件", "Check the plugin file")
                     ),
+                };
+            }
+            PluginsListed {
+                request,
+                plugins_dir,
+                statuses,
+            } if self.settings.plugin_request == Some(request) => {
+                self.settings.plugin_request = None;
+                if !plugins_dir.as_os_str().is_empty() {
+                    self.settings.plugins_dir = plugins_dir;
                 }
+                self.settings.plugin_statuses = statuses;
+            }
+            PluginRemoved {
+                request,
+                result,
+                plugins_dir,
+                statuses,
+            } if self.settings.plugin_remove_request == Some(request) => {
+                self.settings.plugin_remove_request = None;
+                self.settings.plugin_request = None;
+                if !plugins_dir.as_os_str().is_empty() {
+                    self.settings.plugins_dir = plugins_dir;
+                }
+                self.settings.plugin_statuses = statuses;
+                if let Err(e) = result {
+                    self.status_message = format!(
+                        "{}: {e}",
+                        l.text(
+                            "卸载插件失败，请检查权限",
+                            "Cannot remove plugin. Check permissions"
+                        )
+                    );
+                }
+            }
+            ShellMenuQueried {
+                request,
+                registered,
+            } if self.settings.shell_menu_request == Some(request) => {
+                self.settings.shell_menu_request = None;
+                self.settings.shell_menu_registered = registered;
+            }
+            ShellMenuRegistered {
+                request,
+                result,
+                registered,
+            } if self.settings.shell_menu_mutate_request == Some(request) => {
+                self.settings.shell_menu_mutate_request = None;
+                self.settings.shell_menu_request = None;
+                self.settings.shell_menu_registered = registered;
+                self.status_message = match result {
+                    Ok(n) => l
+                        .text(
+                            &format!("已为 {n} 种扩展名注册右键菜单。"),
+                            &format!("Registered context menu for {n} extensions."),
+                        )
+                        .into(),
+                    Err(e) => format!(
+                        "{}: {e}",
+                        l.text(
+                            "注册右键菜单失败，请检查权限",
+                            "Cannot register the context menu. Check permissions"
+                        )
+                    ),
+                };
+            }
+            ShellMenuUnregistered {
+                request,
+                result,
+                registered,
+            } if self.settings.shell_menu_mutate_request == Some(request) => {
+                self.settings.shell_menu_mutate_request = None;
+                self.settings.shell_menu_request = None;
+                self.settings.shell_menu_registered = registered;
+                self.status_message = match result {
+                    Ok(n) => l
+                        .text(
+                            &format!("已为 {n} 种扩展名移除右键菜单。"),
+                            &format!("Removed context menu from {n} extensions."),
+                        )
+                        .into(),
+                    Err(e) => format!(
+                        "{}: {e}",
+                        l.text(
+                            "移除右键菜单失败，请检查权限",
+                            "Cannot remove the context menu. Check permissions"
+                        )
+                    ),
+                };
             }
             _ => {}
         }

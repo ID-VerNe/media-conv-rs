@@ -2,6 +2,8 @@
 //! flat `<Strings>` structure documented in `docs/01-ui-interaction-spec.md`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,17 +43,16 @@ impl Lang {
     }
 }
 
-/// Lookup a localized string by dot-namespaced key.
+static ZH_CN_MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+static EN_US_MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+
+/// Lookup a localized string by dot-namespaced key in O(1) average time.
 pub fn tr(lang: Lang, key: &str) -> &'static str {
-    let table = match lang {
-        Lang::ZhCn => ZH_CN,
-        Lang::EnUs => EN_US,
+    let map = match lang {
+        Lang::ZhCn => ZH_CN_MAP.get_or_init(|| ZH_CN.iter().copied().collect()),
+        Lang::EnUs => EN_US_MAP.get_or_init(|| EN_US.iter().copied().collect()),
     };
-    table
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| *v)
-        .unwrap_or("<?>")
+    map.get(key).copied().unwrap_or("<?>")
 }
 
 pub const ZH_CN: &[(&str, &str)] = &[
@@ -468,5 +469,15 @@ mod tests {
         assert_eq!(tr(Lang::ZhCn, "nav.convert"), "格式转换");
         assert_eq!(tr(Lang::EnUs, "nav.convert"), "Convert");
         assert_eq!(tr(Lang::EnUs, "nonexistent.key"), "<?>");
+    }
+
+    #[test]
+    fn indexed_lookup_matches_every_table_entry() {
+        for &(k, v) in ZH_CN {
+            assert_eq!(tr(Lang::ZhCn, k), v, "ZH_CN mismatch for {k}");
+        }
+        for &(k, v) in EN_US {
+            assert_eq!(tr(Lang::EnUs, k), v, "EN_US mismatch for {k}");
+        }
     }
 }
