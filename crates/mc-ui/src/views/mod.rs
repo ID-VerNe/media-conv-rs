@@ -206,6 +206,10 @@ pub fn render_main_view(
                 convert::render(ui, state, worker, palette);
                 return;
             }
+            if state.view == AppView::Images {
+                images::render(ui, state, worker, palette);
+                return;
+            }
             egui::ScrollArea::vertical()
                 .id_salt(state.view)
                 .animated(false)
@@ -411,6 +415,31 @@ pub(super) fn path_picker_row(
     .inner
 }
 
+pub(super) fn preview_output_paths(
+    entries: impl IntoIterator<Item = (std::path::PathBuf, bool)>,
+    policy: CollisionPolicy,
+) -> (usize, Vec<std::path::PathBuf>) {
+    let mut plan = mc_queue::OutputPlan::default();
+    let mut conflicts = 0;
+    let paths = entries
+        .into_iter()
+        .map(|(path, included)| {
+            if included {
+                if let Ok(Some(next)) = plan.allocate(&path, CollisionPolicy::AutoRename) {
+                    if next != path {
+                        conflicts += 1;
+                    }
+                    if policy == CollisionPolicy::AutoRename {
+                        return next;
+                    }
+                }
+            }
+            path
+        })
+        .collect();
+    (conflicts, paths)
+}
+
 fn skipped(lang: Lang) -> &'static str {
     lang.text(
         "已跳过：同名目标已存在，原文件未改动。",
@@ -587,4 +616,48 @@ pub(super) fn open_folder_in_os(dir: &std::path::Path) {
 
 pub(super) fn reveal_file_in_os(file: &std::path::Path) {
     let _ = mc_core::os::reveal_in_folder(file);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_output_paths;
+    use mc_core::CollisionPolicy;
+
+    #[test]
+    fn preview_output_paths_handles_duplicates_disk_collisions_exclusions_and_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("clip.mp4");
+        std::fs::write(&existing, b"existing").unwrap();
+        let fresh = dir.path().join("fresh.mp4");
+
+        // AutoRename: existing + duplicate + excluded item + fresh
+        let items = vec![
+            (existing.clone(), true),
+            (existing.clone(), true),
+            (existing.clone(), false), // excluded: untouched, no conflict counted
+            (fresh.clone(), true),
+        ];
+        let (conflicts, paths) = preview_output_paths(items.clone(), CollisionPolicy::AutoRename);
+        assert_eq!(conflicts, 2);
+        assert_eq!(paths[0], dir.path().join("clip (1).mp4"));
+        assert_eq!(paths[1], dir.path().join("clip (2).mp4"));
+        assert_eq!(paths[2], existing);
+        assert_eq!(paths[3], fresh);
+
+        // Skip: collisions increment conflict count and keep original path for display
+        let (conflicts, paths) = preview_output_paths(items.clone(), CollisionPolicy::Skip);
+        assert_eq!(conflicts, 2);
+        assert_eq!(paths[0], existing);
+        assert_eq!(paths[1], existing);
+        assert_eq!(paths[2], existing);
+        assert_eq!(paths[3], fresh);
+
+        // Overwrite: existing on-disk file counts as conflict; second duplicate also collides
+        let (conflicts, paths) = preview_output_paths(items, CollisionPolicy::Overwrite);
+        assert_eq!(conflicts, 2);
+        assert_eq!(paths[0], existing);
+        assert_eq!(paths[1], existing);
+        assert_eq!(paths[2], existing);
+        assert_eq!(paths[3], fresh);
+    }
 }

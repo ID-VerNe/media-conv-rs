@@ -12,14 +12,17 @@ use mc_media_tools::{
     read_metadata, video_to_gif_auto, write_metadata_ffmpeg, GifOptions, ImageConvertOptions,
     MediaTags, WaveformOptions,
 };
-use mc_queue::{BatchScheduler, OutputFile, QueueEvent, SchedulerConfig};
+use mc_queue::{BatchScheduler, OutputFile, ProtectedPaths, QueueEvent, SchedulerConfig};
 use mc_update::{check_latest_release, current_version, is_release_newer, GITHUB_REPO};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     time::Duration,
 };
 use uuid::Uuid;
+
+pub(crate) const PROGRESS_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
 
 pub enum Export {
     Thumbnail(f64),
@@ -70,6 +73,25 @@ pub enum WorkerCommand {
     InstallPluginLocal {
         id: String,
         source_path: PathBuf,
+        custom_paths: BTreeMap<String, PathBuf>,
+    },
+    ListPlugins {
+        request: Uuid,
+        custom_paths: BTreeMap<String, PathBuf>,
+    },
+    RemovePlugin {
+        request: Uuid,
+        id: String,
+        custom_paths: BTreeMap<String, PathBuf>,
+    },
+    QueryShellMenu {
+        request: Uuid,
+    },
+    RegisterShellMenu {
+        request: Uuid,
+    },
+    UnregisterShellMenu {
+        request: Uuid,
     },
     ReadMetadata {
         request: Uuid,
@@ -92,7 +114,36 @@ pub enum UiEvent {
     ImagesEnded(Result<(), String>),
     ToolsProbed(Uuid, HardwareCaps, Vec<ToolProbeEntry>),
     UpdateChecked(Result<(String, bool), String>),
-    PluginInstalled(Result<String, String>),
+    PluginInstalled {
+        result: Result<String, String>,
+        plugins_dir: PathBuf,
+        statuses: Vec<mc_plugins::PluginStatus>,
+    },
+    PluginsListed {
+        request: Uuid,
+        plugins_dir: PathBuf,
+        statuses: Vec<mc_plugins::PluginStatus>,
+    },
+    PluginRemoved {
+        request: Uuid,
+        result: Result<bool, String>,
+        plugins_dir: PathBuf,
+        statuses: Vec<mc_plugins::PluginStatus>,
+    },
+    ShellMenuQueried {
+        request: Uuid,
+        registered: bool,
+    },
+    ShellMenuRegistered {
+        request: Uuid,
+        result: Result<usize, String>,
+        registered: bool,
+    },
+    ShellMenuUnregistered {
+        request: Uuid,
+        result: Result<usize, String>,
+        registered: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -102,8 +153,13 @@ struct EventSender {
 }
 impl EventSender {
     fn send(&self, event: UiEvent) {
+        let is_progress = matches!(event, UiEvent::Queue(_, QueueEvent::Progress(_)));
         if self.tx.send(event).is_ok() {
-            self.ctx.request_repaint();
+            if is_progress {
+                self.ctx.request_repaint_after(PROGRESS_REPAINT_INTERVAL);
+            } else {
+                self.ctx.request_repaint();
+            }
         }
     }
 }
@@ -296,11 +352,17 @@ async fn process(cmd: WorkerCommand, tx: EventSender) {
                 return;
             }
             protected.extend(inputs.iter().map(|(_, p)| p.clone()));
+            let protected_index = if policy == CollisionPolicy::Overwrite {
+                ProtectedPaths::from_paths(&protected)
+            } else {
+                ProtectedPaths::default()
+            };
             for (id, path) in inputs {
                 let dest = image_target(&output_dir, &path, opts.format.extension());
                 let result = async {
                     let Some(out) =
-                        OutputFile::reserve(&dest, &protected, policy).map_err(message)?
+                        OutputFile::reserve_with_protected(&dest, &protected_index, policy)
+                            .map_err(message)?
                     else {
                         return Ok(None);
                     };
@@ -356,13 +418,120 @@ async fn process(cmd: WorkerCommand, tx: EventSender) {
             .and_then(|r| r);
             tx.send(UiEvent::UpdateChecked(result));
         }
-        InstallPluginLocal { id, source_path } => {
+        InstallPluginLocal {
+            id,
+            source_path,
+            custom_paths,
+        } => {
             let result = mc_plugins::PluginManager::default_manager()
                 .install_from_local_file(&id, &source_path, None)
                 .await
                 .map(|r| r.binary_path.display().to_string())
                 .map_err(message);
-            tx.send(UiEvent::PluginInstalled(result));
+            let (plugins_dir, statuses) = tokio::task::spawn_blocking(move || {
+                let mgr = mc_plugins::PluginManager::default_manager();
+                let dir = mgr.plugins_dir();
+                let list = mgr.list_statuses(&custom_paths);
+                (dir, list)
+            })
+            .await
+            .unwrap_or_default();
+            tx.send(UiEvent::PluginInstalled {
+                result,
+                plugins_dir,
+                statuses,
+            });
+        }
+        ListPlugins {
+            request,
+            custom_paths,
+        } => {
+            let (plugins_dir, statuses) = tokio::task::spawn_blocking(move || {
+                let mgr = mc_plugins::PluginManager::default_manager();
+                let dir = mgr.plugins_dir();
+                let list = mgr.list_statuses(&custom_paths);
+                (dir, list)
+            })
+            .await
+            .unwrap_or_default();
+            tx.send(UiEvent::PluginsListed {
+                request,
+                plugins_dir,
+                statuses,
+            });
+        }
+        RemovePlugin {
+            request,
+            id,
+            custom_paths,
+        } => {
+            let id_clone = id.clone();
+            let (result, plugins_dir, statuses) = tokio::task::spawn_blocking(move || {
+                let mgr = mc_plugins::PluginManager::default_manager();
+                let res = mgr.remove(&id_clone).map_err(message);
+                let dir = mgr.plugins_dir();
+                let list = mgr.list_statuses(&custom_paths);
+                (res, dir, list)
+            })
+            .await
+            .unwrap_or_else(|e| (Err(message(e)), PathBuf::new(), Vec::new()));
+            tx.send(UiEvent::PluginRemoved {
+                request,
+                result,
+                plugins_dir,
+                statuses,
+            });
+        }
+        QueryShellMenu { request } => {
+            let registered = tokio::task::spawn_blocking(|| {
+                std::env::current_exe()
+                    .ok()
+                    .map(|p| mc_core::shell_menu::is_registered_for(&p, ".mp4"))
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            tx.send(UiEvent::ShellMenuQueried {
+                request,
+                registered,
+            });
+        }
+        RegisterShellMenu { request } => {
+            let (result, registered) = tokio::task::spawn_blocking(|| {
+                let exe = std::env::current_exe().map_err(message);
+                match exe {
+                    Ok(p) => {
+                        let res = mc_core::shell_menu::register_context_menu(&p).map_err(message);
+                        let reg = mc_core::shell_menu::is_registered_for(&p, ".mp4");
+                        (res, reg)
+                    }
+                    Err(e) => (Err(e), false),
+                }
+            })
+            .await
+            .unwrap_or_else(|e| (Err(message(e)), false));
+            tx.send(UiEvent::ShellMenuRegistered {
+                request,
+                result,
+                registered,
+            });
+        }
+        UnregisterShellMenu { request } => {
+            let (result, registered) = tokio::task::spawn_blocking(|| {
+                let res = mc_core::shell_menu::unregister_context_menu().map_err(message);
+                let reg = std::env::current_exe()
+                    .ok()
+                    .map(|p| mc_core::shell_menu::is_registered_for(&p, ".mp4"))
+                    .unwrap_or(false);
+                (res, reg)
+            })
+            .await
+            .unwrap_or_else(|e| (Err(message(e)), false));
+            tx.send(UiEvent::ShellMenuUnregistered {
+                request,
+                result,
+                registered,
+            });
         }
         _ => unreachable!("queue control must be ordered"),
     }
@@ -731,5 +900,63 @@ mod tests {
         }
         let err = convert(vec![(bad_id, bad)], &good).await;
         assert!(matches!(err.as_slice(), [UiEvent::ImagesEnded(Err(_))]));
+    }
+
+    #[test]
+    fn progress_events_throttle_repaints_while_state_changes_repaint_immediately() {
+        let ctx = eframe::egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let sender = EventSender {
+            tx,
+            ctx: ctx.clone(),
+        };
+        let run = Uuid::new_v4();
+        let task_id = Uuid::new_v4();
+        // Warm up initial egui layout frames so repaint_delay reflects our sender call.
+        for _ in 0..2 {
+            let _ = ctx.run(Default::default(), |_| {});
+        }
+
+        let progress_out = ctx.run(Default::default(), |_| {
+            sender.send(UiEvent::Queue(
+                run,
+                mc_queue::QueueEvent::Progress(mc_core::ProgressUpdate {
+                    task_id,
+                    percent: 42.0,
+                    out_time_secs: 4.2,
+                    fps: Some(30.0),
+                    speed: Some(1.5),
+                    bitrate_kbps: Some(2500.0),
+                    eta_secs: Some(10.0),
+                }),
+            ));
+        });
+        let progress_delay =
+            progress_out.viewport_output[&eframe::egui::ViewportId::ROOT].repaint_delay;
+        assert!(
+            progress_delay > Duration::ZERO && progress_delay <= PROGRESS_REPAINT_INTERVAL,
+            "expected throttled repaint delay, got {progress_delay:?}"
+        );
+
+        let state_out = ctx.run(Default::default(), |_| {
+            sender.send(UiEvent::Queue(
+                run,
+                mc_queue::QueueEvent::StateChanged {
+                    task_id,
+                    state: mc_core::TaskState::Finished,
+                    error: None,
+                },
+            ));
+        });
+        let state_delay = state_out.viewport_output[&eframe::egui::ViewportId::ROOT].repaint_delay;
+        assert_eq!(state_delay, Duration::ZERO);
+
+        let ended_out = ctx.run(Default::default(), |_| {
+            sender.send(UiEvent::BatchEnded(run, Vec::new()));
+        });
+        let ended_delay = ended_out.viewport_output[&eframe::egui::ViewportId::ROOT].repaint_delay;
+        assert_eq!(ended_delay, Duration::ZERO);
+
+        assert_eq!(rx.try_iter().count(), 3);
     }
 }

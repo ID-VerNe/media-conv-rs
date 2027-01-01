@@ -2,7 +2,9 @@
 
 use super::card_frame_styled;
 use crate::i18n::{tr, Lang};
-use crate::state::{AppState, AppView, StreamProbe, UiTaskItem};
+use crate::state::{
+    AppState, AppView, PresetConfirmCache, PresetPreviewRow, StreamProbe, UiTaskItem,
+};
 use crate::theme::SemanticPalette;
 use eframe::egui::{self, RichText, Ui};
 use mc_presets::PresetCategory;
@@ -131,7 +133,7 @@ fn indices(s: &mc_core::StreamSelection) -> impl Iterator<Item = u32> + '_ {
         .copied()
 }
 
-fn preview_tracks(ui: &mut Ui, l: Lang, row: &UiTaskItem, preset: &mc_presets::Preset) {
+fn preview_tracks_text(l: Lang, row: &UiTaskItem, preset: &mc_presets::Preset) -> String {
     let mut next = row.clone();
     next.set_preset(preset);
     let label = |index| {
@@ -164,7 +166,7 @@ fn preview_tracks(ui: &mut Ui, l: Lang, row: &UiTaskItem, preset: &mc_presets::P
     if keep.is_empty() {
         keep.push(tr(l, "tracks.auto").into());
     }
-    ui.label(format!(
+    format!(
         "{}: {} · {}: {}",
         l.text("保留", "Keep"),
         keep.join(", "),
@@ -174,23 +176,44 @@ fn preview_tracks(ui: &mut Ui, l: Lang, row: &UiTaskItem, preset: &mc_presets::P
         } else {
             omit.join(", ")
         }
-    ));
+    )
 }
 
 pub(super) fn confirm(ctx: &egui::Context, state: &mut AppState) {
     let Some((row, pid)) = state.queue.preset.clone() else {
+        state.queue.preset_preview = None;
         return;
     };
-    let Ok(pr) = state.catalog.get(&pid) else {
+    let Ok(pr) = state.catalog.get(&pid).cloned() else {
+        state.queue.preset_preview = None;
         return;
     };
     let l = state.settings.lang;
-    let rows: Vec<_> = state
-        .tasks
-        .iter()
-        .filter(|t| t.can_edit() && (row.is_none() || row == Some(t.id)))
-        .collect();
+    let cache_hit = state
+        .queue
+        .preset_preview
+        .as_ref()
+        .is_some_and(|c| c.row == row && c.preset_id == pid && c.lang == l);
+    if !cache_hit {
+        let rows = state
+            .tasks
+            .iter()
+            .filter(|t| t.can_edit() && (row.is_none() || row == Some(t.id)))
+            .map(|t| PresetPreviewRow {
+                input_label: t.inputs[0].display().to_string(),
+                keep_custom_size: t.edit.scale.is_some(),
+                track_summary: preview_tracks_text(l, t, &pr),
+            })
+            .collect();
+        state.queue.preset_preview = Some(PresetConfirmCache {
+            row,
+            preset_id: pid.clone(),
+            lang: l,
+            rows,
+        });
+    }
     let mut apply = false;
+    let mut close = false;
     let modal =
         egui::Modal::new("preset_change".into()).show(ctx, |ui| {
             ui.set_width(470.);
@@ -200,10 +223,16 @@ pub(super) fn confirm(ctx: &egui::Context, state: &mut AppState) {
             } else {
                 l.text("仅此任务", "This task only")
             };
+            let preview_rows = state
+                .queue
+                .preset_preview
+                .as_ref()
+                .map(|c| c.rows.as_slice())
+                .unwrap_or(&[]);
             ui.label(format!(
                 "{}: {} · {scope}",
                 l.text("影响任务数", "Affected tasks"),
-                rows.len()
+                preview_rows.len()
             ));
             if let Some((w, h)) = pr.scale.as_ref().and_then(|s| s.width.zip(s.height)) {
                 ui.label(format!("{w}×{h} · {}", l.text(
@@ -211,41 +240,55 @@ pub(super) fn confirm(ctx: &egui::Context, state: &mut AppState) {
                 "Fit and pad by default. Choose crop on the row. Custom sizes take priority.",
             )));
             }
-            egui::ScrollArea::vertical()
-                .max_height(235.)
-                .show(ui, |ui| {
-                    for t in &rows {
-                        ui.label(t.inputs[0].display().to_string());
-                        if t.edit.scale.is_some() {
+            let row_height = if preview_rows.iter().any(|r| r.keep_custom_size) {
+                58.0
+            } else {
+                40.0
+            };
+            egui::ScrollArea::vertical().max_height(235.).show_rows(
+                ui,
+                row_height,
+                preview_rows.len(),
+                |ui, range| {
+                    for entry in &preview_rows[range] {
+                        ui.label(&entry.input_label);
+                        if entry.keep_custom_size {
                             ui.label(l.text("保留手动尺寸", "Keep custom size"));
                         }
-                        preview_tracks(ui, l, t, pr);
+                        ui.label(&entry.track_summary);
                     }
-                });
+                },
+            );
             ui.horizontal(|ui| {
                 if ui.button(tr(l, "action.cancel")).clicked() {
-                    state.queue.preset = None;
+                    close = true;
                 }
                 apply = ui.button(tr(l, "action.apply")).clicked();
             });
         });
-    if modal.should_close() {
+    if close || modal.should_close() {
         state.queue.preset = None;
+        state.queue.preset_preview = None;
     }
     if apply {
-        state.queue.undo_preset = Some((
-            state.selected_preset_id.clone(),
-            rows.into_iter().cloned().collect(),
-        ));
+        let affected: Vec<UiTaskItem> = state
+            .tasks
+            .iter()
+            .filter(|t| t.can_edit() && (row.is_none() || row == Some(t.id)))
+            .cloned()
+            .collect();
+        state.queue.undo_preset = Some((state.selected_preset_id.clone(), affected));
         if let Some(id) = row {
             if let Some(t) = state.tasks.iter_mut().find(|t| t.id == id) {
-                t.set_preset(pr);
+                t.set_preset(&pr);
             }
         } else {
             state.apply_batch_preset(&pid);
             state.selected_preset_inspect = Some(pid);
         }
         state.queue.preset = None;
+        state.queue.preset_preview = None;
+        state.queue.invalidate_all();
         state.navigate(AppView::Convert);
     }
 }
@@ -268,5 +311,7 @@ pub(super) fn undo(state: &mut AppState) {
                 }
             }
         }
+        state.queue.preset_preview = None;
+        state.queue.invalidate_all();
     }
 }
