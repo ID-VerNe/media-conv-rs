@@ -6,6 +6,7 @@ use crate::filters::{
 use crate::hw_caps::{select_hwaccel_decode, HardwareCaps};
 use crate::remux::can_lossless_remux;
 use crate::streams::{build_stream_map_args, copy_embedded_subtitles};
+use mc_core::os::{ffmpeg_local_path_lossy, is_safe_ffmpeg_token};
 use mc_core::{AudioCodec, ConversionTask, HwAccelKind, MediaInfo, VideoCodec};
 use std::path::Path;
 
@@ -142,28 +143,28 @@ pub fn build_ffmpeg_args_with_options(
     }
 
     if let Some(list_path) = concat_list_path {
+        push_kv(&mut args, "-protocol_whitelist", "file");
         push_kv(&mut args, "-f", "concat");
         push_kv(&mut args, "-safe", "0");
-        push_kv(&mut args, "-i", list_path.to_string_lossy().into_owned());
+        push_kv(&mut args, "-i", ffmpeg_local_path_lossy(list_path));
     } else if let Some(first) = task.inputs.first() {
-        push_kv(&mut args, "-i", first.to_string_lossy().into_owned());
+        push_kv(&mut args, "-protocol_whitelist", "file,pipe");
+        push_kv(&mut args, "-i", ffmpeg_local_path_lossy(first));
     }
 
     // Track extra inputs (watermark image, soft subtitle file).
     let mut next_input_idx = 1usize;
     let watermark_input_idx = task.edit.watermark.as_ref().map(|wm| {
-        push_kv(
-            &mut args,
-            "-i",
-            wm.image_path.to_string_lossy().into_owned(),
-        );
+        push_kv(&mut args, "-protocol_whitelist", "file");
+        push_kv(&mut args, "-i", ffmpeg_local_path_lossy(&wm.image_path));
         let idx = next_input_idx;
         next_input_idx += 1;
         idx
     });
     let soft_sub_input_idx = match &task.edit.subtitle {
         Some(sub) if !sub.burn_in => {
-            push_kv(&mut args, "-i", sub.path.to_string_lossy().into_owned());
+            push_kv(&mut args, "-protocol_whitelist", "file");
+            push_kv(&mut args, "-i", ffmpeg_local_path_lossy(&sub.path));
             Some(next_input_idx)
         }
         _ => None,
@@ -219,7 +220,9 @@ pub fn build_ffmpeg_args_with_options(
 
         push_kv(&mut args, "-c:v", enc);
         if let Some(preset) = &task.output.encoder_preset {
-            push_kv(&mut args, "-preset", preset.clone());
+            if is_safe_ffmpeg_token(preset) {
+                push_kv(&mut args, "-preset", preset.clone());
+            }
         }
         if let Some(kbps) = task.output.video_bitrate_kbps {
             push_kv(&mut args, "-b:v", format!("{kbps}k"));
@@ -236,7 +239,9 @@ pub fn build_ffmpeg_args_with_options(
             push_kv(&mut args, qflag, crf.to_string());
         }
         if let Some(pix) = &task.output.pixel_format {
-            push_kv(&mut args, "-pix_fmt", pix.clone());
+            if is_safe_ffmpeg_token(pix) {
+                push_kv(&mut args, "-pix_fmt", pix.clone());
+            }
         }
         if let Some(fps) = task.output.fps {
             push_kv(&mut args, "-r", format!("{fps}"));
@@ -309,7 +314,7 @@ pub fn build_ffmpeg_args_with_options(
         push_kv(&mut args, "-movflags", "+faststart");
     }
 
-    args.push(task.output_path.to_string_lossy().into_owned());
+    args.push(ffmpeg_local_path_lossy(&task.output_path));
     args
 }
 
@@ -454,7 +459,7 @@ mod tests {
         });
         let soft_args = build_ffmpeg_args(&task, &HardwareCaps::default(), false, None);
         assert!(soft_args.windows(2).any(|w| w == ["-c:s", "mov_text"]));
-        assert!(soft_args.windows(2).any(|w| w == ["-i", "sub.srt"]));
+        assert!(soft_args.windows(2).any(|w| w == ["-i", "file:sub.srt"]));
 
         task.output.container = "mkv".into();
         let mkv_args = build_ffmpeg_args(&task, &HardwareCaps::default(), false, None);
@@ -471,5 +476,41 @@ mod tests {
         assert!(wm_args
             .iter()
             .any(|a| a.contains("colorchannelmixer=aa=0.50") && a.contains("overlay=16:24")));
+    }
+
+    #[test]
+    fn guards_protocol_whitelist_local_paths_and_preset_tokens() {
+        let mut task = ConversionTask::new(
+            PathBuf::from("http://127.0.0.1:1/probe.mp4"),
+            PathBuf::from("-out.mp4"),
+            sample_output(VideoCodec::H264, AudioCodec::Aac, "mp4"),
+        );
+        task.output.encoder_preset = Some("-bad".into());
+        task.output.pixel_format = Some("yuv420p -i evil".into());
+
+        let args = build_ffmpeg_args(&task, &HardwareCaps::default(), false, None);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-protocol_whitelist", "file,pipe"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-i", "file:http://127.0.0.1:1/probe.mp4"]));
+        assert_eq!(args.last().map(String::as_str), Some("file:./-out.mp4"));
+        assert!(!args.iter().any(|a| a == "-preset"));
+        assert!(!args.iter().any(|a| a == "-pix_fmt"));
+
+        // Concat invocation restricts protocol_whitelist strictly to file.
+        let concat_args = build_ffmpeg_args(
+            &task,
+            &HardwareCaps::default(),
+            false,
+            Some(Path::new("/tmp/list.txt")),
+        );
+        assert!(concat_args
+            .windows(6)
+            .any(|w| w == ["-protocol_whitelist", "file", "-f", "concat", "-safe", "0"]));
+        assert!(concat_args
+            .windows(2)
+            .any(|w| w == ["-i", "file:/tmp/list.txt"]));
     }
 }

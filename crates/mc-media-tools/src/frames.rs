@@ -2,6 +2,7 @@
 
 use crate::error::MediaToolError;
 use crate::exec::{ffmpeg_base_args, run_command, validate_fps};
+use mc_core::os::ffmpeg_local_path;
 use std::path::{Path, PathBuf};
 
 /// Build FFmpeg args for extracting frames to `output_dir/f%05d.<format>`.
@@ -22,11 +23,15 @@ pub fn build_extract_frames_args(
             )))
         }
     };
+    let local_input =
+        ffmpeg_local_path(input).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
     let pattern = output_dir.join(format!("f%05d.{ext}"));
     let mut args = ffmpeg_base_args();
     args.extend([
+        "-protocol_whitelist".into(),
+        "file".into(),
         "-i".into(),
-        input.to_string_lossy().into_owned(),
+        local_input,
         "-vf".into(),
         format!("fps={fps}"),
         pattern.to_string_lossy().into_owned(),

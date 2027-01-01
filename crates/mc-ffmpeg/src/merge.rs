@@ -1,6 +1,8 @@
 //! A concat demuxer cannot normalize incompatible packets. Check all clips before
 //! starting and decode the unpublished result before accepting a successful exit.
+use crate::runner::validate_concat_path;
 use crate::FfmpegError;
+use mc_core::os::ffmpeg_local_path;
 use mc_core::{AudioCodec, ConversionTask, VideoCodec};
 use serde_json::Value;
 use std::path::Path;
@@ -23,6 +25,7 @@ async fn inspect(
     if *cancel.borrow() {
         return Err(FfmpegError::Cancelled);
     }
+    let local_path = ffmpeg_local_path(path).map_err(invalid)?;
     let mut cmd = Command::new(bin);
     let entries = concat!(
         "stream=codec_type,codec_name,profile,level,width,height,sample_aspect_ratio,",
@@ -33,14 +36,17 @@ async fn inspect(
         .args([
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file",
             "-show_data_hash",
             "sha256",
             "-show_entries",
             entries,
             "-of",
             "json",
+            "-i",
         ])
-        .arg(path);
+        .arg(&local_path);
     let out = tokio::select! {
         result = cmd.output() => result.map_err(|source| FfmpegError::Spawn { program: bin.into(), source })?,
         _ = cancel.changed() => return Err(FfmpegError::Cancelled),
@@ -69,6 +75,10 @@ pub async fn inspect_merge(
 ) -> Result<MergeCheck, FfmpegError> {
     if !task.edit.streams.is_empty() {
         return Err(invalid("select tracks on individual inputs before merging"));
+    }
+    for (n, path) in task.inputs.iter().enumerate() {
+        validate_concat_path(path)
+            .map_err(|e| invalid(format!("clip {} ({}): {e}", n + 1, path.display())))?;
     }
     let mut first: Option<MergeCheck> = None;
     for (n, path) in task.inputs.iter().enumerate() {
@@ -163,6 +173,7 @@ impl MergeCheck {
                 return Err(invalid("merged streams differ from input"));
             }
         }
+        let local_output = ffmpeg_local_path(&task.output_path).map_err(invalid)?;
         let mut cmd = Command::new(ffmpeg);
         cmd.kill_on_drop(true)
             .args([
@@ -172,9 +183,11 @@ impl MergeCheck {
                 "-xerror",
                 "-err_detect",
                 "explode",
+                "-protocol_whitelist",
+                "file",
                 "-i",
             ])
-            .arg(&task.output_path)
+            .arg(&local_output)
             .args(["-map", "0:v?", "-map", "0:a?", "-f", "null", "-"]);
         let out = tokio::select! {
             result = cmd.output() => result?,
@@ -187,5 +200,44 @@ impl MergeCheck {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_core::{HwAccelKind, OutputSpec};
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn inspect_merge_rejects_control_chars_before_spawning_ffprobe() {
+        let mut task = ConversionTask::new(
+            PathBuf::from("/tmp/clip1.mp4"),
+            PathBuf::from("/tmp/out.mp4"),
+            OutputSpec {
+                container: "mp4".into(),
+                video_codec: VideoCodec::Copy,
+                audio_codec: AudioCodec::Copy,
+                crf: None,
+                video_bitrate_kbps: None,
+                audio_bitrate_kbps: None,
+                sample_rate_hz: None,
+                channels: None,
+                fps: None,
+                pixel_format: None,
+                faststart: true,
+                hw_accel: HwAccelKind::Software,
+                encoder_preset: None,
+            },
+        );
+        task.inputs
+            .push(PathBuf::from("/tmp/clip2\nfile /tmp/canary.mp4"));
+
+        let (_tx, rx) = watch::channel(false);
+        let err = inspect_merge("nonexistent-ffprobe-binary", &mut task, rx)
+            .await
+            .err()
+            .expect("expected inspect_merge to fail");
+        assert!(matches!(err, FfmpegError::InvalidStreams(_)));
     }
 }

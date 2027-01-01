@@ -107,6 +107,72 @@ pub fn unix_now_millis() -> u128 {
         .unwrap_or(0)
 }
 
+/// Validate an FFmpeg option token (such as `encoder_preset` or `pixel_format`).
+///
+/// Requires a non-empty ASCII alphanumeric/underscore/hyphen string that does not
+/// start with `-` so it can never be interpreted as a CLI flag.
+pub fn is_safe_ffmpeg_token(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn contains_nul(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().contains('\0')
+    }
+}
+
+/// Normalize a local filesystem path so relative paths starting with `-` are
+/// prefixed with `./`, rejecting paths containing NUL bytes.
+pub fn normalize_leading_dash_path(path: &Path) -> Result<String, &'static str> {
+    if contains_nul(path) {
+        return Err("path contains NUL byte");
+    }
+    let raw = path.to_string_lossy();
+    if raw.starts_with('-') {
+        Ok(format!("./{raw}"))
+    } else {
+        Ok(raw.into_owned())
+    }
+}
+
+/// Lossy variant of [`normalize_leading_dash_path`] for infallible argument builders.
+/// Strips NUL bytes and prefixes relative leading-`-` paths with `./`.
+pub fn normalize_leading_dash_path_lossy(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let clean: std::borrow::Cow<'_, str> = if raw.contains('\0') {
+        std::borrow::Cow::Owned(raw.replace('\0', ""))
+    } else {
+        raw
+    };
+    if clean.starts_with('-') {
+        format!("./{clean}")
+    } else {
+        clean.into_owned()
+    }
+}
+
+/// Format a local filesystem path for FFmpeg/FFprobe (`file:<path>`), rejecting
+/// NUL bytes and normalizing relative leading-`-` paths to `./<path>`.
+pub fn ffmpeg_local_path(path: &Path) -> Result<String, &'static str> {
+    let normalized = normalize_leading_dash_path(path)?;
+    Ok(format!("file:{normalized}"))
+}
+
+/// Lossy variant of [`ffmpeg_local_path`] for infallible FFmpeg argument builders.
+pub fn ffmpeg_local_path_lossy(path: &Path) -> String {
+    format!("file:{}", normalize_leading_dash_path_lossy(path))
+}
+
 /// Build a collision-resistant temporary file path under `std::env::temp_dir()`.
 pub fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
     let pid = std::process::id();
@@ -161,5 +227,41 @@ mod tests {
         assert_eq!(p2.extension().and_then(|e| e.to_str()), Some("png"));
         let p3 = unique_temp_path("mc-test", "");
         assert!(p3.extension().is_none());
+    }
+
+    #[test]
+    fn ffmpeg_token_and_local_path_guards() {
+        assert!(is_safe_ffmpeg_token("medium"));
+        assert!(is_safe_ffmpeg_token("yuv420p"));
+        assert!(is_safe_ffmpeg_token("yuv422p10le"));
+        assert!(is_safe_ffmpeg_token("hq-low_1"));
+        assert!(!is_safe_ffmpeg_token(""));
+        assert!(!is_safe_ffmpeg_token("-preset"));
+        assert!(!is_safe_ffmpeg_token("fast -i evil"));
+        assert!(!is_safe_ffmpeg_token("fast;evil"));
+
+        assert_eq!(
+            normalize_leading_dash_path(Path::new("-show_versions")).unwrap(),
+            "./-show_versions"
+        );
+        assert_eq!(
+            normalize_leading_dash_path(Path::new("normal.mp4")).unwrap(),
+            "normal.mp4"
+        );
+        assert!(normalize_leading_dash_path(Path::new("bad\0.mp4")).is_err());
+
+        assert_eq!(
+            ffmpeg_local_path(Path::new("-version")).unwrap(),
+            "file:./-version"
+        );
+        assert_eq!(
+            ffmpeg_local_path(Path::new("http://127.0.0.1:1/a.mp4")).unwrap(),
+            "file:http://127.0.0.1:1/a.mp4"
+        );
+        assert_eq!(
+            ffmpeg_local_path(Path::new(r"C:\clips\demo.mp4")).unwrap(),
+            r"file:C:\clips\demo.mp4"
+        );
+        assert!(ffmpeg_local_path(Path::new("a\0b.mp4")).is_err());
     }
 }

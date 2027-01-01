@@ -2,6 +2,7 @@
 
 use crate::error::MediaToolError;
 use crate::exec::run_command;
+use mc_core::os::normalize_leading_dash_path;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -118,8 +119,12 @@ pub fn build_dcraw_emu_args(
     if opts.output_tiff {
         args.push("-T".into());
     }
-    args.extend(["-Z".into(), output.to_string_lossy().into_owned()]);
-    args.push(input.to_string_lossy().into_owned());
+    let safe_output = normalize_leading_dash_path(output)
+        .map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
+    let safe_input =
+        normalize_leading_dash_path(input).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
+    args.extend(["-Z".into(), safe_output]);
+    args.push(safe_input);
     Ok(args)
 }
 
@@ -282,6 +287,21 @@ mod tests {
             ..opts
         };
         assert!(build_dcraw_emu_args(Path::new("p.dng"), Path::new("p.tif"), &bad).is_err());
+
+        let guarded = build_dcraw_emu_args(
+            Path::new("-v"),
+            Path::new("-out.tif"),
+            &RawDecodeOptions::default(),
+        )
+        .unwrap();
+        assert!(guarded.windows(2).any(|w| w == ["-Z", "./-out.tif"]));
+        assert_eq!(guarded.last().map(String::as_str), Some("./-v"));
+        assert!(build_dcraw_emu_args(
+            Path::new("bad\0.dng"),
+            Path::new("out.tif"),
+            &RawDecodeOptions::default()
+        )
+        .is_err());
     }
 
     #[test]
