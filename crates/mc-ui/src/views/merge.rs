@@ -247,7 +247,7 @@ pub(super) fn render(
         ui.horizontal(|ui| {
             ui.label(tr(lang, "merge.mode_label"));
             if ui
-                .selectable_value(
+                .focus_selectable_value(
                     &mut state.merge.mode,
                     MergeMode::FastCopy,
                     tr(lang, "merge.mode_fast_copy"),
@@ -257,7 +257,7 @@ pub(super) fn render(
                 changed = true;
             }
             if ui
-                .selectable_value(
+                .focus_selectable_value(
                     &mut state.merge.mode,
                     MergeMode::Reencode,
                     tr(lang, "merge.mode_reencode"),
