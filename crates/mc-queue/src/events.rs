@@ -15,6 +15,9 @@ pub enum QueueEvent {
         error: Option<String>,
     },
     Progress(ProgressUpdate),
+    Verifying {
+        task_id: Uuid,
+    },
     RetryingSoftware {
         task_id: Uuid,
         reason: String,

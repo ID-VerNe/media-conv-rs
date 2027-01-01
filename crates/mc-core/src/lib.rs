@@ -22,6 +22,7 @@ pub use media::{
     VideoStreamInfo,
 };
 pub use task::{ConversionTask, CoreError, EncodingState, OperationType, TaskSource, TaskState};
+pub use uuid::Uuid;
 
 pub(crate) fn default_true() -> bool {
     true
