@@ -195,14 +195,19 @@ mod tests {
         .is_err());
 
         // ProRes with --two-pass rejected
-        assert!(prepare_compress_task(
+        let err = prepare_compress_task(
             &catalog,
             PathBuf::from("in.mp4"),
             PathBuf::from("out.mov"),
-            Some("video-mov-prores"),
+            Some("mov-prores-422"),
             true,
         )
-        .is_err());
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("two-pass") && msg.contains("ProRes"),
+            "expected two-pass ProRes rejection, got: {msg}"
+        );
 
         // Valid WebM auto-selection succeeds
         let (_preset, task, auto) = prepare_compress_task(

@@ -173,7 +173,7 @@ media-conv batch --state queue-state.json --retry-failed
   {
     "input": "clip.mov",
     "output_path": "out/clip.mp4",
-    "preset_id": "video-mp4-h264",
+    "preset_id": "mp4-h264-1080p",
     "output": { "crf": 20 },
     "edit": {
       "streams": { "video_index": 0, "audio_indices": [2, 1], "subtitle_indices": [3, 4] }
