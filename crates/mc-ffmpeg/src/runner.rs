@@ -303,12 +303,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let clip_space = dir.path().join("clip 1.mp4");
         let clip_quote = dir.path().join("don't stop.mp4");
+        let clip_backslash = dir.path().join(r"sub\clip.mp4");
         assert!(clip_space.is_absolute());
         assert!(clip_quote.is_absolute());
+        assert!(clip_backslash.is_absolute());
 
-        let body = build_concat_list_body(&[clip_space.clone(), clip_quote]).unwrap();
+        let body =
+            build_concat_list_body(&[clip_space.clone(), clip_quote, clip_backslash]).unwrap();
         let lines: Vec<&str> = body.lines().collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
 
         let expected_space = clip_space.to_str().unwrap().replace('\'', "'\\''");
         let base = dir
@@ -320,6 +323,7 @@ mod tests {
         let sep = std::path::MAIN_SEPARATOR;
         assert_eq!(lines[0], format!("file '{expected_space}'"));
         assert_eq!(lines[1], format!("file '{base}{sep}don'\\''t stop.mp4'"));
+        assert_eq!(lines[2], format!("file '{base}{sep}sub\\clip.mp4'"));
     }
 
     #[test]
