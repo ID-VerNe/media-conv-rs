@@ -91,7 +91,7 @@ fn print_usage() {
            meta-read <input>\n  \
            meta-write <input> <output> [--title ...] [--artist ...] [--album ...]\n    \
              [--year ...] [--genre ...] [--comment ...] [--track ...]\n  \
-           batch <manifest.json> [--concurrency 2] [--state <state.json>] [--open-folder] [--overwrite|--skip]",
+           batch [<manifest.json>] [--concurrency 2] [--state <state.json>] [--resume] [--retry-failed] [--open-folder] [--overwrite|--skip]",
         mc_update::current_version()
     );
 }

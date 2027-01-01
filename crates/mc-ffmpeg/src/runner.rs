@@ -1,12 +1,12 @@
 //! Asynchronous FFmpeg execution with real-time progress streaming,
 //! cooperative cancellation, optional timeout, and bounded stderr tail.
 
-use crate::args::build_ffmpeg_args;
+use crate::args::{build_ffmpeg_args_with_options, merge_uses_concat_filter};
 use crate::error::{FfmpegError, StderrTail, STDERR_TAIL_LINES};
 use crate::hw_caps::HardwareCaps;
 use crate::progress::ProgressParser;
 use mc_core::os::{ffmpeg_local_path, is_safe_ffmpeg_token};
-use mc_core::{ConversionTask, ProgressUpdate};
+use mc_core::{ConversionTask, MediaInfo, ProgressUpdate};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -14,6 +14,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
+use uuid::Uuid;
 
 /// Resolve a merge input path and reject control characters (`\n`, `\r`, `\0`)
 /// or non-UTF-8 sequences that could break out of FFmpeg's concat `file '...'` line.
@@ -48,6 +49,36 @@ pub(crate) fn build_concat_list_body(inputs: &[PathBuf]) -> Result<String, Ffmpe
     Ok(body)
 }
 
+/// Write a temporary FFmpeg concat demuxer list file and close its handle while
+/// returning a `TempPath` RAII guard that deletes the file on all exit paths.
+pub(crate) fn create_concat_list_file(
+    inputs: &[PathBuf],
+) -> Result<tempfile::TempPath, FfmpegError> {
+    let body = build_concat_list_body(inputs)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix("mc-concat-")
+        .suffix(".txt")
+        .tempfile()?;
+    tmp.write_all(body.as_bytes())?;
+    tmp.flush()?;
+    Ok(tmp.into_temp_path())
+}
+
+/// Compute the effective output duration in seconds after accounting for
+/// `task.edit.trim` and `task.edit.speed`.
+pub(crate) fn effective_duration_secs(task: &ConversionTask) -> Option<f64> {
+    let source_interval = match &task.edit.trim {
+        Some(trim) => trim
+            .end_secs
+            .or(task.duration_secs)
+            .map(|end| end - trim.start_secs),
+        None => task.duration_secs,
+    };
+    source_interval
+        .map(|d| d / task.edit.speed.unwrap_or(1.))
+        .filter(|d| d.is_finite() && *d > 0.)
+}
+
 /// Validate task paths and FFmpeg option tokens before spawning `ffmpeg`.
 pub(crate) fn validate_task_args(task: &ConversionTask) -> Result<(), FfmpegError> {
     if let Some(preset) = &task.output.encoder_preset {
@@ -77,30 +108,18 @@ pub(crate) fn validate_task_args(task: &ConversionTask) -> Result<(), FfmpegErro
     Ok(())
 }
 
-/// Execute an FFmpeg conversion task with real-time progress callback.
-pub async fn run_ffmpeg<F>(
+/// Shared FFmpeg process runner with piped stdin, stdout progress parsing,
+/// bounded stderr tailing, cooperative cancellation, graceful `q\n` shutdown
+/// with reaping, and deadline-based timeout enforcement.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_ffmpeg_args_cancellable<F>(
     ffmpeg: &str,
-    task: &ConversionTask,
-    caps: &HardwareCaps,
-    force_software: bool,
-    on_progress: F,
-) -> Result<(), FfmpegError>
-where
-    F: FnMut(ProgressUpdate) + Send,
-{
-    let (_tx, rx) = watch::channel(false);
-    run_ffmpeg_cancellable(ffmpeg, task, caps, force_software, rx, None, on_progress).await
-}
-
-/// Execute an FFmpeg conversion task with cancellation, optional timeout,
-/// and a bounded stderr tail (last 200 lines).
-pub async fn run_ffmpeg_cancellable<F>(
-    ffmpeg: &str,
-    task: &ConversionTask,
-    caps: &HardwareCaps,
-    force_software: bool,
+    task_id: Uuid,
+    duration_secs: Option<f64>,
+    args: &[String],
     mut cancel: watch::Receiver<bool>,
-    timeout: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
+    timeout_budget: Option<Duration>,
     mut on_progress: F,
 ) -> Result<(), FfmpegError>
 where
@@ -109,28 +128,15 @@ where
     if *cancel.borrow() {
         return Err(FfmpegError::Cancelled);
     }
+    if let Some(d) = deadline {
+        if tokio::time::Instant::now() >= d {
+            return Err(FfmpegError::Timeout(timeout_budget.unwrap_or_default()));
+        }
+    }
 
-    validate_task_args(task)?;
-
-    let concat_file: Option<tempfile::TempPath> = if task.is_merge() {
-        let body = build_concat_list_body(&task.inputs)?;
-        let mut tmp = tempfile::Builder::new()
-            .prefix("mc-concat-")
-            .suffix(".txt")
-            .tempfile()?;
-        tmp.write_all(body.as_bytes())?;
-        tmp.flush()?;
-        // Close the file handle before spawning ffmpeg (required for Windows file sharing)
-        // while keeping TempPath alive so Drop deletes it on all exit paths.
-        Some(tmp.into_temp_path())
-    } else {
-        None
-    };
-
-    let args = build_ffmpeg_args(task, caps, force_software, concat_file.as_deref());
     let spawn = Command::new(ffmpeg)
         .kill_on_drop(true)
-        .args(&args)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -149,17 +155,7 @@ where
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let source_interval = match &task.edit.trim {
-        Some(trim) => trim
-            .end_secs
-            .or(task.duration_secs)
-            .map(|end| end - trim.start_secs),
-        None => task.duration_secs,
-    };
-    let duration = source_interval
-        .map(|d| d / task.edit.speed.unwrap_or(1.))
-        .filter(|d| d.is_finite() && *d > 0.);
-    let mut parser = ProgressParser::new(task.id, duration);
+    let mut parser = ProgressParser::new(task_id, duration_secs);
     let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel();
     let stdout_task = tokio::spawn(async move {
         if let Some(out) = stdout {
@@ -186,7 +182,6 @@ where
     });
 
     let wait_outcome = async {
-        let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
         let mut prog_open = true;
         loop {
             tokio::select! {
@@ -212,7 +207,7 @@ where
                     }
                 } => {
                     terminate_child(&mut child, &mut stdin).await;
-                    return Err(FfmpegError::Timeout(timeout.unwrap_or_default()));
+                    return Err(FfmpegError::Timeout(timeout_budget.unwrap_or_default()));
                 }
             }
         }
@@ -224,8 +219,6 @@ where
         on_progress(update);
     }
     let stderr_buf = stderr_task.await.unwrap_or_default();
-
-    drop(concat_file);
 
     match wait_outcome {
         Err(err) => Err(err),
@@ -240,6 +233,130 @@ where
             Ok(())
         }
     }
+}
+
+/// Execute an FFmpeg conversion task with real-time progress callback.
+pub async fn run_ffmpeg<F>(
+    ffmpeg: &str,
+    task: &ConversionTask,
+    caps: &HardwareCaps,
+    force_software: bool,
+    on_progress: F,
+) -> Result<(), FfmpegError>
+where
+    F: FnMut(ProgressUpdate) + Send,
+{
+    run_ffmpeg_with_info(ffmpeg, task, caps, force_software, None, on_progress).await
+}
+
+/// Execute an FFmpeg conversion task with optional probed `MediaInfo` for
+/// automatic lossless bitstream filter injection.
+pub async fn run_ffmpeg_with_info<F>(
+    ffmpeg: &str,
+    task: &ConversionTask,
+    caps: &HardwareCaps,
+    force_software: bool,
+    media_info: Option<&MediaInfo>,
+    on_progress: F,
+) -> Result<(), FfmpegError>
+where
+    F: FnMut(ProgressUpdate) + Send,
+{
+    let (_tx, rx) = watch::channel(false);
+    run_ffmpeg_cancellable_with_info(
+        ffmpeg,
+        task,
+        caps,
+        force_software,
+        media_info,
+        rx,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+/// Execute an FFmpeg conversion task with cancellation, optional timeout,
+/// and a bounded stderr tail (last 200 lines).
+pub async fn run_ffmpeg_cancellable<F>(
+    ffmpeg: &str,
+    task: &ConversionTask,
+    caps: &HardwareCaps,
+    force_software: bool,
+    cancel: watch::Receiver<bool>,
+    timeout: Option<Duration>,
+    on_progress: F,
+) -> Result<(), FfmpegError>
+where
+    F: FnMut(ProgressUpdate) + Send,
+{
+    run_ffmpeg_cancellable_with_info(
+        ffmpeg,
+        task,
+        caps,
+        force_software,
+        None,
+        cancel,
+        timeout,
+        on_progress,
+    )
+    .await
+}
+
+/// Execute an FFmpeg conversion task with optional probed `MediaInfo`,
+/// cooperative cancellation, optional timeout, and bounded stderr tail.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ffmpeg_cancellable_with_info<F>(
+    ffmpeg: &str,
+    task: &ConversionTask,
+    caps: &HardwareCaps,
+    force_software: bool,
+    media_info: Option<&MediaInfo>,
+    cancel: watch::Receiver<bool>,
+    timeout: Option<Duration>,
+    on_progress: F,
+) -> Result<(), FfmpegError>
+where
+    F: FnMut(ProgressUpdate) + Send,
+{
+    if *cancel.borrow() {
+        return Err(FfmpegError::Cancelled);
+    }
+
+    validate_task_args(task)?;
+
+    let concat_file: Option<tempfile::TempPath> =
+        if task.is_merge() && !merge_uses_concat_filter(task) {
+            Some(create_concat_list_file(&task.inputs)?)
+        } else {
+            None
+        };
+
+    let args = build_ffmpeg_args_with_options(
+        task,
+        caps,
+        force_software,
+        concat_file.as_deref(),
+        media_info,
+        None,
+    );
+    let duration = effective_duration_secs(task);
+    let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
+
+    let res = run_ffmpeg_args_cancellable(
+        ffmpeg,
+        task.id,
+        duration,
+        &args,
+        cancel,
+        deadline,
+        timeout,
+        on_progress,
+    )
+    .await;
+
+    drop(concat_file);
+    res
 }
 
 async fn terminate_child(

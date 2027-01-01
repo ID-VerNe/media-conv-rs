@@ -258,6 +258,9 @@ pub fn apply_convert_flags(
         }
     }
     if let Some(bitrate) = parse_opt::<u32>(args, "--bitrate")? {
+        if bitrate == 0 {
+            bail!("--bitrate must be greater than 0");
+        }
         out_spec.video_bitrate_kbps = Some(bitrate);
     }
 

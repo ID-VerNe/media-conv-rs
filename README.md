@@ -158,16 +158,28 @@ media-conv meta-write input.mp4 tagged.mp4 `
 ```powershell
 # 运行 JSON 清单，支持并发控制、状态持久化与完成后打开输出目录
 media-conv batch manifest.json --concurrency 2 --state queue-state.json --open-folder
+
+# 从状态文件显式恢复未完成任务（省略清单路径）
+media-conv batch --state queue-state.json --resume
+
+# 恢复并重新执行之前失败的任务
+media-conv batch --state queue-state.json --retry-failed
 ```
 
-`manifest.json` 是任务数组，每个单文件任务可独立设置 `edit.streams`。以下是任务中的 `edit` 片段，编号与上面的示例一致。省略 `streams` 即自动选择，旧队列可直接加载。合并多个文件前请先分别选轨导出。
+`manifest.json` 是任务数组，支持简化的用户清单格式（只需 `input` 或 `inputs`、`output_path`，可选 `preset_id` 与部分 `output` 覆盖），也向后兼容完整的 `ConversionTask` JSON。省略 `preset_id` 时会根据 `output_path` 后缀自动匹配内置预设；每个单文件任务可独立设置 `edit.streams`，省略即自动选择。合并多个文件前请先分别选轨导出。
 
 ```json
-{
-  "edit": {
-    "streams": { "video_index": 0, "audio_indices": [2, 1], "subtitle_indices": [3, 4] }
+[
+  {
+    "input": "clip.mov",
+    "output_path": "out/clip.mp4",
+    "preset_id": "video-mp4-h264",
+    "output": { "crf": 20 },
+    "edit": {
+      "streams": { "video_index": 0, "audio_indices": [2, 1], "subtitle_indices": [3, 4] }
+    }
   }
-}
+]
 ```
 
 ## 桌面 GUI（`media-conv-gui`）
