@@ -66,7 +66,7 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
             if let Some(v) = info
                 .video_streams
                 .iter()
-                .find(|v| q.streams.video_index.map_or(true, |idx| idx == v.index))
+                .find(|v| q.streams.video_index.is_none_or(|idx| idx == v.index))
             {
                 text += &format!(" · {}×{}", v.width, v.height);
             }
@@ -236,7 +236,7 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
         ui.label(label);
         text_field(ui, &mut q.thumb_timestamp, 70., label);
         let ts = q.thumb_timestamp.trim().parse::<f64>().ok().filter(|v| {
-            v.is_finite() && *v >= 0. && matches!(&q.source_info, StreamProbe::Ready(i) if i.duration_secs.map_or(true, |s| *v < s))
+            v.is_finite() && *v >= 0. && matches!(&q.source_info, StreamProbe::Ready(i) if i.duration_secs.is_none_or(|s| *v < s))
         });
         let extract = ui.add_enabled(ts.is_some() && !busy, egui::Button::new(tr(l, "edit.extract_thumb")));
         if extract.clicked() {

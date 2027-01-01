@@ -37,3 +37,72 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --locked
+
+  ffmpeg-integration:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install ffmpeg --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install ffmpeg failed with exit code $LASTEXITCODE" }
+
+      - name: Verify FFmpeg and required encoders
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { throw "ffmpeg -version failed with exit code $LASTEXITCODE" }
+          ffprobe -version
+          if ($LASTEXITCODE -ne 0) { throw "ffprobe -version failed with exit code $LASTEXITCODE" }
+          $encoders = (ffmpeg -hide_banner -encoders) -join "`n"
+          foreach ($enc in @('libx264', 'aac', 'libmp3lame', 'libwebp')) {
+            if ($encoders -notmatch "\b$enc\b") {
+              throw "Required FFmpeg encoder not found: $enc"
+            }
+          }
+          $formats = (ffmpeg -hide_banner -formats) -join "`n"
+          if ($formats -notmatch '\blavfi\b') {
+            throw "Required FFmpeg input format not found: lavfi"
+          }
+
+      - name: Run FFmpeg integration tests
+        run: cargo test --workspace --locked -- --ignored
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Audit Rust dependencies
+        run: cargo audit
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Audit Python release dependencies
+        run: |
+          python -m pip install --quiet pip-audit
+          pip-audit -r scripts/requirements-release.txt --no-deps --disable-pip

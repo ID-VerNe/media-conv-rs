@@ -371,6 +371,13 @@ fn extract_zip_sync(zip_path: &Path, dest_dir: &Path) -> Result<(), PluginError>
                 detail: e.to_string(),
             })?;
 
+        let entry_name = || {
+            entry
+                .name()
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()).into_owned())
+        };
+
         let unix_mode = entry.unix_mode();
         let is_unix_symlink =
             unix_mode.is_some_and(|m| (m & UNIX_FILE_TYPE_MASK) == UNIX_SYMLINK_TYPE);
@@ -379,7 +386,7 @@ fn extract_zip_sync(zip_path: &Path, dest_dir: &Path) -> Result<(), PluginError>
                 path: zip_path.to_path_buf(),
                 detail: format!(
                     "archive contains unsupported symlink entry: {}",
-                    entry.name()
+                    entry_name()
                 ),
             });
         }
@@ -387,7 +394,7 @@ fn extract_zip_sync(zip_path: &Path, dest_dir: &Path) -> Result<(), PluginError>
         let Some(rel_path) = entry.enclosed_name() else {
             return Err(PluginError::ExtractFailed {
                 path: zip_path.to_path_buf(),
-                detail: format!("archive entry has unsafe path: {}", entry.name()),
+                detail: format!("archive entry has unsafe path: {}", entry_name()),
             });
         };
         if rel_path.as_os_str().is_empty() {
@@ -401,7 +408,7 @@ fn extract_zip_sync(zip_path: &Path, dest_dir: &Path) -> Result<(), PluginError>
                 path: zip_path.to_path_buf(),
                 detail: format!(
                     "archive entry has non-normal path component: {}",
-                    entry.name()
+                    entry_name()
                 ),
             });
         }

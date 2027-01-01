@@ -32,7 +32,10 @@ pub use storage::{
     default_app_data_dir, is_portable_mode, resolve_data_dir, StoragePaths, TransactionalFileSaver,
     APP_DATA_FOLDER_NAME, PORTABLE_MARKER_FILE,
 };
-pub use version::{current_version, is_newer_version, parse_version, windows_pe_version, Version};
+pub use version::{
+    current_version, is_newer_version, parse_version, parse_windows_pe_version, resolve_version,
+    resolve_windows_pe_version, windows_pe_version, Version,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {

@@ -22,7 +22,7 @@ fn ensure_preview(state: &mut AppState) {
     let expired = state
         .queue
         .preview_refreshed_at
-        .map_or(true, |t| now.duration_since(t) >= PREVIEW_REFRESH_INTERVAL);
+        .is_none_or(|t| now.duration_since(t) >= PREVIEW_REFRESH_INTERVAL);
     let stale = !state.queue.preview_valid
         || state.queue.cached_policy != state.settings.collision_policy
         || state.queue.cached_task_len != state.tasks.len()
@@ -621,7 +621,7 @@ pub(super) fn render(
                                                         t.edit
                                                             .streams
                                                             .video_index
-                                                            .map_or(true, |idx| idx == v.index)
+                                                            .is_none_or(|idx| idx == v.index)
                                                     })
                                                     .map(|v| format!("{}×{}", v.width, v.height)),
                                                 _ => None,

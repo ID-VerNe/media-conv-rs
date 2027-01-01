@@ -17,7 +17,7 @@ fn ensure_image_preview(state: &mut AppState) {
     let expired = state
         .images
         .preview_refreshed_at
-        .map_or(true, |t| now.duration_since(t) >= PREVIEW_REFRESH_INTERVAL);
+        .is_none_or(|t| now.duration_since(t) >= PREVIEW_REFRESH_INTERVAL);
     let stale = !state.images.preview_valid
         || state.images.cached_policy != state.settings.collision_policy
         || state.images.cached_output_dir != state.images.output_dir

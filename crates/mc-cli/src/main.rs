@@ -44,7 +44,7 @@ async fn main() -> Result<()> {
         "meta-read" | "meta" => media::cmd_meta_read(rest).await?,
         "meta-write" => media::cmd_meta_write(rest).await?,
         "batch" => batch::cmd_batch(rest).await?,
-        "version" | "--version" | "-V" => println!("media-conv {}", env!("CARGO_PKG_VERSION")),
+        "version" | "--version" | "-V" => println!("media-conv {}", mc_update::current_version()),
         other => {
             eprintln!("unknown command: {other}");
             print_usage();
@@ -92,6 +92,6 @@ fn print_usage() {
            meta-write <input> <output> [--title ...] [--artist ...] [--album ...]\n    \
              [--year ...] [--genre ...] [--comment ...] [--track ...]\n  \
            batch <manifest.json> [--concurrency 2] [--state <state.json>] [--open-folder] [--overwrite|--skip]",
-        env!("CARGO_PKG_VERSION")
+        mc_update::current_version()
     );
 }

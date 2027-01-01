@@ -3,6 +3,7 @@ name = "mc-media-tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 mc-core = { path = "../mc-core" }

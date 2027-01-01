@@ -72,7 +72,32 @@ jobs:
       - name: Build release binaries
         env:
           MC_RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          MC_WINDOWS_VERSION: ${{ steps.version.outputs.win_version }}
         run: cargo build --release --workspace --locked
+
+      - name: Verify release binary versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedCli = 'media-conv ${{ steps.version.outputs.version }}'
+          $actualCli = (& 'target\release\media-conv.exe' version).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "media-conv.exe version exited with code $LASTEXITCODE"
+          }
+          if ($actualCli -ne $expectedCli) {
+            throw "Expected CLI version '$expectedCli', got '$actualCli'"
+          }
+          $expectedWinVersion = [version]'${{ steps.version.outputs.win_version }}'
+          foreach ($exe in @('target\release\media-conv.exe', 'target\release\media-conv-gui.exe')) {
+            $vi = (Get-Item $exe).VersionInfo
+            if ($vi.FileVersionRaw -ne $expectedWinVersion) {
+              throw "$exe FileVersionRaw '$($vi.FileVersionRaw)' does not match expected '$expectedWinVersion'"
+            }
+            if ($vi.ProductVersionRaw -ne $expectedWinVersion) {
+              throw "$exe ProductVersionRaw '$($vi.ProductVersionRaw)' does not match expected '$expectedWinVersion'"
+            }
+          }
+          Write-Host "Verified CLI version ($actualCli) and Windows PE VersionInfo ($expectedWinVersion)"
 
       - name: Package portable build
         shell: pwsh
@@ -108,11 +133,12 @@ jobs:
           }
           $prevTag = git describe --tags --abbrev=0 2>$null
           $range = if ($prevTag) { "$prevTag..HEAD" } else { 'HEAD' }
-          $lines = git log $range --pretty=format:'- %s (%h)'
-          if (-not $lines) { $lines = '- Maintenance release' }
-          $notes = "## Changes`n`n$lines`n"
+          $lines = @(git log $range --pretty=format:'- %s (%h)')
+          if ($lines.Count -eq 0) { $lines = @('- Maintenance release') }
+          $body = $lines -join "`n"
+          $notes = "## Changes`n`n$body`n"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Set-Content -Path 'dist\release-notes.md' -Value $notes -Encoding utf8
+          Set-Content -Path 'dist\release-notes.md' -Value $notes -Encoding utf8 -NoNewline
           python scripts/generate_update_manifest.py `
             --repo 'ID-VerNe/media-conv-rs' `
             --version '${{ steps.version.outputs.version }}' `
@@ -130,8 +156,52 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  ffmpeg-integration:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install ffmpeg --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install ffmpeg failed with exit code $LASTEXITCODE" }
+
+      - name: Verify FFmpeg and required encoders
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { throw "ffmpeg -version failed with exit code $LASTEXITCODE" }
+          ffprobe -version
+          if ($LASTEXITCODE -ne 0) { throw "ffprobe -version failed with exit code $LASTEXITCODE" }
+          $encoders = (ffmpeg -hide_banner -encoders) -join "`n"
+          foreach ($enc in @('libx264', 'aac', 'libmp3lame', 'libwebp')) {
+            if ($encoders -notmatch "\b$enc\b") {
+              throw "Required FFmpeg encoder not found: $enc"
+            }
+          }
+          $formats = (ffmpeg -hide_banner -formats) -join "`n"
+          if ($formats -notmatch '\blavfi\b') {
+            throw "Required FFmpeg input format not found: lavfi"
+          }
+
+      - name: Run FFmpeg integration tests
+        run: cargo test --workspace --locked -- --ignored
+
   publish:
-    needs: build
+    needs: [build, ffmpeg-integration]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

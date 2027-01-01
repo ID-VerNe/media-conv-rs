@@ -434,7 +434,7 @@ impl QuickEditState {
             let v = info
                 .video_streams
                 .iter()
-                .find(|v| self.streams.video_index.map_or(true, |i| i == v.index))
+                .find(|v| self.streams.video_index.is_none_or(|i| i == v.index))
                 .ok_or(("crop", l.text("未找到视频轨道。", "No video track found.")))?;
             let (w, h) = if matches!(self.rotate, RotateMode::Cw90 | RotateMode::Cw270) {
                 (v.height, v.width)
@@ -445,8 +445,8 @@ impl QuickEditState {
                 || c.height < 2
                 || c.width % 2 != 0
                 || c.height % 2 != 0
-                || c.x.checked_add(c.width).map_or(true, |x| x > w)
-                || c.y.checked_add(c.height).map_or(true, |y| y > h)
+                || c.x.checked_add(c.width).is_none_or(|x| x > w)
+                || c.y.checked_add(c.height).is_none_or(|y| y > h)
             {
                 return Err((
                     "crop",
