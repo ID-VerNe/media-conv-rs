@@ -12,9 +12,12 @@ use mc_ffmpeg::HardwareCaps;
 use mc_media_tools::{GifOptions, MediaTags, OutputImageFormat, WaveformOptions};
 use mc_presets::{Preset, PresetCatalog, PresetCategory};
 use mc_update::{StoragePaths, TransactionalFileSaver};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+pub const PREVIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppView {
@@ -661,6 +664,26 @@ pub struct ImageToolState {
     pub height: String,
     pub quality: u8,
     pub rotate_deg: u16,
+    pub cached_preview: (usize, Vec<PathBuf>),
+    pub preview_valid: bool,
+    pub preview_refreshed_at: Option<Instant>,
+    pub cached_policy: CollisionPolicy,
+    pub cached_output_dir: String,
+    pub cached_format: OutputImageFormat,
+    pub cached_input_len: usize,
+    pub preview_computations: u64,
+    pub cached_counts: (usize, usize, usize),
+    pub cached_visible_indices: Vec<usize>,
+    pub cached_input_labels: Vec<String>,
+    pub cached_failed_only: bool,
+    pub projection_valid: bool,
+}
+
+impl ImageToolState {
+    pub fn invalidate_cache(&mut self) {
+        self.preview_valid = false;
+        self.projection_valid = false;
+    }
 }
 
 impl Default for ImageToolState {
@@ -680,6 +703,19 @@ impl Default for ImageToolState {
             height: String::new(),
             quality: 85,
             rotate_deg: 0,
+            cached_preview: (0, Vec::new()),
+            preview_valid: false,
+            preview_refreshed_at: None,
+            cached_policy: CollisionPolicy::AutoRename,
+            cached_output_dir: String::new(),
+            cached_format: OutputImageFormat::Webp,
+            cached_input_len: 0,
+            preview_computations: 0,
+            cached_counts: (0, 0, 0),
+            cached_visible_indices: Vec::new(),
+            cached_input_labels: Vec::new(),
+            cached_failed_only: false,
+            projection_valid: false,
         }
     }
 }
@@ -786,9 +822,45 @@ pub struct SettingsState {
     pub tools_status: Vec<ToolProbeEntry>,
     pub checking_update: bool,
     pub update_status: Option<Result<(String, bool), String>>,
+    pub plugins_dir: PathBuf,
+    pub plugin_statuses: Vec<mc_plugins::PluginStatus>,
+    pub plugin_request: Option<Uuid>,
+    pub plugin_remove_request: Option<Uuid>,
+    pub shell_menu_registered: bool,
+    pub shell_menu_request: Option<Uuid>,
+    pub shell_menu_mutate_request: Option<Uuid>,
+    pub needs_settings_refresh: bool,
+    pub last_plugin_tools: mc_core::ToolPaths,
 }
 
 impl SettingsState {
+    pub fn plugin_custom_paths(&self) -> BTreeMap<String, PathBuf> {
+        let mut map = BTreeMap::new();
+        let tools = &self.saved.tools;
+        if let Some(p) = &tools.ffmpeg {
+            map.insert("ffmpeg".into(), p.clone());
+        }
+        if let Some(p) = &tools.ffprobe {
+            map.insert("ffprobe".into(), p.clone());
+        }
+        if let Some(p) = &tools.gifski {
+            map.insert("gifski".into(), p.clone());
+        }
+        if let Some(p) = &tools.audiowaveform {
+            map.insert("audiowaveform".into(), p.clone());
+        }
+        if let Some(p) = &tools.atomic_parsley {
+            map.insert("atomic_parsley".into(), p.clone());
+        }
+        if let Some(p) = &tools.dcraw_emu {
+            map.insert("dcraw_emu".into(), p.clone());
+        }
+        if let Some(p) = &tools.svgconverter {
+            map.insert("svgconverter".into(), p.clone());
+        }
+        map
+    }
+
     pub fn config(&self) -> mc_core::AppConfig {
         mc_core::AppConfig {
             theme: match self.theme {
@@ -828,10 +900,34 @@ impl Default for SettingsState {
             tools_status: Vec::new(),
             checking_update: false,
             update_status: None,
+            plugins_dir: StoragePaths::default_paths().base_dir.join("plugins"),
+            plugin_statuses: Vec::new(),
+            plugin_request: None,
+            plugin_remove_request: None,
+            shell_menu_registered: false,
+            shell_menu_request: None,
+            shell_menu_mutate_request: None,
+            needs_settings_refresh: false,
+            last_plugin_tools: Default::default(),
         };
         settings.saved = settings.config();
         settings
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct PresetPreviewRow {
+    pub input_label: String,
+    pub keep_custom_size: bool,
+    pub track_summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PresetConfirmCache {
+    pub row: Option<Uuid>,
+    pub preset_id: String,
+    pub lang: Lang,
+    pub rows: Vec<PresetPreviewRow>,
 }
 
 #[derive(Default)]
@@ -845,11 +941,39 @@ pub struct QueueUi {
     pub failed_only: bool,
     pub pending_dir: bool,
     pub preset: Option<(Option<Uuid>, String)>,
+    pub preset_preview: Option<PresetConfirmCache>,
     pub undo_preset: Option<(String, Vec<UiTaskItem>)>,
     pub summary: Option<[usize; 4]>,
     pub last_single: HashMap<AppView, Uuid>,
     pub scroll_to: Option<Uuid>,
     pub first_visible: Option<Uuid>,
+    pub cached_preview: (usize, Vec<PathBuf>),
+    pub preview_valid: bool,
+    pub preview_refreshed_at: Option<Instant>,
+    pub cached_policy: CollisionPolicy,
+    pub cached_task_len: usize,
+    pub preview_computations: u64,
+    pub cached_ready_count: usize,
+    pub cached_failed_count: usize,
+    pub cached_finished_count: usize,
+    pub cached_search: String,
+    pub cached_search_lower: String,
+    pub cached_failed_only: bool,
+    pub cached_filtered_indices: Vec<usize>,
+    pub cached_input_labels: Vec<String>,
+    pub cached_input_haystacks: Vec<String>,
+    pub projection_valid: bool,
+}
+
+impl QueueUi {
+    pub fn invalidate_preview(&mut self) {
+        self.preview_valid = false;
+    }
+
+    pub fn invalidate_all(&mut self) {
+        self.preview_valid = false;
+        self.projection_valid = false;
+    }
 }
 
 pub struct AppState {
@@ -907,6 +1031,9 @@ impl Default for AppState {
 impl AppState {
     pub fn navigate(&mut self, view: AppView) {
         self.status_message.clear();
+        if view == AppView::Settings && self.view != AppView::Settings {
+            self.settings.needs_settings_refresh = true;
+        }
         self.view = view;
     }
 
@@ -953,6 +1080,7 @@ impl AppState {
                 crop_to_fill: false,
             });
         }
+        self.queue.invalidate_all();
     }
 
     pub fn update_ready_directory(&mut self) {
@@ -961,6 +1089,7 @@ impl AppState {
                 .join(row.output_path.file_name().unwrap_or_default());
         }
         self.queue.pending_dir = false;
+        self.queue.invalidate_all();
     }
 
     pub fn build_conversion_task(&self, item: &UiTaskItem) -> Option<ConversionTask> {
@@ -1009,14 +1138,20 @@ impl AppState {
         });
         if !removed.is_empty() {
             self.queue.removed = removed;
+            self.queue.invalidate_all();
         }
     }
     pub fn undo_remove(&mut self) {
+        let mut restored = false;
         for (i, mut t) in self.queue.removed.drain(..) {
             if matches!(t.stream_probe, StreamProbe::Loading(_)) {
                 t.stream_probe = StreamProbe::Idle;
             }
             self.tasks.insert(i.min(self.tasks.len()), t);
+            restored = true;
+        }
+        if restored {
+            self.queue.invalidate_all();
         }
     }
 
@@ -1032,6 +1167,7 @@ impl AppState {
         for t in &mut self.tasks {
             t.set_preset(preset);
         }
+        self.queue.invalidate_all();
     }
 
     pub fn finish_stream_probe(&mut self, request: Uuid, result: Result<MediaInfo, String>) {

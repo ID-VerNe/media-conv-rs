@@ -2,6 +2,8 @@
 
 use mc_core::{OutputSpec, ScaleSpec};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -60,6 +62,8 @@ pub struct Preset {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PresetCatalog {
     pub presets: Vec<Preset>,
+    #[serde(skip)]
+    pub(crate) index: OnceLock<HashMap<String, usize>>,
 }
 
 impl Preset {

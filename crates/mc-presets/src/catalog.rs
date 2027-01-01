@@ -1,7 +1,9 @@
 //! Preset catalog CRUD operations and TOML/JSON persistence.
 
 use crate::model::{Preset, PresetCatalog, PresetCategory, PresetError};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 fn write_with_parents(path: &Path, content: String) -> Result<(), PresetError> {
     if let Some(parent) = path.parent() {
@@ -12,7 +14,30 @@ fn write_with_parents(path: &Path, content: String) -> Result<(), PresetError> {
 }
 
 impl PresetCatalog {
+    pub(crate) fn from_presets(presets: Vec<Preset>) -> Self {
+        let index = OnceLock::new();
+        let _ = index.set(Self::build_index_from(&presets));
+        Self { presets, index }
+    }
+
+    fn build_index_from(presets: &[Preset]) -> HashMap<String, usize> {
+        let mut map = HashMap::with_capacity(presets.len());
+        for (i, p) in presets.iter().enumerate() {
+            map.entry(p.id.clone()).or_insert(i);
+        }
+        map
+    }
+
     pub fn get(&self, id: &str) -> Result<&Preset, PresetError> {
+        let map = self
+            .index
+            .get_or_init(|| Self::build_index_from(&self.presets));
+        if let Some(&idx) = map.get(id) {
+            if let Some(preset) = self.presets.get(idx).filter(|p| p.id == id) {
+                return Ok(preset);
+            }
+        }
+        // Fallback only if external code mutated `self.presets` directly.
         self.presets
             .iter()
             .find(|p| p.id == id)
@@ -21,10 +46,18 @@ impl PresetCatalog {
 
     /// Insert a new preset or replace an existing preset with the same `id`.
     pub fn upsert(&mut self, preset: Preset) {
-        if let Some(existing) = self.presets.iter_mut().find(|p| p.id == preset.id) {
-            *existing = preset;
+        if let Some(pos) = self.presets.iter().position(|p| p.id == preset.id) {
+            self.presets[pos] = preset;
+            if let Some(map) = self.index.get_mut() {
+                map.insert(self.presets[pos].id.clone(), pos);
+            }
         } else {
+            let pos = self.presets.len();
+            let id = preset.id.clone();
             self.presets.push(preset);
+            if let Some(map) = self.index.get_mut() {
+                map.insert(id, pos);
+            }
         }
     }
 
@@ -35,7 +68,9 @@ impl PresetCatalog {
             .iter()
             .position(|p| p.id == id)
             .ok_or_else(|| PresetError::NotFound(id.to_string()))?;
-        Ok(self.presets.remove(pos))
+        let removed = self.presets.remove(pos);
+        self.index = OnceLock::new();
+        Ok(removed)
     }
 
     /// List all presets belonging to the given category.
@@ -93,10 +128,17 @@ mod tests {
         let toml_str = toml::to_string_pretty(&catalog).unwrap();
         let from_toml: PresetCatalog = toml::from_str(&toml_str).unwrap();
         assert_eq!(from_toml.presets.len(), catalog.presets.len());
+        assert_eq!(
+            from_toml.get("mp4-h264-1080p").unwrap().id,
+            "mp4-h264-1080p"
+        );
+        assert!(from_toml.get("nonexistent-preset").is_err());
 
         let json_str = serde_json::to_string_pretty(&catalog).unwrap();
         let from_json: PresetCatalog = serde_json::from_str(&json_str).unwrap();
         assert_eq!(from_json.presets.len(), catalog.presets.len());
+        assert_eq!(from_json.get("lossless-mkv").unwrap().id, "lossless-mkv");
+        assert!(from_json.get("nonexistent-preset").is_err());
     }
 
     #[test]

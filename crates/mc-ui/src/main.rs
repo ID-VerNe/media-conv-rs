@@ -56,6 +56,7 @@ impl MediaConvApp {
 
         let worker = WorkerBridge::spawn(cc.egui_ctx.clone());
         state.probe_tools(&worker);
+        state.refresh_settings(&worker);
 
         Self {
             applied_theme: Some(state.settings.theme),
@@ -88,6 +89,7 @@ impl MediaConvApp {
                             .images
                             .inputs
                             .extend(dropped.into_iter().map(state::ImageItem::from));
+                        self.state.images.invalidate_cache();
                     }
                 }
                 state::AppView::Merge => {

@@ -14,6 +14,11 @@ pub(super) fn render(
     worker: &WorkerBridge,
     palette: &SemanticPalette,
 ) {
+    if std::mem::take(&mut state.settings.needs_settings_refresh) {
+        state.refresh_settings(worker);
+    } else if state.settings.saved.tools != state.settings.last_plugin_tools {
+        state.refresh_plugins(worker);
+    }
     let lang = state.settings.lang;
     let previous = state.settings.config();
     ui.heading(tr(lang, "settings.title"));
@@ -165,6 +170,10 @@ pub(super) fn render(
     if previous != state.settings.config() {
         state.status_message.clear();
     }
+    if previous.collision_policy != state.settings.collision_policy {
+        state.queue.invalidate_preview();
+        state.images.invalidate_cache();
+    }
     if previous.default_output_dir.as_os_str() != state.settings.output_dir.as_str() {
         state.queue.pending_dir = state
             .tasks
@@ -216,6 +225,7 @@ pub(super) fn render(
         let refresh = tr(lang, "action.refresh_probe");
         if super::named(ui.button(refresh), refresh).clicked() {
             state.probe_tools(worker);
+            state.refresh_settings(worker);
             state.settings.show_tools = true;
         }
     });
@@ -335,9 +345,9 @@ pub(super) fn render(
     });
 
     ui.add_space(10.0);
+    let mut remove_plugin_id: Option<String> = None;
     card_frame(palette, 12).show(ui, |ui| {
-        let mgr = mc_plugins::PluginManager::default_manager();
-        let plugins_dir = mgr.plugins_dir();
+        let plugins_dir = state.settings.plugins_dir.clone();
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(if lang == Lang::ZhCn {
@@ -365,8 +375,8 @@ pub(super) fn render(
                 .color(palette.text_muted),
         );
         ui.add_space(4.0);
-        let statuses = mgr.list_statuses(&std::collections::BTreeMap::new());
-        for st in statuses {
+        let removing = state.settings.plugin_remove_request.is_some();
+        for st in &state.settings.plugin_statuses {
             let (badge, color) = match st.source {
                 mc_plugins::PluginSource::CustomPath => {
                     (lang.text("自定义", "Custom"), palette.status_info)
@@ -419,6 +429,7 @@ pub(super) fn render(
                             worker.send(WorkerCommand::InstallPluginLocal {
                                 id: st.spec.id.clone(),
                                 source_path: file,
+                                custom_paths: state.settings.plugin_custom_paths(),
                             });
                         }
                         browse.request_focus();
@@ -427,19 +438,24 @@ pub(super) fn render(
                 if st.source == mc_plugins::PluginSource::PluginDataDir {
                     let label = lang.text("卸载", "Remove");
                     if super::named(
-                        ui.button(label),
+                        ui.add_enabled(!removing, egui::Button::new(label)),
                         format!("{label} {}", st.spec.display_name),
                     )
                     .clicked()
                     {
-                        let _ = mgr.remove(&st.spec.id);
+                        remove_plugin_id = Some(st.spec.id.clone());
                     }
                 }
             });
         }
     });
+    if let Some(id) = remove_plugin_id {
+        state.remove_plugin(worker, id);
+    }
 
     ui.add_space(10.0);
+    let mut register_menu = false;
+    let mut unregister_menu = false;
     card_frame(palette, 12).show(ui, |ui| {
         ui.label(
             RichText::new(if lang == Lang::ZhCn {
@@ -449,11 +465,7 @@ pub(super) fn render(
             })
             .strong(),
         );
-        let cur_exe = std::env::current_exe().ok();
-        let registered = cur_exe
-            .as_deref()
-            .map(|p| mc_core::shell_menu::is_registered_for(p, ".mp4"))
-            .unwrap_or(false);
+        let registered = state.settings.shell_menu_registered;
         let (status_txt, status_col) = if registered {
             (
                 if lang == Lang::ZhCn {
@@ -474,65 +486,40 @@ pub(super) fn render(
             )
         };
         ui.label(RichText::new(status_txt).color(status_col).size(12.0));
+        let mutating = state.settings.shell_menu_mutate_request.is_some();
         ui.horizontal(|ui| {
             if ui
-                .button(if lang == Lang::ZhCn {
-                    "注册右键菜单"
-                } else {
-                    "Register Context Menu"
-                })
+                .add_enabled(
+                    !mutating,
+                    egui::Button::new(if lang == Lang::ZhCn {
+                        "注册右键菜单"
+                    } else {
+                        "Register Context Menu"
+                    }),
+                )
                 .clicked()
             {
-                if let Some(exe) = &cur_exe {
-                    match mc_core::shell_menu::register_context_menu(exe) {
-                        Ok(n) => {
-                            state.status_message = lang
-                                .text(
-                                    &format!("已为 {n} 种扩展名注册右键菜单。"),
-                                    &format!("Registered context menu for {n} extensions."),
-                                )
-                                .into();
-                        }
-                        Err(e) => {
-                            state.status_message = format!(
-                                "{}: {e}",
-                                lang.text(
-                                    "注册右键菜单失败，请检查权限",
-                                    "Cannot register the context menu. Check permissions"
-                                )
-                            );
-                        }
-                    }
-                }
+                register_menu = true;
             }
             if ui
-                .button(if lang == Lang::ZhCn {
-                    "卸载右键菜单"
-                } else {
-                    "Unregister"
-                })
+                .add_enabled(
+                    !mutating,
+                    egui::Button::new(if lang == Lang::ZhCn {
+                        "卸载右键菜单"
+                    } else {
+                        "Unregister"
+                    }),
+                )
                 .clicked()
             {
-                match mc_core::shell_menu::unregister_context_menu() {
-                    Ok(n) => {
-                        state.status_message = lang
-                            .text(
-                                &format!("已为 {n} 种扩展名移除右键菜单。"),
-                                &format!("Removed context menu from {n} extensions."),
-                            )
-                            .into();
-                    }
-                    Err(e) => {
-                        state.status_message = format!(
-                            "{}: {e}",
-                            lang.text(
-                                "移除右键菜单失败，请检查权限",
-                                "Cannot remove the context menu. Check permissions"
-                            )
-                        );
-                    }
-                }
+                unregister_menu = true;
             }
         });
     });
+    if register_menu {
+        state.register_shell_menu(worker);
+    }
+    if unregister_menu {
+        state.unregister_shell_menu(worker);
+    }
 }
