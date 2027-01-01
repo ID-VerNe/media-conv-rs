@@ -1,7 +1,7 @@
 //! Plugin download, SHA-256 verification, archive extraction, atomic install, and removal.
 
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use tokio::process::Command;
 
@@ -11,22 +11,85 @@ use crate::registry::{self, InstalledPluginRecord};
 use crate::resolver::{default_exe_name, find_binary_recursive};
 use crate::sha256;
 
-/// Returns a millisecond Unix timestamp for unique staging/temp directory names.
-pub(crate) fn timestamp_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-}
+const MAX_ZIP_ENTRIES: usize = 4096;
+const MAX_ZIP_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+const UNIX_FILE_TYPE_MASK: u32 = 0o170000;
+const UNIX_SYMLINK_TYPE: u32 = 0o120000;
 
 /// Builds a unique hidden temp path inside `root` (e.g. `.staging-gifski-<ms>` or `.dl-gifski-<ms>.zip`).
 pub(crate) fn temp_entry_path(root: &Path, prefix: &str, id: &str, ext: Option<&str>) -> PathBuf {
-    let stamp = timestamp_millis();
+    let stamp = mc_core::os::unix_now_millis();
     let name = match ext {
         Some(e) => format!(".{prefix}-{id}-{stamp}.{e}"),
         None => format!(".{prefix}-{id}-{stamp}"),
     };
     root.join(name)
+}
+
+/// Validates that `plugin_id` is a single normal path segment and resolves directly under `plugins_root`.
+fn validated_plugin_dir(plugins_root: &Path, plugin_id: &str) -> Result<PathBuf, PluginError> {
+    let mut components = Path::new(plugin_id).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => return Err(PluginError::UnknownPlugin(plugin_id.to_string())),
+    }
+    let plugin_dir = plugins_root.join(plugin_id);
+    if plugin_dir.parent() != Some(plugins_root) {
+        return Err(PluginError::UnknownPlugin(plugin_id.to_string()));
+    }
+    Ok(plugin_dir)
+}
+
+/// Validates a caller-supplied plugin download URL before creating temp files or spawning `curl`.
+pub(crate) fn validate_download_url(raw: &str) -> Result<String, PluginError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PluginError::DownloadFailed {
+            url: raw.to_string(),
+            detail: "download URL must not be empty".to_string(),
+        });
+    }
+    if trimmed.starts_with('-') {
+        return Err(PluginError::DownloadFailed {
+            url: raw.to_string(),
+            detail: "download URL must not start with '-'".to_string(),
+        });
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(PluginError::DownloadFailed {
+            url: raw.to_string(),
+            detail: "download URL must not contain whitespace or control characters".to_string(),
+        });
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(PluginError::DownloadFailed {
+            url: raw.to_string(),
+            detail: "download URL must use the https:// scheme".to_string(),
+        });
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(rest_v6) = host_port.strip_prefix('[') {
+        rest_v6.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err(PluginError::DownloadFailed {
+            url: raw.to_string(),
+            detail: "download URL must include a non-empty host".to_string(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_expected_sha256(expected: &str) -> Result<String, String> {
+    let exp_norm = expected.trim().to_ascii_lowercase();
+    if exp_norm.len() == 64 && exp_norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(exp_norm)
+    } else {
+        Err(exp_norm)
+    }
 }
 
 /// Install a plugin from a local binary or `.zip` archive with optional SHA-256 verification.
@@ -38,20 +101,23 @@ pub(crate) async fn install_from_local_file(
     expected_sha256: Option<&str>,
 ) -> Result<InstalledPluginRecord, PluginError> {
     let spec = find_spec(id).ok_or_else(|| PluginError::UnknownPlugin(id.to_string()))?;
+    let final_dir = validated_plugin_dir(plugins_root, &spec.id)?;
     let actual_sha = sha256::sha256_file(source_path)?;
 
     if let Some(expected) = expected_sha256 {
-        let exp_norm = expected.trim().to_ascii_lowercase();
-        if !exp_norm.is_empty() && actual_sha != exp_norm {
-            return Err(PluginError::Sha256Mismatch {
-                expected: exp_norm,
-                actual: actual_sha,
-            });
+        match normalize_expected_sha256(expected) {
+            Ok(exp_norm) if actual_sha == exp_norm => {}
+            Ok(exp_norm) | Err(exp_norm) => {
+                return Err(PluginError::Sha256Mismatch {
+                    expected: exp_norm,
+                    actual: actual_sha,
+                });
+            }
         }
     }
 
     tokio::fs::create_dir_all(plugins_root).await?;
-    let staging_dir = temp_entry_path(plugins_root, "staging", id, None);
+    let staging_dir = temp_entry_path(plugins_root, "staging", &spec.id, None);
     tokio::fs::create_dir_all(&staging_dir).await?;
 
     let is_zip = source_path
@@ -76,12 +142,28 @@ pub(crate) async fn install_from_local_file(
         })?;
         let rel = found
             .strip_prefix(&staging_dir)
-            .unwrap_or(&found)
+            .map_err(|_| PluginError::ExtractFailed {
+                path: source_path.to_path_buf(),
+                detail: format!(
+                    "discovered binary `{}` escapes staging directory",
+                    found.display()
+                ),
+            })?
             .to_path_buf();
+        let canon_staging = std::fs::canonicalize(&staging_dir)?;
+        let canon_found = std::fs::canonicalize(&found)?;
+        if !canon_found.starts_with(&canon_staging) {
+            return Err(PluginError::ExtractFailed {
+                path: source_path.to_path_buf(),
+                detail: format!(
+                    "discovered binary `{}` escapes staging directory",
+                    found.display()
+                ),
+            });
+        }
 
-        let final_dir = plugins_root.join(id);
         if final_dir.exists() {
-            let backup = temp_entry_path(plugins_root, "backup", id, None);
+            let backup = temp_entry_path(plugins_root, "backup", &spec.id, None);
             let _ = tokio::fs::rename(&final_dir, &backup).await;
             if let Err(e) = tokio::fs::rename(&staging_dir, &final_dir).await {
                 let _ = tokio::fs::rename(&backup, &final_dir).await;
@@ -94,7 +176,7 @@ pub(crate) async fn install_from_local_file(
 
         let final_bin = final_dir.join(rel);
         let record = InstalledPluginRecord {
-            id: id.to_string(),
+            id: spec.id.clone(),
             binary_path: final_bin,
             sha256: actual_sha,
             source_name: source_path
@@ -102,11 +184,11 @@ pub(crate) async fn install_from_local_file(
                 .and_then(|n| n.to_str())
                 .unwrap_or("local")
                 .to_string(),
-            installed_at_unix: mc_update::unix_now(),
+            installed_at_unix: mc_core::os::unix_now_secs(),
         };
 
         let mut reg = registry::load_registry(registry_file);
-        reg.installed.insert(id.to_string(), record.clone());
+        reg.installed.insert(spec.id.clone(), record.clone());
         registry::save_registry(registry_file, &reg)?;
         Ok(record)
     }
@@ -126,58 +208,106 @@ pub(crate) async fn install_from_url(
     url: &str,
     expected_sha256: Option<&str>,
 ) -> Result<InstalledPluginRecord, PluginError> {
-    let _ = find_spec(id).ok_or_else(|| PluginError::UnknownPlugin(id.to_string()))?;
+    let spec = find_spec(id).ok_or_else(|| PluginError::UnknownPlugin(id.to_string()))?;
+    let validated_url = validate_download_url(url)?;
+    if let Some(expected) = expected_sha256 {
+        if let Err(exp_norm) = normalize_expected_sha256(expected) {
+            return Err(PluginError::Sha256Mismatch {
+                expected: exp_norm,
+                actual: String::new(),
+            });
+        }
+    }
     tokio::fs::create_dir_all(plugins_root).await?;
 
-    let ext = if url.to_ascii_lowercase().contains(".zip") {
+    let ext = if validated_url.to_ascii_lowercase().contains(".zip") {
         "zip"
     } else if cfg!(windows) {
         "exe"
     } else {
         "bin"
     };
-    let tmp_file = temp_entry_path(plugins_root, "dl", id, Some(ext));
+    let tmp_file = temp_entry_path(plugins_root, "dl", &spec.id, Some(ext));
 
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
     let output = Command::new(curl_bin)
-        .args(["-fSL", "--retry", "2", "-o"])
+        .args([
+            "-fSL",
+            "--retry",
+            "2",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "-o",
+        ])
         .arg(&tmp_file)
-        .arg(url)
+        .arg("--")
+        .arg(&validated_url)
         .output()
         .await
         .map_err(|e| PluginError::DownloadFailed {
-            url: url.to_string(),
+            url: validated_url.clone(),
             detail: e.to_string(),
         })?;
 
     if !output.status.success() {
         let _ = tokio::fs::remove_file(&tmp_file).await;
         return Err(PluginError::DownloadFailed {
-            url: url.to_string(),
+            url: validated_url,
             detail: String::from_utf8_lossy(&output.stderr).into_owned(),
         });
     }
 
-    let res =
-        install_from_local_file(plugins_root, registry_file, id, &tmp_file, expected_sha256).await;
+    let res = install_from_local_file(
+        plugins_root,
+        registry_file,
+        &spec.id,
+        &tmp_file,
+        expected_sha256,
+    )
+    .await;
     let _ = tokio::fs::remove_file(&tmp_file).await;
     res
 }
 
 pub(crate) fn remove_plugin(
-    plugin_dir: &Path,
+    plugins_root: &Path,
     registry_file: &Path,
     id: &str,
 ) -> Result<bool, PluginError> {
-    let removed_dir = if plugin_dir.exists() {
-        std::fs::remove_dir_all(plugin_dir)?;
-        true
-    } else {
-        false
+    let spec = find_spec(id).ok_or_else(|| PluginError::UnknownPlugin(id.to_string()))?;
+    let plugin_dir = validated_plugin_dir(plugins_root, &spec.id)?;
+
+    let removed_dir = match std::fs::symlink_metadata(&plugin_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PluginError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to remove symlinked plugin directory: {}",
+                        plugin_dir.display()
+                    ),
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(PluginError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to remove non-directory plugin path: {}",
+                        plugin_dir.display()
+                    ),
+                )));
+            }
+            std::fs::remove_dir_all(&plugin_dir)?;
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(PluginError::Io(e)),
     };
 
     let mut reg = registry::load_registry(registry_file);
-    let removed_reg = reg.installed.remove(id).is_some();
+    let removed_reg = reg.installed.remove(&spec.id).is_some();
     if removed_reg {
         registry::save_registry(registry_file, &reg)?;
     }
@@ -185,41 +315,147 @@ pub(crate) fn remove_plugin(
 }
 
 async fn extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), PluginError> {
-    #[cfg(windows)]
-    let out = {
-        let cmd = format!(
-            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-            zip_path.to_string_lossy().replace('\'', "''"),
-            dest_dir.to_string_lossy().replace('\'', "''"),
-        );
-        Command::new("powershell")
-            .args(["-NoProfile", "-Command", &cmd])
-            .output()
-            .await
+    let zip_path_owned = zip_path.to_path_buf();
+    let dest_dir_owned = dest_dir.to_path_buf();
+    let err_path = zip_path.to_path_buf();
+    tokio::task::spawn_blocking(move || extract_zip_sync(&zip_path_owned, &dest_dir_owned))
+        .await
+        .map_err(|e| PluginError::ExtractFailed {
+            path: err_path,
+            detail: format!("archive extraction task failed: {e}"),
+        })?
+}
+
+fn extract_zip_sync(zip_path: &Path, dest_dir: &Path) -> Result<(), PluginError> {
+    let file = std::fs::File::open(zip_path).map_err(|e| PluginError::ExtractFailed {
+        path: zip_path.to_path_buf(),
+        detail: e.to_string(),
+    })?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| PluginError::ExtractFailed {
+        path: zip_path.to_path_buf(),
+        detail: e.to_string(),
+    })?;
+
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(PluginError::ExtractFailed {
+            path: zip_path.to_path_buf(),
+            detail: format!(
+                "archive contains too many entries ({} > {MAX_ZIP_ENTRIES})",
+                archive.len()
+            ),
+        });
+    }
+
+    let mut total_bytes: u64 = 0;
+
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
             .map_err(|e| PluginError::ExtractFailed {
                 path: zip_path.to_path_buf(),
                 detail: e.to_string(),
-            })?
-    };
+            })?;
 
-    #[cfg(not(windows))]
-    let out = Command::new("unzip")
-        .args(["-o"])
-        .arg(zip_path)
-        .arg("-d")
-        .arg(dest_dir)
-        .output()
-        .await
-        .map_err(|e| PluginError::ExtractFailed {
-            path: zip_path.to_path_buf(),
-            detail: e.to_string(),
-        })?;
+        let unix_mode = entry.unix_mode();
+        let is_unix_symlink =
+            unix_mode.is_some_and(|m| (m & UNIX_FILE_TYPE_MASK) == UNIX_SYMLINK_TYPE);
+        if entry.is_symlink() || is_unix_symlink {
+            return Err(PluginError::ExtractFailed {
+                path: zip_path.to_path_buf(),
+                detail: format!(
+                    "archive contains unsupported symlink entry: {}",
+                    entry.name()
+                ),
+            });
+        }
 
-    if !out.status.success() {
-        return Err(PluginError::ExtractFailed {
-            path: zip_path.to_path_buf(),
-            detail: String::from_utf8_lossy(&out.stderr).into_owned(),
-        });
+        let Some(rel_path) = entry.enclosed_name() else {
+            return Err(PluginError::ExtractFailed {
+                path: zip_path.to_path_buf(),
+                detail: format!("archive entry has unsafe path: {}", entry.name()),
+            });
+        };
+        if rel_path.as_os_str().is_empty() {
+            continue;
+        }
+        if !rel_path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(PluginError::ExtractFailed {
+                path: zip_path.to_path_buf(),
+                detail: format!(
+                    "archive entry has non-normal path component: {}",
+                    entry.name()
+                ),
+            });
+        }
+
+        let out_path = dest_dir.join(&rel_path);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path).map_err(|e| PluginError::ExtractFailed {
+                path: zip_path.to_path_buf(),
+                detail: e.to_string(),
+            })?;
+            continue;
+        }
+
+        let declared_size = entry.size();
+        if !matches!(
+            total_bytes.checked_add(declared_size),
+            Some(sum) if sum <= MAX_ZIP_TOTAL_BYTES
+        ) {
+            return Err(PluginError::ExtractFailed {
+                path: zip_path.to_path_buf(),
+                detail: format!(
+                    "archive exceeds maximum decompressed size of {MAX_ZIP_TOTAL_BYTES} bytes"
+                ),
+            });
+        }
+
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| PluginError::ExtractFailed {
+                path: zip_path.to_path_buf(),
+                detail: e.to_string(),
+            })?;
+        }
+
+        let mut out_file =
+            std::fs::File::create(&out_path).map_err(|e| PluginError::ExtractFailed {
+                path: zip_path.to_path_buf(),
+                detail: e.to_string(),
+            })?;
+
+        let remaining = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_bytes);
+        let mut limited = entry.take(remaining.saturating_add(1));
+        let written =
+            std::io::copy(&mut limited, &mut out_file).map_err(|e| PluginError::ExtractFailed {
+                path: zip_path.to_path_buf(),
+                detail: e.to_string(),
+            })?;
+        if written > remaining {
+            return Err(PluginError::ExtractFailed {
+                path: zip_path.to_path_buf(),
+                detail: format!(
+                    "archive exceeds maximum decompressed size of {MAX_ZIP_TOTAL_BYTES} bytes"
+                ),
+            });
+        }
+        total_bytes = total_bytes.saturating_add(written);
+
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = mode & 0o777;
+            if perms != 0 {
+                std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(perms))
+                    .map_err(|e| PluginError::ExtractFailed {
+                        path: zip_path.to_path_buf(),
+                        detail: e.to_string(),
+                    })?;
+            }
+        }
     }
+
     Ok(())
 }
