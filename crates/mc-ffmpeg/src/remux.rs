@@ -191,6 +191,7 @@ mod tests {
                 codec_name: acodec.into(),
                 sample_rate_hz: Some(48_000),
                 channels: Some(2),
+                channel_layout: Some("stereo".into()),
                 bitrate_kbps: Some(128),
                 language: Some("eng".into()),
             }],

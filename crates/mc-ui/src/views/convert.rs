@@ -661,6 +661,7 @@ pub(super) fn render(
                                     selection: &mut t.edit.streams,
                                     output: &pr.output,
                                     strip_audio: &mut t.edit.strip_audio,
+                                    strip_metadata: &mut t.edit.strip_metadata,
                                 }
                                 .show(ui, l, worker);
                             }

@@ -168,6 +168,8 @@ pub struct EditSpec {
     pub watermark: Option<WatermarkSpec>,
     #[serde(default)]
     pub strip_audio: bool,
+    #[serde(default)]
+    pub strip_metadata: bool,
 }
 
 impl EditSpec {

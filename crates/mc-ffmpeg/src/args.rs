@@ -310,6 +310,10 @@ pub fn build_ffmpeg_args_with_options(
         }
     }
 
+    if task.edit.strip_metadata {
+        push_kv(&mut args, "-map_metadata", "-1");
+    }
+
     if task.output.faststart && matches!(task.output.container.as_str(), "mp4" | "m4a" | "mov") {
         push_kv(&mut args, "-movflags", "+faststart");
     }
@@ -512,5 +516,22 @@ mod tests {
         assert!(concat_args
             .windows(2)
             .any(|w| w == ["-i", "file:/tmp/list.txt"]));
+    }
+
+    #[test]
+    fn strip_metadata_emits_map_metadata_minus_one() {
+        let mut task = ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            sample_output(VideoCodec::H264, AudioCodec::Aac, "mp4"),
+        );
+        let default_args = build_ffmpeg_args(&task, &HardwareCaps::default(), false, None);
+        assert!(!default_args.iter().any(|a| a == "-map_metadata"));
+
+        task.edit.strip_metadata = true;
+        let stripped_args = build_ffmpeg_args(&task, &HardwareCaps::default(), false, None);
+        assert!(stripped_args
+            .windows(2)
+            .any(|w| w == ["-map_metadata", "-1"]));
     }
 }

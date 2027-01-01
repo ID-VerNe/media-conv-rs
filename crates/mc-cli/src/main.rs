@@ -43,6 +43,8 @@ async fn main() -> Result<()> {
         "frames" => media::cmd_frames(rest).await?,
         "meta-read" | "meta" => media::cmd_meta_read(rest).await?,
         "meta-write" => media::cmd_meta_write(rest).await?,
+        "cover-extract" => media::cmd_cover_extract(rest).await?,
+        "cover-embed" => media::cmd_cover_embed(rest).await?,
         "batch" => batch::cmd_batch(rest).await?,
         "version" | "--version" | "-V" => println!("media-conv {}", mc_update::current_version()),
         other => {
@@ -75,9 +77,9 @@ fn print_usage() {
              [--rotate 90|180|270|hflip|vflip] [--speed <f>] [--volume <f>]\n    \
              [--sub <file>] [--burn-sub] [--crf <n>] [--bitrate <kbps>]\n    \
              [--video-stream <idx>] [--audio-streams <i,j>|--no-audio] [--subtitle-streams <i,j>]\n    \
-             [--overwrite|--skip]\n  \
+             [--strip-metadata] [--overwrite|--skip]\n  \
            compress <input> <output> --target-mb <MiB> [--audio-kbps 128] [--two-pass] [--preset <id>] [--overwrite|--skip]\n  \
-           remux <input> <output> [--video-stream <idx>] [--audio-streams <i,j>|--no-audio] [--subtitle-streams <i,j>] [--overwrite|--skip]\n  \
+           remux <input> <output> [--video-stream <idx>] [--audio-streams <i,j>|--no-audio] [--subtitle-streams <i,j>] [--strip-metadata] [--overwrite|--skip]\n  \
            merge <out> <in1> <in2> [...] [--preset <id>] [--overwrite|--skip]\n  \
            image <input> <output> [--format jpg|png|webp|avif|bmp|tiff|ico] [--scale WxH]\n    \
              [--quality <1-100>] [--crop x:y:w:h] [--rotate 90|180|270]\n  \
@@ -90,7 +92,9 @@ fn print_usage() {
            frames <input> <out_dir> [--format png|jpg|bmp] [--fps 1]\n  \
            meta-read <input>\n  \
            meta-write <input> <output> [--title ...] [--artist ...] [--album ...]\n    \
-             [--year ...] [--genre ...] [--comment ...] [--track ...]\n  \
+             [--year ...] [--genre ...] [--comment ...] [--track ...] [--strip-metadata]\n  \
+           cover-extract <input> <output>\n  \
+           cover-embed <input> <cover> <output>\n  \
            batch <manifest.json> [--concurrency 2] [--state <state.json>] [--open-folder] [--overwrite|--skip]",
         mc_update::current_version()
     );

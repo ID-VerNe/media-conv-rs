@@ -5,7 +5,7 @@ use mc_core::{
     CollisionPolicy, ConversionTask, CropSpec, HwAccelKind, OutputSpec, RotateMode, ScaleSpec,
     StreamSelection, SubtitleSpec, TrimSpec,
 };
-use mc_media_tools::{GifOptions, MediaTags, WaveformOptions};
+use mc_media_tools::{GifOptions, MediaTagEdits, TagEdit, WaveformOptions};
 use mc_presets::PresetCategory;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -187,6 +187,7 @@ pub fn apply_stream_flags(args: &[String], task: &mut ConversionTask) -> Result<
         subtitle_indices: parse_stream_indices(args, "--subtitle-streams")?,
     };
     task.edit.strip_audio = has_flag(args, "--no-audio");
+    task.edit.strip_metadata = has_flag(args, "--strip-metadata");
     if task.edit.strip_audio && !task.edit.streams.audio_indices.is_empty() {
         bail!("--audio-streams and --no-audio cannot be used together");
     }
@@ -294,15 +295,23 @@ pub fn parse_waveform_options(args: &[String]) -> Result<WaveformOptions> {
     Ok(opts)
 }
 
-pub fn parse_meta_tags(args: &[String]) -> MediaTags {
-    MediaTags {
-        title: flag_value(args, "--title").map(str::to_string),
-        artist: flag_value(args, "--artist").map(str::to_string),
-        album: flag_value(args, "--album").map(str::to_string),
-        year: flag_value(args, "--year").map(str::to_string),
-        genre: flag_value(args, "--genre").map(str::to_string),
-        comment: flag_value(args, "--comment").map(str::to_string),
-        track: flag_value(args, "--track").map(str::to_string),
+fn parse_tag_edit(args: &[String], flag: &str) -> TagEdit {
+    match flag_value(args, flag) {
+        None => TagEdit::Keep,
+        Some("") => TagEdit::Clear,
+        Some(v) => TagEdit::Set(v.to_string()),
+    }
+}
+
+pub fn parse_meta_tags(args: &[String]) -> MediaTagEdits {
+    MediaTagEdits {
+        title: parse_tag_edit(args, "--title"),
+        artist: parse_tag_edit(args, "--artist"),
+        album: parse_tag_edit(args, "--album"),
+        year: parse_tag_edit(args, "--year"),
+        genre: parse_tag_edit(args, "--genre"),
+        comment: parse_tag_edit(args, "--comment"),
+        track: parse_tag_edit(args, "--track"),
         extra: Default::default(),
     }
 }
@@ -484,14 +493,49 @@ mod tests {
         assert_eq!((wf.width, wf.height), (400, 120));
 
         let tags = parse_meta_tags(&s(&[
-            "a.mp4", "b.mp4", "--title", "Hello", "--artist", "World", "--year", "2026",
+            "a.mp4",
+            "b.mp4",
+            "--title",
+            "Hello",
+            "--artist",
+            "World",
+            "--year",
+            "2026",
+            "--comment",
+            "",
         ]));
-        assert_eq!(tags.title.as_deref(), Some("Hello"));
-        assert_eq!(tags.artist.as_deref(), Some("World"));
-        assert_eq!(tags.year.as_deref(), Some("2026"));
+        assert_eq!(tags.title, TagEdit::Set("Hello".into()));
+        assert_eq!(tags.artist, TagEdit::Set("World".into()));
+        assert_eq!(tags.year, TagEdit::Set("2026".into()));
+        assert_eq!(tags.comment, TagEdit::Clear);
+        assert_eq!(tags.album, TagEdit::Keep);
+        assert_eq!(tags.genre, TagEdit::Keep);
+        assert_eq!(tags.track, TagEdit::Keep);
 
         let merge_args = s(&["--preset", "mp4-h264-1080p", "a.mp4", "b.mp4"]);
         let merge_inputs = collect_positional_after_flags(&merge_args, &["--preset"]);
         assert_eq!(merge_inputs, vec!["a.mp4", "b.mp4"]);
+    }
+
+    #[test]
+    fn strip_metadata_flag_applies_to_convert_and_stream_tasks() {
+        let catalog = PresetCatalog::builtin();
+        let preset = catalog.get("mp4-h264-1080p").unwrap();
+        let mut out_spec = preset.output.clone();
+        let mut task = ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            out_spec.clone(),
+        );
+        apply_convert_flags(&s(&["in.mp4", "out.mp4"]), &mut task, &mut out_spec).unwrap();
+        assert!(!task.edit.strip_metadata);
+
+        apply_convert_flags(
+            &s(&["in.mp4", "out.mp4", "--strip-metadata"]),
+            &mut task,
+            &mut out_spec,
+        )
+        .unwrap();
+        assert!(task.edit.strip_metadata);
     }
 }

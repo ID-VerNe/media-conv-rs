@@ -69,6 +69,7 @@ pub fn parse_ffprobe_json(path: &Path, bytes: &[u8]) -> Result<MediaInfo, Ffmpeg
         bit_rate: Option<String>,
         sample_rate: Option<String>,
         channels: Option<u8>,
+        channel_layout: Option<String>,
         tags: Option<HashMap<String, String>>,
     }
 
@@ -96,6 +97,7 @@ pub fn parse_ffprobe_json(path: &Path, bytes: &[u8]) -> Result<MediaInfo, Ffmpeg
                 codec_name,
                 sample_rate_hz: s.sample_rate.as_deref().and_then(|v| v.parse().ok()),
                 channels: s.channels,
+                channel_layout: s.channel_layout,
                 bitrate_kbps: br_kbps,
                 language: lang,
             }),
@@ -143,5 +145,66 @@ fn parse_rational_fps(raw: &str) -> Option<f64> {
         None
     } else {
         Some((n / d * 1000.0).round() / 1000.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_audio_channel_layout_and_container_fields() {
+        let json = br#"{
+            "format": {
+                "format_name": "matroska,webm",
+                "duration": "12.5",
+                "size": "1048576",
+                "bit_rate": "671000"
+            },
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "r_frame_rate": "24000/1001",
+                    "pix_fmt": "yuv420p",
+                    "bit_rate": "500000"
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "sample_rate": "48000",
+                    "channels": 6,
+                    "channel_layout": "5.1(side)",
+                    "bit_rate": "192000",
+                    "tags": { "language": "eng" }
+                },
+                {
+                    "index": 2,
+                    "codec_type": "audio",
+                    "codec_name": "opus",
+                    "sample_rate": "48000",
+                    "channels": 2
+                }
+            ]
+        }"#;
+        let info = parse_ffprobe_json(Path::new("demo.mkv"), json).unwrap();
+        assert_eq!(info.format_name, "matroska,webm");
+        assert_eq!(info.duration_secs, Some(12.5));
+        assert_eq!(info.size_bytes, Some(1_048_576));
+        assert_eq!(info.bitrate_kbps, Some(671));
+        assert_eq!(info.video_streams[0].fps, Some(23.976));
+        assert_eq!(info.video_streams[0].pix_fmt.as_deref(), Some("yuv420p"));
+        assert_eq!(
+            info.audio_streams[0].channel_layout.as_deref(),
+            Some("5.1(side)")
+        );
+        assert_eq!(info.audio_streams[0].channels, Some(6));
+        assert_eq!(info.audio_streams[0].sample_rate_hz, Some(48_000));
+        assert_eq!(info.audio_streams[0].bitrate_kbps, Some(192));
+        assert_eq!(info.audio_streams[1].channel_layout, None);
     }
 }
