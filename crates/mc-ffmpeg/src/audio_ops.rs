@@ -2,6 +2,7 @@
 
 use crate::error::FfmpegError;
 use crate::streams::run_simple_ffmpeg;
+use mc_core::os::ffmpeg_local_path_lossy;
 use std::path::Path;
 
 /// Build FFmpeg args to replace or mix background music (`bgm`) into `input`.
@@ -16,10 +17,14 @@ pub fn build_audio_mix_args(
     let mut args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
         "-i".to_string(),
-        input.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(input),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
         "-i".to_string(),
-        bgm.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(bgm),
     ];
 
     if replace_original {
@@ -50,7 +55,7 @@ pub fn build_audio_mix_args(
         ]);
     }
 
-    args.push(output.to_string_lossy().into_owned());
+    args.push(ffmpeg_local_path_lossy(output));
     args
 }
 
@@ -82,11 +87,13 @@ pub fn build_silence_remove_args(
     vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
         "-i".to_string(),
-        input.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(input),
         "-af".to_string(),
         filter,
-        output.to_string_lossy().into_owned(),
+        ffmpeg_local_path_lossy(output),
     ]
 }
 

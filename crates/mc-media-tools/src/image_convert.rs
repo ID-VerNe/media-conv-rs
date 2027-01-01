@@ -2,6 +2,7 @@
 
 use crate::error::MediaToolError;
 use crate::exec::{ffmpeg_base_args, run_command};
+use mc_core::os::ffmpeg_local_path;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -137,8 +138,17 @@ pub fn build_image_convert_args(
         }
     }
 
+    let local_input =
+        ffmpeg_local_path(input).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
+    let local_output =
+        ffmpeg_local_path(output).map_err(|msg| MediaToolError::InvalidArg(msg.into()))?;
     let mut args = ffmpeg_base_args();
-    args.extend(["-i".into(), input.to_string_lossy().into_owned()]);
+    args.extend([
+        "-protocol_whitelist".into(),
+        "file".into(),
+        "-i".into(),
+        local_input,
+    ]);
     if !vf.is_empty() {
         args.extend(["-vf".into(), vf.join(",")]);
     }
@@ -176,7 +186,7 @@ pub fn build_image_convert_args(
         "1".into(),
         "-update".into(),
         "1".into(),
-        output.to_string_lossy().into_owned(),
+        local_output,
     ]);
     Ok(args)
 }

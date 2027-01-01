@@ -89,13 +89,12 @@ fn find_tool_in_path_var(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::unique_temp_path;
     use std::ffi::OsString;
 
     #[test]
     fn probe_tools_detects_present_binaries() {
-        let dir = unique_temp_path("mc-probe-test", "");
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         #[cfg(windows)]
         let make = |name: &str| std::fs::write(dir.join(format!("{name}.exe")), b"").unwrap();
         #[cfg(not(windows))]
@@ -114,7 +113,5 @@ mod tests {
         assert!(!avail.audiowaveform);
         assert!(!avail.dcraw_emu);
         assert!(!avail.svgconverter);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

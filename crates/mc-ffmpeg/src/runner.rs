@@ -5,12 +5,77 @@ use crate::args::build_ffmpeg_args;
 use crate::error::{FfmpegError, StderrTail, STDERR_TAIL_LINES};
 use crate::hw_caps::HardwareCaps;
 use crate::progress::ProgressParser;
+use mc_core::os::{ffmpeg_local_path, is_safe_ffmpeg_token};
 use mc_core::{ConversionTask, ProgressUpdate};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
+
+/// Resolve a merge input path and reject control characters (`\n`, `\r`, `\0`)
+/// or non-UTF-8 sequences that could break out of FFmpeg's concat `file '...'` line.
+pub(crate) fn validate_concat_path(input: &Path) -> Result<String, FfmpegError> {
+    let resolved = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(input)
+    };
+    let s = resolved.to_str().ok_or_else(|| {
+        FfmpegError::InvalidStreams(format!(
+            "merge input path is not valid UTF-8: {}",
+            resolved.display()
+        ))
+    })?;
+    if s.contains(['\n', '\r', '\0']) {
+        return Err(FfmpegError::InvalidStreams(
+            "merge input path contains forbidden control character (newline or NUL)".into(),
+        ));
+    }
+    Ok(s.to_string())
+}
+
+/// Build the FFmpeg concat demuxer playlist body after validating all input paths.
+pub(crate) fn build_concat_list_body(inputs: &[PathBuf]) -> Result<String, FfmpegError> {
+    let mut body = String::new();
+    for input in inputs {
+        let resolved = validate_concat_path(input)?;
+        let escaped = resolved.replace('\'', "'\\''");
+        body.push_str(&format!("file '{escaped}'\n"));
+    }
+    Ok(body)
+}
+
+/// Validate task paths and FFmpeg option tokens before spawning `ffmpeg`.
+pub(crate) fn validate_task_args(task: &ConversionTask) -> Result<(), FfmpegError> {
+    if let Some(preset) = &task.output.encoder_preset {
+        if !is_safe_ffmpeg_token(preset) {
+            return Err(FfmpegError::InvalidStreams(format!(
+                "invalid encoder_preset `{preset}`"
+            )));
+        }
+    }
+    if let Some(pix) = &task.output.pixel_format {
+        if !is_safe_ffmpeg_token(pix) {
+            return Err(FfmpegError::InvalidStreams(format!(
+                "invalid pixel_format `{pix}`"
+            )));
+        }
+    }
+    for input in &task.inputs {
+        ffmpeg_local_path(input).map_err(|msg| FfmpegError::InvalidStreams(msg.into()))?;
+    }
+    ffmpeg_local_path(&task.output_path).map_err(|msg| FfmpegError::InvalidStreams(msg.into()))?;
+    if let Some(wm) = &task.edit.watermark {
+        ffmpeg_local_path(&wm.image_path).map_err(|msg| FfmpegError::InvalidStreams(msg.into()))?;
+    }
+    if let Some(sub) = &task.edit.subtitle {
+        ffmpeg_local_path(&sub.path).map_err(|msg| FfmpegError::InvalidStreams(msg.into()))?;
+    }
+    Ok(())
+}
 
 /// Execute an FFmpeg conversion task with real-time progress callback.
 pub async fn run_ffmpeg<F>(
@@ -45,20 +110,19 @@ where
         return Err(FfmpegError::Cancelled);
     }
 
-    let concat_file = if task.is_merge() {
-        let p = std::env::temp_dir().join(format!("mc-concat-{}.txt", task.id));
-        let mut body = String::new();
-        for input in &task.inputs {
-            let path = if input.is_absolute() {
-                input.clone()
-            } else {
-                std::env::current_dir()?.join(input)
-            };
-            let escaped = path.to_string_lossy().replace('\'', "'\\''");
-            body.push_str(&format!("file '{escaped}'\n"));
-        }
-        tokio::fs::write(&p, body).await?;
-        Some(p)
+    validate_task_args(task)?;
+
+    let concat_file: Option<tempfile::TempPath> = if task.is_merge() {
+        let body = build_concat_list_body(&task.inputs)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix("mc-concat-")
+            .suffix(".txt")
+            .tempfile()?;
+        tmp.write_all(body.as_bytes())?;
+        tmp.flush()?;
+        // Close the file handle before spawning ffmpeg (required for Windows file sharing)
+        // while keeping TempPath alive so Drop deletes it on all exit paths.
+        Some(tmp.into_temp_path())
     } else {
         None
     };
@@ -74,9 +138,6 @@ where
     let mut child = match spawn {
         Ok(child) => child,
         Err(source) => {
-            if let Some(path) = concat_file {
-                let _ = tokio::fs::remove_file(path).await;
-            }
             return Err(FfmpegError::Spawn {
                 program: ffmpeg.to_string(),
                 source,
@@ -164,9 +225,7 @@ where
     }
     let stderr_buf = stderr_task.await.unwrap_or_default();
 
-    if let Some(p) = concat_file {
-        let _ = tokio::fs::remove_file(p).await;
-    }
+    drop(concat_file);
 
     match wait_outcome {
         Err(err) => Err(err),
@@ -195,5 +254,113 @@ async fn terminate_child(
     if grace.is_err() {
         let _ = child.kill().await;
         let _ = child.wait().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_core::{AudioCodec, HwAccelKind, OutputSpec, VideoCodec};
+
+    fn sample_merge_task(inputs: Vec<PathBuf>) -> ConversionTask {
+        let mut task = ConversionTask::new(
+            inputs[0].clone(),
+            PathBuf::from("out.mp4"),
+            OutputSpec {
+                container: "mp4".into(),
+                video_codec: VideoCodec::H264,
+                audio_codec: AudioCodec::Aac,
+                crf: Some(23),
+                video_bitrate_kbps: None,
+                audio_bitrate_kbps: None,
+                sample_rate_hz: None,
+                channels: None,
+                fps: None,
+                pixel_format: None,
+                faststart: true,
+                hw_accel: HwAccelKind::Software,
+                encoder_preset: None,
+            },
+        );
+        task.inputs = inputs;
+        task
+    }
+
+    #[test]
+    fn concat_list_rejects_newlines_cr_and_nul() {
+        for bad in [
+            PathBuf::from("/tmp/a\nfile /tmp/canary.mp4"),
+            PathBuf::from("/tmp/a\rfile /tmp/canary.mp4"),
+            PathBuf::from("/tmp/a\0b.mp4"),
+        ] {
+            let err = build_concat_list_body(&[PathBuf::from("/tmp/ok.mp4"), bad]).unwrap_err();
+            assert!(matches!(err, FfmpegError::InvalidStreams(_)));
+        }
+    }
+
+    #[test]
+    fn concat_list_preserves_spaces_single_quotes_and_windows_backslashes() {
+        let body = build_concat_list_body(&[
+            PathBuf::from("/tmp/clip 1.mp4"),
+            PathBuf::from("/tmp/don't stop.mp4"),
+        ])
+        .unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "file '/tmp/clip 1.mp4'");
+        assert_eq!(lines[1], "file '/tmp/don'\\''t stop.mp4'");
+    }
+
+    #[test]
+    fn validate_task_args_rejects_bad_tokens() {
+        let mut task = sample_merge_task(vec![PathBuf::from("a.mp4")]);
+        task.output.encoder_preset = Some("-invalid".into());
+        assert!(matches!(
+            validate_task_args(&task),
+            Err(FfmpegError::InvalidStreams(_))
+        ));
+
+        task.output.encoder_preset = Some("medium".into());
+        task.output.pixel_format = Some("yuv420p;bad".into());
+        assert!(matches!(
+            validate_task_args(&task),
+            Err(FfmpegError::InvalidStreams(_))
+        ));
+
+        task.output.pixel_format = Some("yuv420p".into());
+        assert!(validate_task_args(&task).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concat_tempfile_does_not_follow_deterministic_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let canary = dir.path().join("canary.txt");
+        std::fs::write(&canary, b"ORIGINAL_CANARY_CONTENT").unwrap();
+
+        let task = sample_merge_task(vec![
+            dir.path().join("clip1.mp4"),
+            dir.path().join("clip2.mp4"),
+        ]);
+        let deterministic = std::env::temp_dir().join(format!("mc-concat-{}.txt", task.id));
+        let _ = std::fs::remove_file(&deterministic);
+        symlink(&canary, &deterministic).unwrap();
+
+        let (_tx, rx) = watch::channel(false);
+        let _ = run_ffmpeg_cancellable(
+            "nonexistent-ffmpeg-binary-for-test",
+            &task,
+            &HardwareCaps::default(),
+            true,
+            rx,
+            None,
+            |_| {},
+        )
+        .await;
+
+        let _ = std::fs::remove_file(&deterministic);
+        assert_eq!(std::fs::read(&canary).unwrap(), b"ORIGINAL_CANARY_CONTENT");
     }
 }
