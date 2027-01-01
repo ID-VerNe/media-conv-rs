@@ -300,15 +300,26 @@ mod tests {
 
     #[test]
     fn concat_list_preserves_spaces_single_quotes_and_windows_backslashes() {
-        let body = build_concat_list_body(&[
-            PathBuf::from("/tmp/clip 1.mp4"),
-            PathBuf::from("/tmp/don't stop.mp4"),
-        ])
-        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let clip_space = dir.path().join("clip 1.mp4");
+        let clip_quote = dir.path().join("don't stop.mp4");
+        assert!(clip_space.is_absolute());
+        assert!(clip_quote.is_absolute());
+
+        let body = build_concat_list_body(&[clip_space.clone(), clip_quote]).unwrap();
         let lines: Vec<&str> = body.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0], "file '/tmp/clip 1.mp4'");
-        assert_eq!(lines[1], "file '/tmp/don'\\''t stop.mp4'");
+
+        let expected_space = clip_space.to_str().unwrap().replace('\'', "'\\''");
+        let base = dir
+            .path()
+            .to_str()
+            .unwrap()
+            .trim_end_matches(std::path::MAIN_SEPARATOR)
+            .replace('\'', "'\\''");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(lines[0], format!("file '{expected_space}'"));
+        assert_eq!(lines[1], format!("file '{base}{sep}don'\\''t stop.mp4'"));
     }
 
     #[test]
