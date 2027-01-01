@@ -974,50 +974,68 @@ async fn five_tracks_mp3_copy_and_restored_mp4_match_preset_preview() {
         subtitle_indices: vec![5, 4],
     };
     let worker = WorkerBridge::spawn(s.ctx.clone());
-    for (pid, preview, button, index) in [
+    for (pid, preview, button, standalone) in [
         (
             "mp3-320k",
-            "Keep: #3 jpn · Exclude: #1, #2 eng, #5 fra, #4 eng",
+            Some("Keep: #3 jpn · Exclude: #1, #2 eng, #5 fra, #4 eng"),
             "Export a copy",
-            1,
+            true,
         ),
-        (
-            "mp4-h264-1080p",
-            "Keep: #1, #3 jpn, #2 eng, #5 fra, #4 eng · Exclude: —",
-            "Start ready (1)",
-            0,
-        ),
+        ("mp4-h264-1080p", None, "Start ready (1)", false),
     ] {
         s.app.navigate(AppView::Convert);
         s.app.queue.preset = Some((Some(id), pid.into()));
         s.frame(vec![]);
-        assert!(
-            s.frame(vec![])
-                .shapes
-                .iter()
-                .any(|shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == preview)),
-            "{preview}"
-        );
-        s.click("Apply");
+        if let Some(preview) = preview {
+            assert!(
+                s.frame(vec![]).shapes.iter().any(
+                    |shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == preview)
+                ),
+                "{preview}"
+            );
+            s.click("Apply");
+        } else {
+            assert!(s.app.queue.preset.is_none());
+            assert_eq!(s.app.tasks[0].preset_id, pid);
+        }
         s.app.open_task_in_quick_edit(id);
-        if index == 0 {
+        if !standalone {
             s.app.quick_edit.scale_w = "96".into();
             s.app.quick_edit.scale_h = "64".into();
             s.click("Apply to original task");
         }
         s.click(button);
         let cmd = s.commands.try_recv().unwrap();
-        assert!(matches!(&cmd, WorkerCommand::RunBatch{tasks,..} if tasks.len()==1));
-        worker.send(cmd);
-        while s.app.queue.run.is_some() {
-            s.app.receive(worker.next_event());
+        if standalone {
+            assert!(matches!(&cmd, WorkerCommand::RunStandalone { .. }));
+        } else {
+            assert!(matches!(&cmd, WorkerCommand::RunBatch { tasks, .. } if tasks.len() == 1));
         }
-        let item = &s.app.tasks[index];
+        worker.send(cmd);
+        if standalone {
+            while s.app.queue.standalone_active.is_some() {
+                s.app.receive(worker.next_event());
+            }
+        } else {
+            while s.app.queue.run.is_some() {
+                s.app.receive(worker.next_event());
+            }
+        }
+        let item = if standalone {
+            assert_eq!(s.app.tasks.len(), 1);
+            s.app
+                .queue
+                .standalone_last
+                .get(&AppView::QuickEdit)
+                .unwrap()
+        } else {
+            &s.app.tasks[0]
+        };
         assert_eq!(item.state, TaskState::Finished, "{:?}", item.error);
         let result = mc_ffmpeg::probe_media("ffprobe", &item.output_path)
             .await
             .unwrap();
-        if index == 1 {
+        if standalone {
             assert_eq!(s.app.tasks[0].state, TaskState::Idle);
             assert_eq!(item.edit.streams.audio_indices, [3]);
             assert!(result.video_streams.is_empty() && result.subtitle_streams.is_empty());

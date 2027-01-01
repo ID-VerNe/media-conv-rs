@@ -236,6 +236,7 @@ mod platform {
     const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
     const PIPE_WAIT: u32 = 0x0000_0000;
     const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+    const ERROR_NO_DATA: u32 = 232;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const BUFFER_SIZE: u32 = 64 * 1024;
 
@@ -299,8 +300,21 @@ mod platform {
             loop {
                 // SAFETY: `self.handle` is a valid synchronous inbound named pipe handle.
                 let connected = unsafe { ConnectNamedPipe(self.handle, std::ptr::null_mut()) };
-                let ok = connected != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                let ok = if connected != 0 {
+                    true
+                } else {
+                    let err = unsafe { GetLastError() };
+                    // `ERROR_PIPE_CONNECTED` means the client connected before `ConnectNamedPipe`.
+                    // `ERROR_NO_DATA` means the client connected, wrote into the pipe buffer, and
+                    // closed its handle before `ConnectNamedPipe`; buffered bytes are still
+                    // readable via `ReadFile` and the pipe must be disconnected afterward.
+                    err == ERROR_PIPE_CONNECTED || err == ERROR_NO_DATA
+                };
                 if !ok {
+                    // SAFETY: Reset the pipe instance so an unexpected error cannot wedge it.
+                    unsafe {
+                        DisconnectNamedPipe(self.handle);
+                    }
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
                 }
@@ -439,5 +453,43 @@ mod tests {
             repainted.load(Ordering::SeqCst),
             "forwarding should request UI repaint"
         );
+    }
+
+    #[test]
+    fn secondary_instance_forwarding_before_listener_starts_is_still_received() {
+        let endpoint = format!("media-conv-gui-test-{}", uuid::Uuid::new_v4());
+        let ctx = egui::Context::default();
+
+        let primary = acquire_or_forward_named(&endpoint, &[]);
+        let InstanceRole::Primary(server) = primary else {
+            panic!("first caller should acquire primary instance");
+        };
+
+        // Forward before `server.start` spawns the background listener thread so
+        // the client writes and closes before `ConnectNamedPipe` / `accept`.
+        let first_batch = vec![PathBuf::from("early.mp4")];
+        let early = acquire_or_forward_named(&endpoint, &first_batch);
+        assert!(
+            matches!(early, InstanceRole::Forwarded),
+            "early caller should forward to primary"
+        );
+
+        let rx = server.start(ctx);
+        let received = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("primary listener should drain payload written before serve started");
+        assert_eq!(received, first_batch);
+
+        // Verify the endpoint remains healthy for subsequent clients.
+        let second_batch = vec![PathBuf::from("later.png")];
+        let later = acquire_or_forward_named(&endpoint, &second_batch);
+        assert!(
+            matches!(later, InstanceRole::Forwarded),
+            "subsequent caller should also forward to primary"
+        );
+        let received_second = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("primary listener should receive subsequent forwarded paths");
+        assert_eq!(received_second, second_batch);
     }
 }
