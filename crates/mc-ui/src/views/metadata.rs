@@ -208,7 +208,7 @@ pub(super) fn render(
                     );
                 });
             ui.add_space(4.0);
-            ui.checkbox(&mut state.metadata.strip_metadata, tr(lang, "meta.strip_all"));
+            ui.focus_checkbox(&mut state.metadata.strip_metadata, tr(lang, "meta.strip_all"));
         });
         super::destination(ui, state, &state.metadata.output_path);
         let output_empty = output.as_os_str().is_empty();

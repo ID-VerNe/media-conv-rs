@@ -57,7 +57,7 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
                 "已换源。已清除旧目标、选轨、字幕、水印和编辑参数。",
                 "Source changed. Destination, tracks, subtitles, watermark and edits were reset.",
             ));
-            if q.undo_snapshot.is_some() && ui.button(l.text("撤销", "Undo")).clicked() {
+            if q.undo_snapshot.is_some() && ui.focus_button(l.text("撤销", "Undo")).clicked() {
                 q.undo_source_change();
             }
         });

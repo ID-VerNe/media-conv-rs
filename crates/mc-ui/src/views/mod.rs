@@ -243,9 +243,9 @@ pub fn render_bottom_status(
                         color,
                         format!("{view_label} · {badge} {:.0}%", slot.item.percent),
                     );
+                    let open_label = lang.text("前往页面", "Open view");
                     if state.view != slot.view
-                        && ui
-                            .button(lang.text("前往页面", "Open view"))
+                        && named(ui.button(open_label), format!("{open_label} {view_label}"))
                             .clicked()
                     {
                         state.navigate(slot.view);
@@ -1082,15 +1082,21 @@ pub(super) fn standalone_busy_notice(
                 ),
             ),
         );
-        if state.view != slot.view && ui.button(lang.text("前往页面", "Open view")).clicked() {
+        let open_label = lang.text("前往页面", "Open view");
+        if state.view != slot.view
+            && named(ui.button(open_label), format!("{open_label} {source}")).clicked()
+        {
             state.navigate(slot.view);
         }
-        if ui
-            .add_enabled(
+        let cancel_label = tr(lang, "action.cancel");
+        if named(
+            ui.add_enabled(
                 slot.item.state != TaskState::Cancelling,
-                egui::Button::new(tr(lang, "action.cancel")),
-            )
-            .clicked()
+                egui::Button::new(cancel_label),
+            ),
+            format!("{cancel_label} {source}"),
+        )
+        .clicked()
         {
             state.cancel_standalone(worker);
         }

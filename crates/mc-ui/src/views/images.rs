@@ -244,17 +244,17 @@ pub(super) fn render(
                     super::text_field(ui, value, 70., label);
                 }
                 if !state.images.width.trim().is_empty() && !state.images.height.trim().is_empty() {
-                    ui.radio_value(
+                    ui.focus_radio_value(
                         &mut state.images.resize_mode,
                         ImageResizeMode::Fit,
                         lang.text("等比缩放", "Fit"),
                     );
-                    ui.radio_value(
+                    ui.focus_radio_value(
                         &mut state.images.resize_mode,
                         ImageResizeMode::CropToFill,
                         lang.text("居中裁切", "Crop to fill"),
                     );
-                    ui.radio_value(
+                    ui.focus_radio_value(
                         &mut state.images.resize_mode,
                         ImageResizeMode::Stretch,
                         lang.text("拉伸填充", "Stretch"),

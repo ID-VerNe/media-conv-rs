@@ -83,7 +83,10 @@ pub(super) fn render(
                                 "Locked while the batch queue is running.",
                             ),
                         );
-                        if ui.button(lang.text("查看队列", "View queue")).clicked() {
+                        if ui
+                            .focus_button(lang.text("查看队列", "View queue"))
+                            .clicked()
+                        {
                             open_queue = true;
                         }
                     }
