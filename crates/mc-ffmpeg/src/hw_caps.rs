@@ -316,14 +316,9 @@ async fn probe_single_encoder(ffmpeg: &str, encoder: &str, timeout: Duration) ->
 /// (`subtitles`, `overlay`, `drawtext`), meaning `-hwaccel` decode should be disabled
 /// to avoid pixel-format mismatches.
 pub fn task_requires_cpu_filters(task: &ConversionTask) -> bool {
-    let has_burn_in = task
-        .edit
-        .subtitle
-        .as_ref()
-        .map(|s| s.burn_in)
-        .unwrap_or(false);
-    let has_watermark = task.edit.watermark.is_some();
-    has_burn_in || has_watermark
+    task.edit.has_subtitle_burn_in()
+        || task.edit.watermark.is_some()
+        || task.edit.text_watermark.is_some()
 }
 
 /// Choose an FFmpeg `-hwaccel` decoder flag based on preference, selected encoder,
@@ -460,6 +455,7 @@ mod tests {
         task.edit.subtitle = Some(SubtitleSpec {
             path: PathBuf::from("sub.srt"),
             burn_in: true,
+            ..Default::default()
         });
         assert_eq!(
             select_hwaccel_decode("h264_nvenc", HwAccelKind::Auto, &task, &[]),
