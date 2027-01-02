@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 /// Hardware acceleration preference matching `GraphicAccelerateCheck.AccelerateType`
-/// modernized for FFmpeg (`nvenc` / `qsv` / `amf` / software fallback).
+/// modernized for FFmpeg (`nvenc` / `qsv` / `amf` / `videotoolbox` / `vaapi` / software fallback).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HwAccelKind {
@@ -16,6 +16,9 @@ pub enum HwAccelKind {
     Nvenc,
     Qsv,
     Amf,
+    #[serde(alias = "videotoolbox")]
+    VideoToolbox,
+    Vaapi,
     Software,
 }
 

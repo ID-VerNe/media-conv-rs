@@ -125,12 +125,27 @@ impl eframe::App for MediaConvApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
         self.drain_ipc_files(ctx);
+        if let Some((title, body, notify, play_sound)) = self.state.pending_post_notification.take()
+        {
+            self.worker
+                .send(worker::WorkerCommand::RunPostQueueNotification {
+                    title,
+                    body,
+                    notify,
+                    play_sound,
+                });
+        }
         // Keep the runtime alive until cancellation has reaped child processes
         // and released temporary files. Let short, non-queue exports finish.
         let writing = self.state.queue.run.is_some()
             || self.state.queue.standalone_active.is_some()
             || self.state.images.busy
             || !self.state.exporting.is_empty();
+        if self.state.quit_requested && !writing && self.state.power_countdown.is_none() {
+            self.state.quit_requested = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if writing && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.closing {

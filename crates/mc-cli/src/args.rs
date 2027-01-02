@@ -65,8 +65,12 @@ pub fn parse_hw(raw: &str) -> Result<HwAccelKind> {
         "nvenc" => Ok(HwAccelKind::Nvenc),
         "qsv" => Ok(HwAccelKind::Qsv),
         "amf" => Ok(HwAccelKind::Amf),
+        "videotoolbox" | "video_toolbox" => Ok(HwAccelKind::VideoToolbox),
+        "vaapi" => Ok(HwAccelKind::Vaapi),
         "software" | "cpu" => Ok(HwAccelKind::Software),
-        other => bail!("invalid --hw value `{other}` (expected auto|nvenc|qsv|amf|software)"),
+        other => bail!(
+            "invalid --hw value `{other}` (expected auto|nvenc|qsv|amf|videotoolbox|vaapi|software)"
+        ),
     }
 }
 
@@ -638,6 +642,8 @@ mod tests {
         assert!(parse_category("burn").is_err());
 
         assert_eq!(parse_hw("nvenc").unwrap(), HwAccelKind::Nvenc);
+        assert_eq!(parse_hw("videotoolbox").unwrap(), HwAccelKind::VideoToolbox);
+        assert_eq!(parse_hw("vaapi").unwrap(), HwAccelKind::Vaapi);
         assert_eq!(parse_hw("cpu").unwrap(), HwAccelKind::Software);
         assert!(parse_hw("vulkan").is_err());
 

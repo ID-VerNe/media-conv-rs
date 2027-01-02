@@ -14,7 +14,11 @@ mod stats;
 
 pub use config::SchedulerConfig;
 pub use events::QueueEvent;
-pub use os::{cancel_shutdown_command_args, open_folder, reveal_in_folder, shutdown_command_args};
+pub use os::{
+    cancel_shutdown_command_args, execute_custom_command, execute_power_action, open_folder,
+    parse_custom_command, play_completion_sound, power_action_command, reveal_in_folder,
+    send_desktop_notification, shutdown_command_args,
+};
 pub use part_file::{same_path, OutputFile, OutputPlan, ProtectedPaths};
 pub use persistence::QueueError;
 pub use scheduler::BatchScheduler;
@@ -554,5 +558,116 @@ exit 0
             tasks.iter().find(|t| t.id == id_cancel).unwrap().state,
             TaskState::Cancelled
         );
+    }
+
+    #[test]
+    fn legacy_app_config_and_hw_accel_serde_roundtrip() {
+        let legacy = r#"{
+            "theme": "dark",
+            "language": "en-US",
+            "max_concurrency": 4,
+            "default_output_dir": "/tmp/out",
+            "collision_policy": "overwrite",
+            "hw_accel": "videotoolbox",
+            "post_action": "open_output_folder",
+            "tools": {}
+        }"#;
+        let cfg: mc_core::AppConfig =
+            serde_json::from_str(legacy).expect("deserialize legacy config");
+        assert_eq!(cfg.hw_accel, HwAccelKind::VideoToolbox);
+        assert_eq!(cfg.process_priority, mc_core::ProcessPriority::Normal);
+        assert_eq!(cfg.cpu_threads, None);
+        assert_eq!(cfg.custom_post_command, None);
+        assert!(!cfg.notify_on_complete);
+        assert!(!cfg.play_sound_on_complete);
+
+        let vaapi: HwAccelKind = serde_json::from_str("\"vaapi\"").unwrap();
+        assert_eq!(vaapi, HwAccelKind::Vaapi);
+    }
+
+    #[test]
+    fn parse_custom_command_and_power_action_commands() {
+        let (prog, args) =
+            parse_custom_command(r#"python3 "/tmp/my script.py" --flag 'hello world'"#).unwrap();
+        assert_eq!(prog, "python3");
+        assert_eq!(args, vec!["/tmp/my script.py", "--flag", "hello world"]);
+
+        assert!(parse_custom_command("   ").is_err());
+        assert!(parse_custom_command(r#"echo "unterminated"#).is_err());
+
+        assert!(power_action_command(mc_core::PostQueueAction::Shutdown).is_some());
+        assert!(power_action_command(mc_core::PostQueueAction::Hibernate).is_some());
+        assert!(power_action_command(mc_core::PostQueueAction::Sleep).is_some());
+        assert!(power_action_command(mc_core::PostQueueAction::Lock).is_some());
+        assert!(power_action_command(mc_core::PostQueueAction::None).is_none());
+        assert!(power_action_command(mc_core::PostQueueAction::Quit).is_none());
+        assert!(power_action_command(mc_core::PostQueueAction::CustomCommand).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mid_job_pause_and_resume_suspends_and_resumes_running_task() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ffprobe = write_exec_script(
+            dir.path(),
+            "fake-ffprobe-midpause.sh",
+            r#"echo '{"format":{"duration":"1.0"},"streams":[]}'"#,
+        );
+        let ffmpeg = write_exec_script(
+            dir.path(),
+            "fake-ffmpeg-midpause.sh",
+            r#"
+for last; do :; done
+last="${last#file:}"
+for i in 1 2 3 4 5 6 7 8; do sleep 0.03; done
+printf 'ok' > "$last"
+exit 0
+"#,
+        );
+
+        let cfg = SchedulerConfig {
+            max_concurrency: 1,
+            ffmpeg_bin: ffmpeg.to_string_lossy().into_owned(),
+            ffprobe_bin: ffprobe.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let sched = BatchScheduler::new(cfg, HardwareCaps::default());
+        let mut t = make_task("midpause");
+        t.inputs = vec![dir.path().join("in.mp4")];
+        t.output_path = dir.path().join("out.mp4");
+        let id = sched.enqueue(t).await;
+
+        let run = tokio::spawn({
+            let s = sched.clone();
+            async move { s.run_all().await }
+        });
+
+        // Wait until Running
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if sched.list_tasks().await[0].state == TaskState::Running {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("task should enter Running state");
+
+        assert!(sched.pause_task(id).await);
+        assert_eq!(sched.list_tasks().await[0].state, TaskState::Paused);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(sched.list_tasks().await[0].state, TaskState::Paused);
+
+        assert!(sched.resume_task(id).await);
+        assert_eq!(sched.list_tasks().await[0].state, TaskState::Running);
+
+        let (ok, failed, skipped) = tokio::time::timeout(Duration::from_secs(4), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((ok, failed, skipped), (1, 0, 0));
     }
 }

@@ -1240,7 +1240,7 @@ fn toolbar_edges_and_gutters_at_125_percent() {
             r
         };
         let start = bounds(&out, "Start ready (1)");
-        let pause = bounds(&out, "Pause dispatch");
+        let pause = bounds(&out, "Pause queue");
         let done = bounds(&out, "Clear Done");
         let clear = bounds(&out, "Clear All");
         for (a, b) in [(start, pause), (pause, done), (done, clear)] {
@@ -1256,7 +1256,7 @@ fn toolbar_edges_and_gutters_at_125_percent() {
         ));
         // The previous frame still had a disabled pause button and one ready job.
         let active = s.frame(vec![]);
-        let pause = bounds(&active, "Pause dispatch");
+        let pause = bounds(&active, "Pause queue");
         s.click_at(pause.left_center() + egui::vec2(0.8, 0.));
         assert!(matches!(s.commands.try_recv(), Ok(WorkerCommand::PauseAll)));
         assert!(!s.app.queue.clear_requested && s.app.tasks.len() == 2);
@@ -2258,6 +2258,161 @@ fn settings_output_dir_path_picker_has_accesskit_labelled_by() {
         !field.labelled_by().is_empty(),
         "Settings Default Output Folder text field must be associated with its caption via labelled_by"
     );
+}
+
+#[test]
+fn settings_hw_probe_renders_clean_badges_and_software_only_state() {
+    let mut s = Screen::new();
+    s.app.navigate(AppView::Settings);
+
+    // Empty caps -> localized "Software only", zero Rust debug vector formatting.
+    s.app.settings.hw_caps = Some(mc_ffmpeg::HardwareCaps::default());
+    let empty_out = s.frame(vec![]);
+    let empty_texts: Vec<String> = empty_out
+        .shapes
+        .iter()
+        .filter_map(|sh| match &sh.shape {
+            Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        empty_texts.iter().any(|t| t.contains("Software only")),
+        "expected Software only label, got: {empty_texts:?}"
+    );
+    assert!(
+        !empty_texts.iter().any(|t| t.contains("[]")),
+        "debug formatting `[]` should not appear in Settings HW panel"
+    );
+
+    // Populated caps -> clean encoder badges without `["..."]` debug syntax.
+    s.app.settings.hw_caps = Some(mc_ffmpeg::HardwareCaps {
+        h264: vec!["h264_vaapi".into()],
+        hevc: vec!["hevc_videotoolbox".into()],
+        av1: vec![],
+        vaapi_device: Some("/dev/dri/renderD128".into()),
+    });
+    let pop_out = s.frame(vec![]);
+    let pop_texts: Vec<String> = pop_out
+        .shapes
+        .iter()
+        .filter_map(|sh| match &sh.shape {
+            Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(pop_texts.iter().any(|t| t == "h264_vaapi"));
+    assert!(pop_texts.iter().any(|t| t == "hevc_videotoolbox"));
+    assert!(pop_texts.iter().any(|t| t.contains("/dev/dri/renderD128")));
+    assert!(
+        !pop_texts
+            .iter()
+            .any(|t| t.contains("[\"") || t.contains("[]")),
+        "debug vector formatting should never appear in Settings HW panel"
+    );
+}
+
+#[test]
+fn convert_task_card_displays_software_fallback_and_per_task_pause_resume() {
+    let mut s = Screen::new();
+    s.app.add_files(vec!["clip.mkv".into()]);
+    let task_id = s.app.tasks[0].id;
+    let run = Uuid::new_v4();
+    s.app.queue.run = Some(run);
+    s.app.tasks[0].state = TaskState::Running;
+    s.app.queue.invalidate_all();
+
+    // Receive RetryingSoftware event -> fallback reason is displayed on the card.
+    s.app.receive(UiEvent::Queue(
+        run,
+        QueueEvent::RetryingSoftware {
+            task_id,
+            reason: "NVENC unavailable".into(),
+        },
+    ));
+    let running_out = s.frame(vec![]);
+    assert!(running_out.shapes.iter().any(|sh| matches!(
+        &sh.shape,
+        Shape::Text(t) if t.galley.text().contains("Software fallback")
+            && t.galley.text().contains("NVENC unavailable")
+    )));
+
+    // Per-task Pause button sends WorkerCommand::PauseTask(task_id).
+    s.click("Pause");
+    assert!(matches!(
+        s.commands.try_recv(),
+        Ok(WorkerCommand::PauseTask(id)) if id == task_id
+    ));
+
+    // When task transitions to Paused, per-task Resume button sends WorkerCommand::ResumeTask.
+    s.app.receive(UiEvent::Queue(
+        run,
+        QueueEvent::StateChanged {
+            task_id,
+            state: TaskState::Paused,
+            error: None,
+        },
+    ));
+    s.click("Resume");
+    assert!(matches!(
+        s.commands.try_recv(),
+        Ok(WorkerCommand::ResumeTask(id)) if id == task_id
+    ));
+
+    // When task finishes, fallback_reason is cleared.
+    s.app.receive(UiEvent::Queue(
+        run,
+        QueueEvent::StateChanged {
+            task_id,
+            state: TaskState::Finished,
+            error: None,
+        },
+    ));
+    assert!(s.app.tasks[0].fallback_reason.is_none());
+}
+
+#[test]
+fn power_countdown_modal_opens_on_successful_batch_and_can_be_cancelled() {
+    let mut s = Screen::new();
+    s.app.settings.post_action = mc_core::PostQueueAction::Shutdown;
+    s.app.add_files(vec!["movie.mkv".into()]);
+    let task_id = s.app.tasks[0].id;
+    let run = Uuid::new_v4();
+    s.app.queue.run = Some(run);
+    s.app.tasks[0].state = TaskState::Running;
+
+    let mut finished_job = s.app.build_conversion_task(&s.app.tasks[0]).unwrap();
+    finished_job.id = task_id;
+    finished_job.state = TaskState::Finished;
+
+    s.app.receive(UiEvent::BatchEnded(run, vec![finished_job]));
+    assert!(
+        s.app.power_countdown.is_some(),
+        "successful batch with Shutdown post-action must open 60s countdown modal"
+    );
+
+    let _ = s.frame(vec![]);
+    let out = s.frame(vec![]);
+    assert!(out.shapes.iter().any(|sh| matches!(
+        &sh.shape,
+        Shape::Text(t) if t.galley.text().contains("Power Action Pending")
+    )));
+
+    // Clicking Cancel aborts the countdown without sending ExecutePowerAction.
+    s.click("Cancel");
+    assert!(s.app.power_countdown.is_none());
+    assert!(s.commands.try_recv().is_err());
+
+    // A cancelled batch must NEVER open the power countdown modal.
+    let run2 = Uuid::new_v4();
+    s.app.queue.run = Some(run2);
+    s.app.tasks[0].state = TaskState::Running;
+    let mut cancelled_job = s.app.build_conversion_task(&s.app.tasks[0]).unwrap();
+    cancelled_job.id = task_id;
+    cancelled_job.state = TaskState::Cancelled;
+    s.app
+        .receive(UiEvent::BatchEnded(run2, vec![cancelled_job]));
+    assert!(s.app.power_countdown.is_none());
 }
 
 #[test]

@@ -34,7 +34,10 @@ fn set_landmark(
 }
 
 pub(super) fn any_modal_open(state: &AppState) -> bool {
-    state.queue.clear_requested || state.queue.preset.is_some() || state.pending_confirm.is_some()
+    state.queue.clear_requested
+        || state.queue.preset.is_some()
+        || state.pending_confirm.is_some()
+        || state.power_countdown.is_some()
 }
 
 pub fn render_top_bar(
@@ -200,7 +203,7 @@ pub fn render_bottom_status(
                     let pause_label = if state.queue_paused {
                         lang.text("恢复队列", "Resume queue")
                     } else {
-                        lang.text("暂停派发", "Pause dispatch")
+                        lang.text("暂停队列", "Pause queue")
                     };
                     if named(
                         ui.add_enabled(!state.queue.clearing, egui::Button::new(pause_label)),
@@ -396,6 +399,7 @@ pub fn render_main_view(
     );
     presets::confirm(ctx, state);
     render_pending_confirm(ctx, state, worker);
+    render_power_countdown(ctx, state, worker);
     if !any_modal_open(state) {
         if let Some(prev) =
             ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new(PENDING_MODAL_RETURN_FOCUS_KEY)))
@@ -808,6 +812,61 @@ pub(super) fn accessible_modal(
 
     AccessibleModalOutcome {
         closed_by_escape_or_backdrop,
+    }
+}
+
+fn render_power_countdown(ctx: &egui::Context, state: &mut AppState, worker: &WorkerBridge) {
+    let Some(countdown) = state.power_countdown.clone() else {
+        return;
+    };
+    let remaining = countdown.remaining_secs();
+    if remaining == 0 {
+        state.power_countdown = None;
+        worker.send(crate::worker::WorkerCommand::ExecutePowerAction(
+            countdown.action,
+        ));
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    let l = state.settings.lang;
+    let action_label = match countdown.action {
+        mc_core::PostQueueAction::Shutdown => tr(l, "settings.post_shutdown"),
+        mc_core::PostQueueAction::Hibernate => tr(l, "settings.post_hibernate"),
+        mc_core::PostQueueAction::Sleep => tr(l, "settings.post_sleep"),
+        _ => "",
+    };
+    let mut cancelled = false;
+    let mut run_now = false;
+    let outcome = accessible_modal(
+        ctx,
+        "power_countdown",
+        tr(l, "modal.power_countdown_title"),
+        None,
+        Some(420.),
+        |ui, scope| {
+            ui.label(l.text(
+                &format!("将于 {remaining} 秒后执行「{action_label}」。点击取消可中止此操作。"),
+                &format!("System will {action_label} in {remaining}s. Click Cancel to abort."),
+            ));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if scope.safe_button(ui, tr(l, "action.cancel")).clicked() {
+                    cancelled = true;
+                }
+                if scope.button(ui, tr(l, "modal.power_run_now")).clicked() {
+                    run_now = true;
+                }
+            });
+            cancelled || run_now
+        },
+    );
+    if cancelled || outcome.closed_by_escape_or_backdrop {
+        state.power_countdown = None;
+    } else if run_now {
+        state.power_countdown = None;
+        worker.send(crate::worker::WorkerCommand::ExecutePowerAction(
+            countdown.action,
+        ));
     }
 }
 

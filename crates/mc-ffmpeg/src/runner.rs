@@ -2,7 +2,7 @@
 //! cooperative cancellation, optional timeout, and bounded stderr tail.
 
 use crate::args::{
-    build_ffmpeg_args_with_options, build_loudnorm_pass1_args, merge_uses_concat_filter,
+    build_ffmpeg_args_with_exec_options, build_loudnorm_pass1_args, merge_uses_concat_filter,
 };
 use crate::error::{FfmpegError, StderrTail, STDERR_TAIL_LINES};
 use crate::filters::{derive_audio_fx_options, parse_loudnorm_json, AudioFxOptions};
@@ -10,7 +10,7 @@ use crate::hw_caps::HardwareCaps;
 use crate::progress::ProgressParser;
 use crate::subtitles::shift_subtitle_file;
 use mc_core::os::{ffmpeg_local_path, is_safe_ffmpeg_token};
-use mc_core::{ConversionTask, MediaInfo, ProgressUpdate};
+use mc_core::{ConversionTask, MediaInfo, ProcessPriority, ProgressUpdate};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -19,6 +19,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 use uuid::Uuid;
+
+/// Runtime execution controls for FFmpeg child processes (OS priority, CPU thread
+/// limit, and cooperative OS-level suspend/resume channel).
+#[derive(Debug, Clone, Default)]
+pub struct FfmpegRunOptions {
+    pub process_priority: ProcessPriority,
+    pub cpu_threads: Option<u16>,
+    pub pause: Option<watch::Receiver<bool>>,
+}
 
 /// Resolve a merge input path and reject control characters (`\n`, `\r`, `\0`)
 /// or non-UTF-8 sequences that could break out of FFmpeg's concat `file '...'` line.
@@ -128,8 +137,12 @@ pub(crate) fn validate_task_args(task: &ConversionTask) -> Result<(), FfmpegErro
 }
 
 /// Shared FFmpeg process runner with piped stdin, stdout progress parsing,
-/// bounded stderr tailing, cooperative cancellation, graceful `q\n` shutdown
-/// with reaping, and deadline-based timeout enforcement.
+/// bounded stderr tailing, cooperative cancellation, OS-level suspend/resume
+/// (freezing the timeout clock while paused), process priority throttling,
+/// graceful `q\n` shutdown with reaping, and timeout enforcement.
+///
+/// Returns the remaining timeout budget (if a timeout was configured) so
+/// multi-pass callers can carry the unpaused remainder into Pass 2.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_ffmpeg_args_cancellable<F>(
     ffmpeg: &str,
@@ -137,10 +150,11 @@ pub(crate) async fn run_ffmpeg_args_cancellable<F>(
     duration_secs: Option<f64>,
     args: &[String],
     cancel: watch::Receiver<bool>,
-    deadline: Option<tokio::time::Instant>,
+    remaining_timeout: Option<Duration>,
     timeout_budget: Option<Duration>,
+    options: FfmpegRunOptions,
     on_progress: F,
-) -> Result<(), FfmpegError>
+) -> Result<Option<Duration>, FfmpegError>
 where
     F: FnMut(ProgressUpdate) + Send,
 {
@@ -150,12 +164,13 @@ where
         duration_secs,
         args,
         cancel,
-        deadline,
+        remaining_timeout,
         timeout_budget,
+        options,
         on_progress,
     )
     .await
-    .map(|_| ())
+    .map(|(_, rem)| rem)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -165,30 +180,71 @@ pub(crate) async fn run_ffmpeg_args_cancellable_capture_stderr<F>(
     duration_secs: Option<f64>,
     args: &[String],
     mut cancel: watch::Receiver<bool>,
-    deadline: Option<tokio::time::Instant>,
+    mut remaining_timeout: Option<Duration>,
     timeout_budget: Option<Duration>,
+    mut options: FfmpegRunOptions,
     mut on_progress: F,
-) -> Result<String, FfmpegError>
+) -> Result<(String, Option<Duration>), FfmpegError>
 where
     F: FnMut(ProgressUpdate) + Send,
 {
     if *cancel.borrow() {
         return Err(FfmpegError::Cancelled);
     }
-    if let Some(d) = deadline {
-        if tokio::time::Instant::now() >= d {
+
+    // If the task is already paused before spawning FFmpeg, wait until resumed or cancelled.
+    if let Some(ref mut pause_rx) = options.pause {
+        while *pause_rx.borrow() {
+            tokio::select! {
+                _ = cancel.changed() => {
+                    if *cancel.borrow() {
+                        return Err(FfmpegError::Cancelled);
+                    }
+                }
+                res = pause_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(rem) = remaining_timeout {
+        if rem.is_zero() {
             return Err(FfmpegError::Timeout(timeout_budget.unwrap_or_default()));
         }
     }
 
-    let spawn = Command::new(ffmpeg)
-        .kill_on_drop(true)
+    let mut cmd = Command::new(ffmpeg);
+    cmd.kill_on_drop(true)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match spawn {
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        let nice = options.process_priority.unix_nice();
+        if nice != 0 {
+            // SAFETY: `apply_current_process_nice` only calls `setpriority(PRIO_PROCESS, 0, nice)`.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let _ = mc_core::os::apply_current_process_nice(nice);
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if options.process_priority != ProcessPriority::Normal {
+            cmd.creation_flags(options.process_priority.windows_priority_class());
+        }
+    }
+
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(source) => {
             return Err(FfmpegError::Spawn {
@@ -228,6 +284,11 @@ where
         tail.into_string()
     });
 
+    let mut active_deadline = remaining_timeout
+        .take()
+        .map(|d| tokio::time::Instant::now() + d);
+    let mut is_paused = false;
+
     let wait_outcome = async {
         let mut prog_open = true;
         loop {
@@ -239,20 +300,63 @@ where
                     }
                 }
                 res = child.wait() => {
+                    if let Some(d) = active_deadline.take() {
+                        remaining_timeout = Some(d.saturating_duration_since(tokio::time::Instant::now()));
+                    }
                     return Ok(res);
+                }
+                pause_res = async {
+                    match options.pause.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if pause_res.is_ok() {
+                        let want_paused = options.pause.as_ref().is_some_and(|rx| *rx.borrow());
+                        if want_paused && !is_paused {
+                            if let Some(pid) = child.id() {
+                                if mc_core::os::suspend_process(pid).is_ok() {
+                                    is_paused = true;
+                                    if let Some(d) = active_deadline.take() {
+                                        remaining_timeout = Some(
+                                            d.saturating_duration_since(tokio::time::Instant::now()),
+                                        );
+                                    }
+                                }
+                            }
+                        } else if !want_paused && is_paused {
+                            if let Some(pid) = child.id() {
+                                let _ = mc_core::os::resume_process(pid);
+                            }
+                            is_paused = false;
+                            if let Some(rem) = remaining_timeout.take() {
+                                active_deadline = Some(tokio::time::Instant::now() + rem);
+                            }
+                        }
+                    }
                 }
                 _ = cancel.changed() => {
                     if *cancel.borrow() {
+                        if is_paused {
+                            if let Some(pid) = child.id() {
+                                let _ = mc_core::os::resume_process(pid);
+                            }
+                        }
                         terminate_child(&mut child, &mut stdin).await;
                         return Err(FfmpegError::Cancelled);
                     }
                 }
                 _ = async {
-                    match deadline {
+                    match active_deadline {
                         Some(d) => tokio::time::sleep_until(d).await,
                         None => std::future::pending::<()>().await,
                     }
                 } => {
+                    if is_paused {
+                        if let Some(pid) = child.id() {
+                            let _ = mc_core::os::resume_process(pid);
+                        }
+                    }
                     terminate_child(&mut child, &mut stdin).await;
                     return Err(FfmpegError::Timeout(timeout_budget.unwrap_or_default()));
                 }
@@ -277,7 +381,7 @@ where
                     stderr: stderr_buf,
                 });
             }
-            Ok(stderr_buf)
+            Ok((stderr_buf, remaining_timeout))
         }
     }
 }
@@ -296,43 +400,45 @@ pub(crate) async fn resolve_audio_fx_with_loudnorm_pass1<F>(
     media_info: Option<&MediaInfo>,
     duration: Option<f64>,
     cancel: watch::Receiver<bool>,
-    deadline: Option<tokio::time::Instant>,
+    remaining_timeout: Option<Duration>,
     timeout_budget: Option<Duration>,
+    options: FfmpegRunOptions,
     on_progress: F,
-) -> Result<(Option<AudioFxOptions>, bool), FfmpegError>
+) -> Result<(Option<AudioFxOptions>, bool, Option<Duration>), FfmpegError>
 where
     F: FnMut(ProgressUpdate) + Send,
 {
     let (Some(mut fx), warning) = derive_audio_fx_options(task, duration, None)? else {
-        return Ok((None, false));
+        return Ok((None, false, remaining_timeout));
     };
     if let Some(msg) = warning {
         eprintln!("warning: {msg}");
     }
     if !fx.loudnorm {
-        return Ok((Some(fx), false));
+        return Ok((Some(fx), false, remaining_timeout));
     }
     if media_info.is_some_and(|info| info.audio_streams.is_empty()) {
-        return Ok((Some(fx), false));
+        return Ok((Some(fx), false, remaining_timeout));
     }
     if let Some(dur) = duration {
         if dur < 3.0 {
             eprintln!(
                 "note: effective duration ({dur:.2}s) is shorter than 3s; falling back to single-pass dynamic loudnorm"
             );
-            return Ok((Some(fx), false));
+            return Ok((Some(fx), false, remaining_timeout));
         }
     }
 
     let pass1_args = build_loudnorm_pass1_args(task, concat_list_path, &fx);
-    let stderr = run_ffmpeg_args_cancellable_capture_stderr(
+    let (stderr, remaining_after_pass1) = run_ffmpeg_args_cancellable_capture_stderr(
         ffmpeg,
         task.id,
         duration,
         &pass1_args,
         cancel,
-        deadline,
+        remaining_timeout,
         timeout_budget,
+        options,
         on_progress,
     )
     .await?;
@@ -344,7 +450,7 @@ where
             "warning: loudnorm pass-1 did not yield finite EBU R128 measurements; falling back to single-pass dynamic loudnorm"
         );
     }
-    Ok((Some(fx), true))
+    Ok((Some(fx), true, remaining_after_pass1))
 }
 
 /// Execute an FFmpeg conversion task with real-time progress callback.
@@ -426,6 +532,38 @@ pub async fn run_ffmpeg_cancellable_with_info<F>(
     media_info: Option<&MediaInfo>,
     cancel: watch::Receiver<bool>,
     timeout: Option<Duration>,
+    on_progress: F,
+) -> Result<(), FfmpegError>
+where
+    F: FnMut(ProgressUpdate) + Send,
+{
+    run_ffmpeg_cancellable_with_options(
+        ffmpeg,
+        task,
+        caps,
+        force_software,
+        media_info,
+        cancel,
+        timeout,
+        FfmpegRunOptions::default(),
+        on_progress,
+    )
+    .await
+}
+
+/// Execute an FFmpeg conversion task with optional probed `MediaInfo`,
+/// cooperative cancellation, optional timeout, process priority, CPU thread
+/// limit, and OS-level pause/resume support.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ffmpeg_cancellable_with_options<F>(
+    ffmpeg: &str,
+    task: &ConversionTask,
+    caps: &HardwareCaps,
+    force_software: bool,
+    media_info: Option<&MediaInfo>,
+    cancel: watch::Receiver<bool>,
+    timeout: Option<Duration>,
+    options: FfmpegRunOptions,
     mut on_progress: F,
 ) -> Result<(), FfmpegError>
 where
@@ -463,17 +601,17 @@ where
     };
 
     let duration = effective_duration_secs(&effective_task);
-    let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
 
-    let (audio_fx, ran_pass1) = resolve_audio_fx_with_loudnorm_pass1(
+    let (audio_fx, ran_pass1, remaining_timeout) = resolve_audio_fx_with_loudnorm_pass1(
         ffmpeg,
         &effective_task,
         concat_file.as_deref(),
         media_info,
         duration,
         cancel.clone(),
-        deadline,
         timeout,
+        timeout,
+        options.clone(),
         |mut p| {
             p.percent = (p.percent * 0.20).clamp(0.0, 20.0);
             on_progress(p);
@@ -481,13 +619,14 @@ where
     )
     .await?;
 
-    let args = build_ffmpeg_args_with_options(
+    let args = build_ffmpeg_args_with_exec_options(
         &effective_task,
         caps,
         force_software,
         concat_file.as_deref(),
         media_info,
         audio_fx.as_ref(),
+        options.cpu_threads,
     );
 
     let res = run_ffmpeg_args_cancellable(
@@ -496,8 +635,9 @@ where
         duration,
         &args,
         cancel,
-        deadline,
+        remaining_timeout,
         timeout,
+        options,
         |mut p| {
             if ran_pass1 {
                 p.percent = (20.0 + p.percent * 0.80).clamp(20.0, 100.0);
@@ -505,7 +645,8 @@ where
             on_progress(p);
         },
     )
-    .await;
+    .await
+    .map(|_| ());
 
     drop(shifted_sub_file);
     drop(concat_file);
@@ -647,6 +788,88 @@ mod tests {
 
         let _ = std::fs::remove_file(&deterministic);
         assert_eq!(std::fs::read(&canary).unwrap(), b"ORIGINAL_CANARY_CONTENT");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pause_freezes_timeout_and_resumes_cleanly_or_cancels() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("fake-ffmpeg-pause.sh");
+        // Sleeps ~200ms in 20ms chunks so SIGSTOP pauses it cleanly.
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.02; done\nexit 0\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        let task = sample_merge_task(vec![dir.path().join("in.mp4")]);
+
+        // 1. Pause for 350ms with a 500ms timeout -> should NOT time out while paused and should finish after resume.
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (pause_tx, pause_rx) = watch::channel(false);
+        let pause_ctrl = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = pause_tx.send(true);
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let _ = pause_tx.send(false);
+        });
+        let res = run_ffmpeg_cancellable_with_options(
+            stub.to_str().unwrap(),
+            &task,
+            &HardwareCaps::default(),
+            true,
+            None,
+            cancel_rx,
+            Some(Duration::from_millis(500)),
+            FfmpegRunOptions {
+                process_priority: ProcessPriority::BelowNormal,
+                cpu_threads: Some(2),
+                pause: Some(pause_rx),
+            },
+            |_| {},
+        )
+        .await;
+        pause_ctrl.await.unwrap();
+        assert!(res.is_ok(), "expected resumed job to succeed, got {res:?}");
+
+        // 2. Cancel while suspended should resume + terminate cleanly without hanging.
+        let hang_stub = dir.path().join("fake-ffmpeg-hang-pause.sh");
+        std::fs::write(&hang_stub, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&hang_stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hang_stub, perms).unwrap();
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (pause_tx, pause_rx) = watch::channel(false);
+        let ctrl = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = pause_tx.send(true);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let res = run_ffmpeg_cancellable_with_options(
+            hang_stub.to_str().unwrap(),
+            &task,
+            &HardwareCaps::default(),
+            true,
+            None,
+            cancel_rx,
+            Some(Duration::from_secs(5)),
+            FfmpegRunOptions {
+                process_priority: ProcessPriority::Normal,
+                cpu_threads: None,
+                pause: Some(pause_rx),
+            },
+            |_| {},
+        )
+        .await;
+        ctrl.await.unwrap();
+        assert!(matches!(res, Err(FfmpegError::Cancelled)));
     }
 
     #[cfg(unix)]

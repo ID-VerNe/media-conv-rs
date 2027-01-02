@@ -1,12 +1,12 @@
 //! True two-pass target-size compression and output size estimation.
 
-use crate::args::build_ffmpeg_args_with_options;
+use crate::args::build_ffmpeg_args_with_exec_options;
 use crate::error::FfmpegError;
 use crate::filters::{derive_audio_fx_options, AudioFxOptions};
 use crate::hw_caps::HardwareCaps;
 use crate::runner::{
     create_concat_list_file, effective_duration_secs, resolve_audio_fx_with_loudnorm_pass1,
-    run_ffmpeg_args_cancellable, validate_task_args,
+    run_ffmpeg_args_cancellable, validate_task_args, FfmpegRunOptions,
 };
 use mc_core::{ConversionTask, MediaInfo, ProgressUpdate, VideoCodec};
 use std::path::{Path, PathBuf};
@@ -88,6 +88,7 @@ pub fn build_two_pass_args(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -101,6 +102,7 @@ pub(crate) fn build_two_pass_args_with_options(
     concat_list_path: Option<&Path>,
     media_info: Option<&MediaInfo>,
     audio_fx: Option<&AudioFxOptions>,
+    cpu_threads: Option<u16>,
 ) -> Vec<String> {
     let mut pass_task = task.clone();
     pass_task.output.video_bitrate_kbps = Some(target_bitrate_kbps.max(100));
@@ -114,13 +116,14 @@ pub(crate) fn build_two_pass_args_with_options(
     }
 
     let pass_audio_fx = if pass == 1 { None } else { audio_fx };
-    let mut args = build_ffmpeg_args_with_options(
+    let mut args = build_ffmpeg_args_with_exec_options(
         &pass_task,
         caps,
         true,
         concat_list_path,
         media_info,
         pass_audio_fx,
+        cpu_threads,
     );
     // Remove trailing output path so we can append pass flags + sink/output.
     let final_output = args.pop().unwrap_or_default();
@@ -199,6 +202,30 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
     target_bitrate_kbps: u32,
     cancel: watch::Receiver<bool>,
     timeout: Option<Duration>,
+    on_progress: F,
+) -> Result<(), FfmpegError> {
+    run_two_pass_cancellable_with_options(
+        ffmpeg,
+        task,
+        caps,
+        target_bitrate_kbps,
+        cancel,
+        timeout,
+        FfmpegRunOptions::default(),
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_two_pass_cancellable_with_options<F: FnMut(ProgressUpdate) + Send>(
+    ffmpeg: &str,
+    task: &ConversionTask,
+    caps: &HardwareCaps,
+    target_bitrate_kbps: u32,
+    cancel: watch::Receiver<bool>,
+    timeout: Option<Duration>,
+    options: FfmpegRunOptions,
     mut on_progress: F,
 ) -> Result<(), FfmpegError> {
     if *cancel.borrow() {
@@ -227,7 +254,6 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
     let duration = effective_duration_secs(task);
     // Validate audio_fx (including fade_in + fade_out vs effective duration) before pass 1.
     let _ = derive_audio_fx_options(task, duration, None)?;
-    let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
 
     let pass1_args = build_two_pass_args_with_options(
         task,
@@ -238,15 +264,17 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
         concat_file.as_deref(),
         None,
         None,
+        options.cpu_threads,
     );
-    run_ffmpeg_args_cancellable(
+    let remaining_after_p1 = run_ffmpeg_args_cancellable(
         ffmpeg,
         task.id,
         duration,
         &pass1_args,
         cancel.clone(),
-        deadline,
         timeout,
+        timeout,
+        options.clone(),
         |mut p| {
             p.percent = (p.percent * 0.45).clamp(0.0, 45.0);
             on_progress(p);
@@ -254,15 +282,16 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
     )
     .await?;
 
-    let (audio_fx, ran_loudnorm_pass1) = resolve_audio_fx_with_loudnorm_pass1(
+    let (audio_fx, ran_loudnorm_pass1, remaining_after_ln) = resolve_audio_fx_with_loudnorm_pass1(
         ffmpeg,
         task,
         concat_file.as_deref(),
         None,
         duration,
         cancel.clone(),
-        deadline,
+        remaining_after_p1,
         timeout,
+        options.clone(),
         |mut p| {
             p.percent = (45.0 + p.percent * 0.10).clamp(45.0, 55.0);
             on_progress(p);
@@ -279,6 +308,7 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
         concat_file.as_deref(),
         None,
         audio_fx.as_ref(),
+        options.cpu_threads,
     );
     run_ffmpeg_args_cancellable(
         ffmpeg,
@@ -286,8 +316,9 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
         duration,
         &pass2_args,
         cancel,
-        deadline,
+        remaining_after_ln,
         timeout,
+        options,
         |mut p| {
             if ran_loudnorm_pass1 {
                 p.percent = (55.0 + p.percent * 0.45).clamp(55.0, 100.0);
@@ -548,6 +579,7 @@ exit 1
             Some(concat_list),
             None,
             None,
+            None,
         );
         let p2 = build_two_pass_args_with_options(
             &task,
@@ -556,6 +588,7 @@ exit 1
             2,
             Path::new("/tmp/log"),
             Some(concat_list),
+            None,
             None,
             None,
         );

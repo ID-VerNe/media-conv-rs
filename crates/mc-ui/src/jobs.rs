@@ -1,7 +1,9 @@
 //! UI ownership of queue runs and request-scoped results.
-use crate::state::{AppState, PendingConfirm, StandaloneJob, StreamProbe, UiTaskItem};
+use crate::state::{
+    AppState, PendingConfirm, PowerCountdownState, StandaloneJob, StreamProbe, UiTaskItem,
+};
 use crate::worker::{Export, UiEvent, WorkerBridge, WorkerCommand};
-use mc_core::{CollisionPolicy, ConversionTask, TaskState};
+use mc_core::{CollisionPolicy, ConversionTask, PostQueueAction, TaskState};
 use mc_queue::{QueueEvent, SchedulerConfig};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -143,20 +145,33 @@ impl AppState {
             saved_tracks: None,
             crop_to_fill: task.crop_to_fill,
             verifying: false,
+            fallback_reason: None,
         };
         self.queue.standalone_last.insert(view, item.clone());
         self.queue.standalone_active = Some(StandaloneJob { run, view, item });
         worker.send(WorkerCommand::RunStandalone {
             run,
             task: Box::new(task),
-            config: SchedulerConfig {
-                max_concurrency: 1,
-                collision_policy: self.settings.collision_policy,
-                post_action: self.settings.post_action,
-                ..Default::default()
-            },
+            config: self.build_scheduler_config(1),
             caps: self.settings.hw_caps.clone().unwrap_or_default(),
         });
+    }
+    fn build_scheduler_config(&self, max_concurrency: usize) -> SchedulerConfig {
+        let custom_post_command = {
+            let trimmed = self.settings.custom_post_command.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        SchedulerConfig {
+            max_concurrency,
+            collision_policy: self.settings.collision_policy,
+            post_action: self.settings.post_action,
+            process_priority: self.settings.process_priority,
+            cpu_threads: (self.settings.cpu_threads > 0).then_some(self.settings.cpu_threads),
+            custom_post_command,
+            notify_on_complete: self.settings.notify_on_complete,
+            play_sound_on_complete: self.settings.play_sound_on_complete,
+            ..Default::default()
+        }
     }
     pub fn cancel_standalone(&mut self, worker: &WorkerBridge) {
         if let Some(slot) = &mut self.queue.standalone_active {
@@ -190,19 +205,33 @@ impl AppState {
             t.speed = None;
             t.eta_secs = None;
             t.verifying = false;
+            t.fallback_reason = None;
         }
         self.queue.invalidate_all();
         worker.send(WorkerCommand::RunBatch {
             run,
             tasks,
-            config: SchedulerConfig {
-                max_concurrency: self.settings.max_concurrency,
-                collision_policy: self.settings.collision_policy,
-                post_action: self.settings.post_action,
-                ..Default::default()
-            },
+            config: self.build_scheduler_config(self.settings.max_concurrency),
             caps: self.settings.hw_caps.clone().unwrap_or_default(),
         });
+    }
+    pub fn pause_task(&mut self, worker: &WorkerBridge, id: Uuid) {
+        if self
+            .tasks
+            .iter()
+            .any(|t| t.id == id && matches!(t.state, TaskState::Running | TaskState::Waiting))
+        {
+            worker.send(WorkerCommand::PauseTask(id));
+        }
+    }
+    pub fn resume_task(&mut self, worker: &WorkerBridge, id: Uuid) {
+        if self
+            .tasks
+            .iter()
+            .any(|t| t.id == id && t.state == TaskState::Paused)
+        {
+            worker.send(WorkerCommand::ResumeTask(id));
+        }
     }
     pub fn cancel(&mut self, worker: &WorkerBridge, id: Uuid, remove: bool) {
         if let Some(t) = self.tasks.iter_mut().find(|t| {
@@ -233,6 +262,7 @@ impl AppState {
             t.verifying = false;
             if state == TaskState::Finished {
                 t.percent = 100.;
+                t.fallback_reason = None;
             }
             if state.is_terminal() {
                 t.speed = None;
@@ -284,7 +314,7 @@ impl AppState {
                         self.queue.invalidate_all();
                     }
                 }
-                QueueEvent::RetryingSoftware { task_id, .. } => {
+                QueueEvent::RetryingSoftware { task_id, reason } => {
                     if let Some(t) = self
                         .tasks
                         .iter_mut()
@@ -294,6 +324,8 @@ impl AppState {
                         t.percent = 0.;
                         t.speed = None;
                         t.eta_secs = None;
+                        t.fallback_reason = Some(reason);
+                        self.queue.invalidate_all();
                     }
                 }
                 QueueEvent::BatchCompleted { .. } => {}
@@ -328,6 +360,38 @@ impl AppState {
                     self.remove_matching(|_| true);
                     self.queue.clearing = false;
                     self.queue.summary = None;
+                } else {
+                    if self.settings.notify_on_complete || self.settings.play_sound_on_complete {
+                        let title = l
+                            .text("批量转换已完成", "Batch Conversion Complete")
+                            .to_string();
+                        let body = l
+                            .text(
+                                &format!(
+                                    "完成 {} · 失败 {} · 跳过 {} · 取消 {}",
+                                    totals[0], totals[1], totals[2], totals[3]
+                                ),
+                                &format!(
+                                    "{} finished · {} failed · {} skipped · {} cancelled",
+                                    totals[0], totals[1], totals[2], totals[3]
+                                ),
+                            )
+                            .to_string();
+                        self.pending_post_notification = Some((
+                            title,
+                            body,
+                            self.settings.notify_on_complete,
+                            self.settings.play_sound_on_complete,
+                        ));
+                    }
+                    if totals[0] > 0 && totals[3] == 0 {
+                        if self.settings.post_action.requires_countdown() {
+                            self.power_countdown =
+                                Some(PowerCountdownState::new(self.settings.post_action, 60));
+                        } else if self.settings.post_action == PostQueueAction::Quit {
+                            self.quit_requested = true;
+                        }
+                    }
                 }
                 self.queue.invalidate_all();
             }
@@ -380,13 +444,14 @@ impl AppState {
                         {
                             t.verifying = true;
                         }
-                        QueueEvent::RetryingSoftware { task_id, .. }
+                        QueueEvent::RetryingSoftware { task_id, reason }
                             if t.id == task_id && t.state == TaskState::Running =>
                         {
                             t.verifying = false;
                             t.percent = 0.;
                             t.speed = None;
                             t.eta_secs = None;
+                            t.fallback_reason = Some(reason);
                         }
                         _ => {}
                     }

@@ -5,9 +5,9 @@ use crate::theme::ThemeMode;
 use crate::worker::{Export, Published};
 use mc_core::{
     AudioCodec, AudioEffectSpec, CollisionPolicy, ConversionTask, CropSpec, EditSpec, HwAccelKind,
-    MediaInfo, OutputSpec, PostQueueAction, RotateMode, ScaleSpec, StreamSelection, SubtitleSpec,
-    SubtitleStyleSpec, TaskSource, TaskState, TextWatermarkSpec, TrimSpec, VideoCodec,
-    WatermarkSpec,
+    MediaInfo, OutputSpec, PostQueueAction, ProcessPriority, RotateMode, ScaleSpec,
+    StreamSelection, SubtitleSpec, SubtitleStyleSpec, TaskSource, TaskState, TextWatermarkSpec,
+    TrimSpec, VideoCodec, WatermarkSpec,
 };
 use mc_ffmpeg::HardwareCaps;
 use mc_media_tools::{
@@ -151,6 +151,7 @@ pub struct UiTaskItem {
     pub saved_tracks: Option<SavedTracks>,
     pub crop_to_fill: bool,
     pub verifying: bool,
+    pub fallback_reason: Option<String>,
 }
 
 impl UiTaskItem {
@@ -1741,6 +1742,11 @@ pub struct SettingsState {
     pub hw_accel: HwAccelKind,
     pub collision_policy: CollisionPolicy,
     pub post_action: PostQueueAction,
+    pub process_priority: ProcessPriority,
+    pub cpu_threads: u16,
+    pub custom_post_command: String,
+    pub notify_on_complete: bool,
+    pub play_sound_on_complete: bool,
     pub output_dir: String,
     pub hw_caps: Option<HardwareCaps>,
     pub tools_status: Vec<ToolProbeEntry>,
@@ -1798,6 +1804,14 @@ impl SettingsState {
             collision_policy: self.collision_policy,
             hw_accel: self.hw_accel,
             post_action: self.post_action,
+            process_priority: self.process_priority,
+            cpu_threads: (self.cpu_threads > 0).then_some(self.cpu_threads),
+            custom_post_command: {
+                let trimmed = self.custom_post_command.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            },
+            notify_on_complete: self.notify_on_complete,
+            play_sound_on_complete: self.play_sound_on_complete,
             // The desktop form does not edit custom executable paths.
             tools: self.saved.tools.clone(),
         }
@@ -1820,6 +1834,11 @@ impl Default for SettingsState {
             hw_accel: HwAccelKind::Auto,
             collision_policy: CollisionPolicy::AutoRename,
             post_action: PostQueueAction::None,
+            process_priority: ProcessPriority::Normal,
+            cpu_threads: 0,
+            custom_post_command: String::new(),
+            notify_on_complete: false,
+            play_sound_on_complete: false,
             output_dir: default_dir,
             hw_caps: None,
             tools_status: Vec::new(),
@@ -1960,6 +1979,28 @@ pub enum PendingConfirm {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct PowerCountdownState {
+    pub action: PostQueueAction,
+    pub started_at: Instant,
+    pub duration_secs: u64,
+}
+
+impl PowerCountdownState {
+    pub fn new(action: PostQueueAction, duration_secs: u64) -> Self {
+        Self {
+            action,
+            started_at: Instant::now(),
+            duration_secs,
+        }
+    }
+
+    pub fn remaining_secs(&self) -> u64 {
+        self.duration_secs
+            .saturating_sub(self.started_at.elapsed().as_secs())
+    }
+}
+
 pub struct AppState {
     pub queue: QueueUi,
     pub exporting: HashMap<AppView, Uuid>,
@@ -1967,6 +2008,9 @@ pub struct AppState {
     pub view: AppView,
     pub pending_focus: Option<PendingFocus>,
     pub pending_confirm: Option<PendingConfirm>,
+    pub power_countdown: Option<PowerCountdownState>,
+    pub quit_requested: bool,
+    pub pending_post_notification: Option<(String, String, bool, bool)>,
     pub catalog: PresetCatalog,
     pub selected_preset_id: String,
     pub preset_filter: Option<PresetCategory>,
@@ -1995,6 +2039,9 @@ impl Default for AppState {
             view: AppView::Convert,
             pending_focus: None,
             pending_confirm: None,
+            power_countdown: None,
+            quit_requested: false,
+            pending_post_notification: None,
             queue: QueueUi::default(),
             exporting: Default::default(),
             exported: Default::default(),
@@ -2084,6 +2131,7 @@ impl AppState {
                 saved_tracks: None,
                 crop_to_fill: false,
                 verifying: false,
+                fallback_reason: None,
             });
         }
         self.queue.invalidate_all();
@@ -2419,6 +2467,11 @@ impl AppState {
         self.settings.hw_accel = cfg.hw_accel;
         self.settings.collision_policy = cfg.collision_policy;
         self.settings.post_action = cfg.post_action;
+        self.settings.process_priority = cfg.process_priority;
+        self.settings.cpu_threads = cfg.cpu_threads.unwrap_or(0).min(64);
+        self.settings.custom_post_command = cfg.custom_post_command.unwrap_or_default();
+        self.settings.notify_on_complete = cfg.notify_on_complete;
+        self.settings.play_sound_on_complete = cfg.play_sound_on_complete;
         if !cfg.default_output_dir.as_os_str().is_empty() {
             self.settings.output_dir = cfg.default_output_dir.to_string_lossy().into_owned();
         }

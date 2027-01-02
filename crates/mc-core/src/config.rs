@@ -15,13 +15,60 @@ pub enum CollisionPolicy {
     Skip,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessPriority {
+    High,
+    AboveNormal,
+    #[default]
+    Normal,
+    BelowNormal,
+    Low,
+}
+
+impl ProcessPriority {
+    /// Unix `nice` value passed to `setpriority(PRIO_PROCESS, 0, nice)`.
+    pub fn unix_nice(self) -> i32 {
+        match self {
+            Self::High => -5,
+            Self::AboveNormal => -2,
+            Self::Normal => 0,
+            Self::BelowNormal => 10,
+            Self::Low => 19,
+        }
+    }
+
+    /// Windows `CreateProcess` priority class flag.
+    pub fn windows_priority_class(self) -> u32 {
+        match self {
+            Self::High => 0x0000_0080,        // HIGH_PRIORITY_CLASS
+            Self::AboveNormal => 0x0000_8000, // ABOVE_NORMAL_PRIORITY_CLASS
+            Self::Normal => 0x0000_0020,      // NORMAL_PRIORITY_CLASS
+            Self::BelowNormal => 0x0000_4000, // BELOW_NORMAL_PRIORITY_CLASS
+            Self::Low => 0x0000_0040,         // IDLE_PRIORITY_CLASS
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostQueueAction {
     #[default]
     None,
     OpenOutputFolder,
+    Sleep,
+    Hibernate,
+    Lock,
+    Quit,
     Shutdown,
+    CustomCommand,
+}
+
+impl PostQueueAction {
+    /// Whether this action must display a cancellable countdown before executing.
+    pub fn requires_countdown(self) -> bool {
+        matches!(self, Self::Shutdown | Self::Hibernate | Self::Sleep)
+    }
 }
 
 /// Resolve output path collisions according to policy (`file.mp4` -> `file (1).mp4`).
@@ -161,6 +208,16 @@ pub struct AppConfig {
     #[serde(default)]
     pub post_action: PostQueueAction,
     #[serde(default)]
+    pub process_priority: ProcessPriority,
+    #[serde(default)]
+    pub cpu_threads: Option<u16>,
+    #[serde(default)]
+    pub custom_post_command: Option<String>,
+    #[serde(default)]
+    pub notify_on_complete: bool,
+    #[serde(default)]
+    pub play_sound_on_complete: bool,
+    #[serde(default)]
     pub tools: ToolPaths,
 }
 
@@ -174,6 +231,11 @@ impl Default for AppConfig {
             collision_policy: CollisionPolicy::default(),
             hw_accel: HwAccelKind::default(),
             post_action: PostQueueAction::default(),
+            process_priority: ProcessPriority::default(),
+            cpu_threads: None,
+            custom_post_command: None,
+            notify_on_complete: false,
+            play_sound_on_complete: false,
             tools: ToolPaths::default(),
         }
     }
@@ -224,7 +286,30 @@ mod tests {
         assert_eq!(cfg.collision_policy, CollisionPolicy::AutoRename);
         assert_eq!(cfg.hw_accel, HwAccelKind::Auto);
         assert_eq!(cfg.post_action, PostQueueAction::None);
+        assert_eq!(cfg.process_priority, ProcessPriority::Normal);
+        assert_eq!(cfg.cpu_threads, None);
+        assert_eq!(cfg.custom_post_command, None);
+        assert!(!cfg.notify_on_complete);
+        assert!(!cfg.play_sound_on_complete);
         assert!(cfg.tools.ffmpeg.is_none());
+    }
+
+    #[test]
+    fn process_priority_and_post_queue_action_helpers() {
+        assert_eq!(ProcessPriority::High.unix_nice(), -5);
+        assert_eq!(ProcessPriority::AboveNormal.unix_nice(), -2);
+        assert_eq!(ProcessPriority::Normal.unix_nice(), 0);
+        assert_eq!(ProcessPriority::BelowNormal.unix_nice(), 10);
+        assert_eq!(ProcessPriority::Low.unix_nice(), 19);
+
+        assert!(PostQueueAction::Shutdown.requires_countdown());
+        assert!(PostQueueAction::Hibernate.requires_countdown());
+        assert!(PostQueueAction::Sleep.requires_countdown());
+        assert!(!PostQueueAction::None.requires_countdown());
+        assert!(!PostQueueAction::OpenOutputFolder.requires_countdown());
+        assert!(!PostQueueAction::Lock.requires_countdown());
+        assert!(!PostQueueAction::Quit.requires_countdown());
+        assert!(!PostQueueAction::CustomCommand.requires_countdown());
     }
 
     #[test]
