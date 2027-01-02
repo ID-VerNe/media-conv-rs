@@ -43,9 +43,10 @@ pub fn filter_media_info_for_task(
         } else {
             filtered.audio_streams.truncate(1);
         }
-        filtered
-            .subtitle_streams
-            .retain(|s| selection.subtitle_indices.contains(&s.index));
+        filtered.subtitle_streams.retain(|s| {
+            selection.subtitle_indices.contains(&s.index)
+                && selection.burn_subtitle_index != Some(s.index)
+        });
     }
     filtered
 }
@@ -370,6 +371,7 @@ mod tests {
             video_index: Some(0),
             audio_indices: vec![1],
             subtitle_indices: vec![],
+            burn_subtitle_index: None,
         };
         let filtered = can_lossless_remux_for_selection(&info, "mp4", &selection, false);
         assert!(
