@@ -18,6 +18,15 @@ pub enum SubtitleIncompatibility {
     CopyContainer,
 }
 
+/// Returns `true` when `codec_name` is an image/bitmap subtitle codec that
+/// must be burned in via `overlay` rather than transcoded as text.
+pub fn is_bitmap_subtitle_codec(codec_name: &str) -> bool {
+    matches!(
+        codec_name,
+        "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub"
+    )
+}
+
 pub(crate) fn copy_embedded_subtitles_for_output(output: &OutputSpec) -> bool {
     output.video_codec == VideoCodec::Copy && output.audio_codec == AudioCodec::Copy
 }
@@ -50,20 +59,28 @@ pub fn check_subtitle_compatibility(
         if incompatible {
             return Some(SubtitleIncompatibility::CopyContainer);
         }
-    } else if matches!(
-        codec_name,
-        "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub"
-    ) {
+    } else if is_bitmap_subtitle_codec(codec_name) {
         return Some(SubtitleIncompatibility::BitmapTranscode);
     }
     None
 }
 
 fn validate_subtitle_codecs(task: &ConversionTask, info: &MediaInfo) -> Result<(), FfmpegError> {
-    if task
+    if let Err(err) = task.edit.validate_subtitle_burn_in(task.output.video_codec) {
+        return Err(FfmpegError::InvalidStreams(err.to_string()));
+    }
+    let burn_idx = task.edit.streams.burn_subtitle_index;
+    let has_soft_embedded = task
         .edit
-        .speed
-        .is_some_and(|speed| (speed - 1.0).abs() > 1e-4)
+        .streams
+        .subtitle_indices
+        .iter()
+        .any(|&idx| Some(idx) != burn_idx);
+    if has_soft_embedded
+        && task
+            .edit
+            .speed
+            .is_some_and(|speed| (speed - 1.0).abs() > 1e-4)
     {
         // The setpts/atempo filters only change video and audio timestamps.
         return Err(FfmpegError::InvalidStreams(
@@ -73,6 +90,11 @@ fn validate_subtitle_codecs(task: &ConversionTask, info: &MediaInfo) -> Result<(
     }
     let container = task.output.container.to_ascii_lowercase();
     for sub in &info.subtitle_streams {
+        // Burned-in embedded subtitles (both bitmap and text) are rendered into
+        // video frames rather than soft-muxed, so they bypass soft-mux codec checks.
+        if burn_idx == Some(sub.index) {
+            continue;
+        }
         if !task.edit.streams.subtitle_indices.contains(&sub.index) {
             continue;
         }
@@ -88,7 +110,7 @@ fn validate_subtitle_codecs(task: &ConversionTask, info: &MediaInfo) -> Result<(
                     sub.index
                 )),
                 SubtitleIncompatibility::BitmapTranscode => FfmpegError::InvalidStreams(format!(
-                    "subtitle #{} ({codec}) is a bitmap; select a text track or use lossless MKV",
+                    "subtitle #{} ({codec}) is a bitmap; select a text track, burn it in, or use lossless MKV",
                     sub.index
                 )),
             });
@@ -109,6 +131,9 @@ pub async fn probe_task_input(
         task.output.container = ext.to_ascii_lowercase();
     }
     let selection = &task.edit.streams;
+    if let Err(err) = task.edit.validate_subtitle_burn_in(task.output.video_codec) {
+        return Err(FfmpegError::InvalidStreams(err.to_string()));
+    }
     if task.edit.strip_audio && task.output.video_codec == VideoCodec::None {
         return Err(FfmpegError::InvalidStreams(
             "cannot remove audio from an audio-only preset".into(),
@@ -129,7 +154,9 @@ pub async fn probe_task_input(
             ));
         }
         if task.output.video_codec == VideoCodec::None
-            && (selection.video_index.is_some() || !selection.subtitle_indices.is_empty())
+            && (selection.video_index.is_some()
+                || !selection.subtitle_indices.is_empty()
+                || selection.burn_subtitle_index.is_some())
         {
             return Err(FfmpegError::InvalidStreams(
                 "an audio-only preset cannot include video or subtitles".into(),
@@ -155,7 +182,7 @@ pub async fn probe_task_input(
         Err(err) => return Err(err),
     };
     validate_stream_selection(selection, &info)?;
-    if !selection.subtitle_indices.is_empty() {
+    if !selection.subtitle_indices.is_empty() || selection.burn_subtitle_index.is_some() {
         validate_subtitle_codecs(task, &info)?;
     }
     task.duration_secs = task.duration_secs.or(info.duration_secs);
@@ -193,6 +220,22 @@ pub fn validate_stream_selection(
             i,
             info.subtitle_streams.iter().any(|s| s.index == i),
         )?;
+    }
+    if let Some(i) = selection.burn_subtitle_index {
+        let found = info.subtitle_streams.iter().any(|s| s.index == i);
+        if !found {
+            return Err(FfmpegError::InvalidStreams(format!(
+                "no subtitle stream at index {i} in {}",
+                info.path.display()
+            )));
+        }
+        // Allow burn_subtitle_index to also appear in subtitle_indices (it will be
+        // excluded from soft-mux maps), but reject collision with video/audio indices.
+        if !selection.subtitle_indices.contains(&i) && !seen.insert(i) {
+            return Err(FfmpegError::InvalidStreams(format!(
+                "duplicate subtitle stream index {i}"
+            )));
+        }
     }
     Ok(())
 }
@@ -362,6 +405,7 @@ mod tests {
             video_index: Some(2),
             audio_indices: vec![8, 0],
             subtitle_indices: vec![4],
+            burn_subtitle_index: None,
         };
         validate_stream_selection(&selection, &info).unwrap();
         selection.audio_indices = vec![8, 8];
@@ -450,5 +494,44 @@ mod tests {
             check_subtitle_compatibility("hdmv_pgs_subtitle", &out, None),
             None
         );
+    }
+
+    #[test]
+    fn bitmap_subtitle_passes_validation_when_selected_for_burn_in() {
+        let info = crate::parse_ffprobe_json(
+            Path::new("bluray.mkv"),
+            br#"{
+                "streams":[
+                    {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080},
+                    {"index":1,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle"},
+                    {"index":2,"codec_type":"subtitle","codec_name":"dvd_subtitle"},
+                    {"index":3,"codec_type":"subtitle","codec_name":"subrip"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let output: OutputSpec =
+            serde_json::from_str(r#"{"container":"mp4","video_codec":"h264","audio_codec":"aac"}"#)
+                .unwrap();
+        let mut task = ConversionTask::new(info.path.clone(), "output.mp4".into(), output);
+
+        // Soft-muxing PGS into MP4 fails.
+        task.edit.streams.subtitle_indices = vec![1];
+        assert!(validate_subtitle_codecs(&task, &info).is_err());
+
+        // Burning in PGS into MP4 succeeds, even alongside soft-muxed SRT #3.
+        task.edit.streams.subtitle_indices = vec![3];
+        task.edit.streams.burn_subtitle_index = Some(1);
+        validate_stream_selection(&task.edit.streams, &info).unwrap();
+        validate_subtitle_codecs(&task, &info).unwrap();
+
+        // Burning in VobSub into MKV succeeds.
+        task.output.container = "mkv".into();
+        task.edit.streams.burn_subtitle_index = Some(2);
+        validate_subtitle_codecs(&task, &info).unwrap();
+
+        // Burning in when VideoCodec::None is rejected.
+        task.output.video_codec = VideoCodec::None;
+        assert!(validate_subtitle_codecs(&task, &info).is_err());
     }
 }

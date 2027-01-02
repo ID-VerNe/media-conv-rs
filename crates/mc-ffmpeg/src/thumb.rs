@@ -128,7 +128,7 @@ pub fn build_filtered_preview_frame_args(
 ) -> Vec<String> {
     let ts = clamp_timestamp(timestamp_secs);
     let width = max_width.max(16);
-    let burn_in = task.edit.subtitle.as_ref().is_some_and(|s| s.burn_in);
+    let burn_in = task.edit.has_subtitle_burn_in();
     let mut args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
@@ -498,6 +498,9 @@ mod tests {
         task.edit.subtitle = Some(SubtitleSpec {
             path: PathBuf::from("sub.srt"),
             burn_in: true,
+            offset_ms: None,
+            char_encoding: None,
+            style: None,
         });
         task.edit.watermark = Some(WatermarkSpec {
             image_path: PathBuf::from("logo.png"),

@@ -132,6 +132,7 @@ fn indices(s: &mc_core::StreamSelection) -> impl Iterator<Item = u32> + '_ {
         .iter()
         .chain(&s.audio_indices)
         .chain(&s.subtitle_indices)
+        .chain(s.burn_subtitle_index.iter())
         .copied()
 }
 
