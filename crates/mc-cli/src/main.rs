@@ -75,6 +75,8 @@ fn print_usage() {
            convert <input> <output> [--preset <id>] [--hw auto|nvenc|qsv|amf|software]\n    \
              [--start <s>] [--end <s>] [--crop x:y:w:h] [--scale WxH]\n    \
              [--rotate 90|180|270|hflip|vflip] [--speed <f>] [--volume <f>]\n    \
+             [--gain-db <f>] [--fade-in <s>] [--fade-out <s>]\n    \
+             [--loudnorm] [--target-lufs <f>] [--true-peak <f>] [--lra <f>]\n    \
              [--sub <file>] [--burn-sub] [--crf <n>] [--bitrate <kbps>]\n    \
              [--video-stream <idx>] [--audio-streams <i,j>|--no-audio] [--subtitle-streams <i,j>]\n    \
              [--strip-metadata] [--overwrite|--skip]\n  \

@@ -1,8 +1,30 @@
 //! Video/audio filtergraph assembly and FFmpeg filter expression escaping.
 
-use mc_core::{ConversionTask, RotateMode};
+use crate::error::FfmpegError;
+use mc_core::{AudioCodec, AudioEffectSpec, ConversionTask, RotateMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// EBU R128 pass-1 measurement values parsed from FFmpeg's `loudnorm=print_format=json` output.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoudnormMeasured {
+    pub input_i: f64,
+    pub input_tp: f64,
+    pub input_lra: f64,
+    pub input_thresh: f64,
+    pub target_offset: f64,
+}
+
+impl LoudnormMeasured {
+    /// Returns `true` when all five measured EBU R128 values are finite numbers.
+    pub fn is_finite(&self) -> bool {
+        self.input_i.is_finite()
+            && self.input_tp.is_finite()
+            && self.input_lra.is_finite()
+            && self.input_thresh.is_finite()
+            && self.target_offset.is_finite()
+    }
+}
 
 /// Optional extra audio filter parameters (`volume` in dB, `afade`, `loudnorm`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -17,6 +39,148 @@ pub struct AudioFxOptions {
     pub fade_out_secs: Option<f64>,
     /// Apply EBU R128 loudness normalization (`loudnorm`).
     pub loudnorm: bool,
+    /// Target integrated loudness in LUFS (`I`, default `-16.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_lufs: Option<f32>,
+    /// Maximum true peak ceiling in dBTP (`TP`, default `-1.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub true_peak_db: Option<f32>,
+    /// Target loudness range in LU (`LRA`, default `11.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lra: Option<f32>,
+    /// Pass-1 measured EBU R128 statistics for two-pass `linear=true` loudnorm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<LoudnormMeasured>,
+}
+
+impl AudioFxOptions {
+    /// Returns `true` if any extra audio effect filter will be emitted.
+    pub fn has_active_filters(&self) -> bool {
+        self.volume_db
+            .is_some_and(|db| db.is_finite() && db.abs() > 1e-3)
+            || self.fade_in_secs.is_some_and(|d| d.is_finite() && d > 0.0)
+            || (self
+                .fade_out_start_secs
+                .is_some_and(|s| s.is_finite() && s >= 0.0)
+                && self.fade_out_secs.is_some_and(|d| d.is_finite() && d > 0.0))
+            || self.loudnorm
+    }
+}
+
+/// Derive `AudioFxOptions` from `task.edit.audio_fx` and an optional effective
+/// output duration (already adjusted for `trim` and `speed`).
+///
+/// Returns `(options, warning)`:
+/// - Returns `(None, None)` when audio is stripped, disabled, or `audio_fx` is absent/identity.
+/// - Rejects invalid `AudioEffectSpec` values or `fade_in_secs + fade_out_secs > effective_duration_secs`.
+/// - Skips `afade=t=out` with a warning when `fade_out_secs` is requested but duration is unknown.
+pub fn derive_audio_fx_options(
+    task: &ConversionTask,
+    effective_duration_secs: Option<f64>,
+    measured: Option<LoudnormMeasured>,
+) -> Result<(Option<AudioFxOptions>, Option<String>), FfmpegError> {
+    if task.edit.strip_audio || task.output.audio_codec == AudioCodec::None {
+        return Ok((None, None));
+    }
+    let Some(spec) = &task.edit.audio_fx else {
+        return Ok((None, None));
+    };
+    spec.validate()
+        .map_err(|e| FfmpegError::InvalidStreams(e.to_string()))?;
+    if spec.is_identity() {
+        return Ok((None, None));
+    }
+
+    let fade_in = spec.fade_in_secs.filter(|d| *d > 0.0);
+    let fade_out_req = spec.fade_out_secs.filter(|d| *d > 0.0);
+
+    if let Some(dur) = effective_duration_secs.filter(|d| d.is_finite() && *d > 0.0) {
+        let total_fade = fade_in.unwrap_or(0.0) + fade_out_req.unwrap_or(0.0);
+        if total_fade > dur + 1e-6 {
+            return Err(FfmpegError::InvalidStreams(format!(
+                "audio fade durations ({total_fade:.2}s) exceed effective output duration ({dur:.2}s)"
+            )));
+        }
+    }
+
+    let mut warning = None;
+    let (fade_out_start_secs, fade_out_secs) = match (fade_out_req, effective_duration_secs) {
+        (Some(fo), Some(dur)) if dur.is_finite() && dur > 0.0 => {
+            (Some((dur - fo).max(0.0)), Some(fo))
+        }
+        (Some(_), _) => {
+            warning = Some(
+                "skipping audio fade-out because output duration could not be probed".to_string(),
+            );
+            (None, None)
+        }
+        (None, _) => (None, None),
+    };
+
+    let fx = AudioFxOptions {
+        volume_db: spec.volume_db.filter(|db| db.abs() > 1e-3),
+        fade_in_secs: fade_in,
+        fade_out_start_secs,
+        fade_out_secs,
+        loudnorm: spec.loudness_normalize,
+        target_lufs: spec.target_lufs,
+        true_peak_db: spec.true_peak_db,
+        lra: spec.lra,
+        measured: measured.filter(LoudnormMeasured::is_finite),
+    };
+
+    if fx.has_active_filters() {
+        Ok((Some(fx), warning))
+    } else {
+        Ok((None, warning))
+    }
+}
+
+/// Parse EBU R128 pass-1 statistics from FFmpeg `loudnorm=print_format=json` stderr output.
+/// Returns `None` if no valid JSON block is found or any measured value is non-finite (e.g. silent audio).
+pub fn parse_loudnorm_json(stderr: &str) -> Option<LoudnormMeasured> {
+    let parse_num = |val: &serde_json::Value| -> Option<f64> {
+        let num = match val {
+            serde_json::Value::Number(n) => n.as_f64()?,
+            serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+            _ => return None,
+        };
+        num.is_finite().then_some(num)
+    };
+
+    // Scan backwards through closing braces to locate the loudnorm JSON object at the tail of stderr.
+    let bytes = stderr.as_bytes();
+    for (end_idx, &b) in bytes.iter().enumerate().rev() {
+        if b != b'}' {
+            continue;
+        }
+        let mut depth = 0usize;
+        for (start_idx, &sb) in bytes[..=end_idx].iter().enumerate().rev() {
+            match sb {
+                b'}' => depth += 1,
+                b'{' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let candidate = &stderr[start_idx..=end_idx];
+                        if candidate.contains("\"input_i\"") {
+                            let obj: serde_json::Value = serde_json::from_str(candidate).ok()?;
+                            let measured = LoudnormMeasured {
+                                input_i: parse_num(obj.get("input_i")?)?,
+                                input_tp: parse_num(obj.get("input_tp")?)?,
+                                input_lra: parse_num(obj.get("input_lra")?)?,
+                                input_thresh: parse_num(obj.get("input_thresh")?)?,
+                                target_offset: parse_num(obj.get("target_offset")?)?,
+                            };
+                            return measured.is_finite().then_some(measured);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 /// Specification for an FFmpeg `drawtext` filter expression.
@@ -219,25 +383,63 @@ pub fn build_audio_filters(task: &ConversionTask) -> Vec<String> {
     filters
 }
 
-/// Extended audio filter builder adding `volume` (dB), `afade`, and `loudnorm`.
-pub fn build_audio_filters_ext(task: &ConversionTask, fx: &AudioFxOptions) -> Vec<String> {
+/// Build the audio filters that precede `loudnorm` (`atempo`, linear `volume`, dB `volume`, `afade`).
+pub fn build_audio_filters_before_loudnorm(
+    task: &ConversionTask,
+    fx: &AudioFxOptions,
+) -> Vec<String> {
     let mut filters = build_audio_filters(task);
     if let Some(db) = fx.volume_db {
-        if db.abs() > 1e-3 {
+        if db.is_finite() && db.abs() > 1e-3 {
             filters.push(format!("volume={db:.2}dB"));
         }
     }
-    if let Some(fade_in) = fx.fade_in_secs.filter(|d| *d > 0.0) {
+    if let Some(fade_in) = fx.fade_in_secs.filter(|d| d.is_finite() && *d > 0.0) {
         filters.push(format!("afade=t=in:st=0:d={fade_in:.3}"));
     }
     if let (Some(start), Some(dur)) = (
-        fx.fade_out_start_secs.filter(|s| *s >= 0.0),
-        fx.fade_out_secs.filter(|d| *d > 0.0),
+        fx.fade_out_start_secs
+            .filter(|s| s.is_finite() && *s >= 0.0),
+        fx.fade_out_secs.filter(|d| d.is_finite() && *d > 0.0),
     ) {
         filters.push(format!("afade=t=out:st={start:.3}:d={dur:.3}"));
     }
+    filters
+}
+
+/// Build the FFmpeg `loudnorm` pass-1 analysis filter string with `print_format=json`.
+pub fn build_loudnorm_pass1_filter(fx: &AudioFxOptions) -> String {
+    let target_i = fx
+        .target_lufs
+        .unwrap_or(AudioEffectSpec::DEFAULT_TARGET_LUFS);
+    let target_tp = fx
+        .true_peak_db
+        .unwrap_or(AudioEffectSpec::DEFAULT_TRUE_PEAK_DB);
+    let target_lra = fx.lra.unwrap_or(AudioEffectSpec::DEFAULT_LRA);
+    format!("loudnorm=I={target_i:.2}:TP={target_tp:.2}:LRA={target_lra:.2}:print_format=json")
+}
+
+/// Extended audio filter builder adding `volume` (dB), `afade`, and single- or two-pass `loudnorm`.
+pub fn build_audio_filters_ext(task: &ConversionTask, fx: &AudioFxOptions) -> Vec<String> {
+    let mut filters = build_audio_filters_before_loudnorm(task, fx);
     if fx.loudnorm {
-        filters.push("loudnorm".into());
+        let target_i = fx
+            .target_lufs
+            .unwrap_or(AudioEffectSpec::DEFAULT_TARGET_LUFS);
+        let target_tp = fx
+            .true_peak_db
+            .unwrap_or(AudioEffectSpec::DEFAULT_TRUE_PEAK_DB);
+        let target_lra = fx.lra.unwrap_or(AudioEffectSpec::DEFAULT_LRA);
+        if let Some(m) = fx.measured.as_ref().filter(|m| m.is_finite()) {
+            filters.push(format!(
+                "loudnorm=I={target_i:.2}:TP={target_tp:.2}:LRA={target_lra:.2}:measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}:offset={:.2}:linear=true:print_format=summary",
+                m.input_i, m.input_tp, m.input_lra, m.input_thresh, m.target_offset
+            ));
+        } else {
+            filters.push(format!(
+                "loudnorm=I={target_i:.2}:TP={target_tp:.2}:LRA={target_lra:.2}"
+            ));
+        }
     }
     filters
 }
@@ -303,6 +505,7 @@ mod tests {
             fade_out_start_secs: Some(9.0),
             fade_out_secs: Some(1.0),
             loudnorm: true,
+            ..Default::default()
         };
         let af = build_audio_filters_ext(&task, &fx);
         assert_eq!(af.iter().filter(|f| f.starts_with("atempo=")).count(), 2);
@@ -310,7 +513,9 @@ mod tests {
         assert!(af.iter().any(|f| f == "volume=3.00dB"));
         assert!(af.iter().any(|f| f == "afade=t=in:st=0:d=1.000"));
         assert!(af.iter().any(|f| f == "afade=t=out:st=9.000:d=1.000"));
-        assert!(af.iter().any(|f| f == "loudnorm"));
+        assert!(af
+            .iter()
+            .any(|f| f == "loudnorm=I=-16.00:TP=-1.50:LRA=11.00"));
 
         task.edit.speed = Some(0.25);
         let af_slow = build_audio_filters(&task);
@@ -318,6 +523,107 @@ mod tests {
             af_slow.iter().filter(|f| f.starts_with("atempo=")).count(),
             2
         );
+    }
+
+    #[test]
+    fn two_pass_loudnorm_filter_and_json_parser_handle_valid_and_silent_audio() {
+        let stderr = r#"
+[Parsed_loudnorm_0 @ 0x55a1b2c3]
+{
+    "input_i" : "-21.34",
+    "input_tp" : "-2.10",
+    "input_lra" : "6.40",
+    "input_thresh" : "-31.50",
+    "output_i" : "-14.00",
+    "output_tp" : "-1.00",
+    "output_lra" : "6.10",
+    "output_thresh" : "-24.20",
+    "normalization_type" : "linear",
+    "target_offset" : "0.22"
+}
+"#;
+        let measured = parse_loudnorm_json(stderr).expect("should parse valid loudnorm JSON");
+        assert!((measured.input_i - -21.34).abs() < 1e-6);
+        assert!((measured.input_tp - -2.10).abs() < 1e-6);
+        assert!((measured.input_lra - 6.40).abs() < 1e-6);
+        assert!((measured.input_thresh - -31.50).abs() < 1e-6);
+        assert!((measured.target_offset - 0.22).abs() < 1e-6);
+
+        let task = sample_task();
+        let fx = AudioFxOptions {
+            loudnorm: true,
+            target_lufs: Some(-14.0),
+            true_peak_db: Some(-1.0),
+            lra: Some(7.0),
+            measured: Some(measured),
+            ..Default::default()
+        };
+        let af = build_audio_filters_ext(&task, &fx);
+        assert_eq!(
+            af,
+            vec![
+                "loudnorm=I=-14.00:TP=-1.00:LRA=7.00:measured_I=-21.34:measured_TP=-2.10:measured_LRA=6.40:measured_thresh=-31.50:offset=0.22:linear=true:print_format=summary"
+            ]
+        );
+
+        // Silent audio returns -inf and must fall back cleanly (return None).
+        let silent_stderr = r#"
+{
+    "input_i" : "-inf",
+    "input_tp" : "-inf",
+    "input_lra" : "0.00",
+    "input_thresh" : "-inf",
+    "target_offset" : "inf"
+}
+"#;
+        assert!(parse_loudnorm_json(silent_stderr).is_none());
+    }
+
+    #[test]
+    fn derive_audio_fx_computes_fade_out_with_trim_and_speed_and_guards_edges() {
+        let mut task = sample_task();
+        task.duration_secs = Some(20.0);
+        task.edit.trim = Some(mc_core::TrimSpec {
+            start_secs: 2.0,
+            end_secs: Some(14.0),
+        });
+        task.edit.speed = Some(2.0); // effective duration = (14 - 2) / 2 = 6.0s
+        task.edit.audio_fx = Some(AudioEffectSpec {
+            volume_db: Some(4.5),
+            fade_in_secs: Some(1.0),
+            fade_out_secs: Some(1.5),
+            loudness_normalize: true,
+            target_lufs: Some(-14.0),
+            true_peak_db: Some(-1.0),
+            lra: Some(9.0),
+            ..Default::default()
+        });
+
+        let eff_dur = crate::runner::effective_duration_secs(&task);
+        assert_eq!(eff_dur, Some(6.0));
+        let (fx, warn) = derive_audio_fx_options(&task, eff_dur, None).unwrap();
+        assert!(warn.is_none());
+        let fx = fx.unwrap();
+        assert_eq!(fx.fade_out_start_secs, Some(4.5));
+        assert_eq!(fx.fade_out_secs, Some(1.5));
+
+        // Unknown duration skips fade-out with a clear warning
+        let (fx_no_dur, warn_no_dur) = derive_audio_fx_options(&task, None, None).unwrap();
+        assert!(warn_no_dur.is_some());
+        let fx_no_dur = fx_no_dur.unwrap();
+        assert!(fx_no_dur.fade_out_secs.is_none());
+        assert!(fx_no_dur.fade_out_start_secs.is_none());
+        assert_eq!(fx_no_dur.fade_in_secs, Some(1.0));
+
+        // Fade sum exceeding effective duration is rejected
+        task.edit.audio_fx.as_mut().unwrap().fade_in_secs = Some(4.0);
+        task.edit.audio_fx.as_mut().unwrap().fade_out_secs = Some(3.0);
+        assert!(derive_audio_fx_options(&task, eff_dur, None).is_err());
+
+        // strip_audio disables audio_fx completely
+        task.edit.strip_audio = true;
+        let (fx_stripped, _) = derive_audio_fx_options(&task, eff_dur, None).unwrap();
+        assert!(fx_stripped.is_none());
     }
 
     #[test]

@@ -1,11 +1,14 @@
 //! Safe FFmpeg CLI argument assembly (never invokes a shell).
 
 use crate::filters::{
-    build_audio_filters, build_audio_filters_ext, build_video_filters, AudioFxOptions,
+    build_audio_filters, build_audio_filters_before_loudnorm, build_audio_filters_ext,
+    build_loudnorm_pass1_filter, build_video_filters, derive_audio_fx_options, AudioFxOptions,
 };
 use crate::hw_caps::{select_hwaccel_decode, HardwareCaps};
 use crate::remux::can_lossless_remux_for_selection;
+use crate::runner::effective_duration_secs;
 use crate::streams::{build_stream_map_args, copy_embedded_subtitles};
+use crate::two_pass::null_sink;
 use mc_core::os::{ffmpeg_local_path_lossy, is_safe_ffmpeg_token};
 use mc_core::{AudioCodec, ConversionTask, HwAccelKind, MediaInfo, VideoCodec};
 use std::path::Path;
@@ -206,17 +209,19 @@ pub fn build_ffmpeg_args_with_options(
         )
     });
 
-    let has_extra_af = audio_fx
-        .map(|fx| {
-            fx.volume_db.is_some()
-                || fx.fade_in_secs.is_some()
-                || fx.fade_out_secs.is_some()
-                || fx.loudnorm
-        })
-        .unwrap_or(false);
+    let derived_fx = if audio_fx.is_none() {
+        derive_audio_fx_options(task, effective_duration_secs(task), None)
+            .ok()
+            .and_then(|(fx, _)| fx)
+    } else {
+        None
+    };
+    let effective_audio_fx = audio_fx.or(derived_fx.as_ref());
+
+    let has_extra_af = effective_audio_fx.is_some_and(AudioFxOptions::has_active_filters);
     let audio_enabled = !task.edit.strip_audio && task.output.audio_codec != AudioCodec::None;
     let af = if audio_enabled {
-        match audio_fx {
+        match effective_audio_fx {
             Some(fx) => build_audio_filters_ext(task, fx),
             None => build_audio_filters(task),
         }
@@ -510,6 +515,105 @@ pub fn build_ffmpeg_args_with_options(
     args
 }
 
+/// Build FFmpeg CLI arguments for pass-1 EBU R128 loudness analysis.
+///
+/// Runs `-vn` to `null_sink()` while applying the same trim, stream selection /
+/// concat audio graph, and preceding `atempo`, `volume`, and `afade` filters
+/// followed by `loudnorm=...:print_format=json`.
+pub fn build_loudnorm_pass1_args(
+    task: &ConversionTask,
+    concat_list_path: Option<&Path>,
+    fx: &AudioFxOptions,
+) -> Vec<String> {
+    let mut args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-nostats".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+    ];
+    if !task.is_merge() {
+        args.push("-xerror".into());
+    }
+
+    let use_concat_filter = concat_list_path.is_none() && merge_uses_concat_filter(task);
+    if !use_concat_filter {
+        if let Some(trim) = &task.edit.trim {
+            if trim.start_secs > 0.0 {
+                push_kv(&mut args, "-ss", format!("{:.3}", trim.start_secs));
+            }
+            if let Some(end) = trim.end_secs.filter(|end| *end > trim.start_secs) {
+                push_kv(&mut args, "-t", format!("{:.3}", end - trim.start_secs));
+            }
+        }
+    }
+
+    if let Some(list_path) = concat_list_path {
+        push_kv(&mut args, "-protocol_whitelist", "file");
+        push_kv(&mut args, "-f", "concat");
+        push_kv(&mut args, "-safe", "0");
+        push_kv(&mut args, "-i", ffmpeg_local_path_lossy(list_path));
+    } else if use_concat_filter {
+        for input in &task.inputs {
+            push_kv(&mut args, "-protocol_whitelist", "file,pipe");
+            push_kv(&mut args, "-i", ffmpeg_local_path_lossy(input));
+        }
+    } else if let Some(first) = task.inputs.first() {
+        push_kv(&mut args, "-protocol_whitelist", "file,pipe");
+        push_kv(&mut args, "-i", ffmpeg_local_path_lossy(first));
+    }
+
+    let mut af = build_audio_filters_before_loudnorm(task, fx);
+    af.push(build_loudnorm_pass1_filter(fx));
+
+    if use_concat_filter {
+        let n = task.inputs.len();
+        let sr = task.output.sample_rate_hz.unwrap_or(48_000);
+        let layout = if task.output.channels == Some(1) {
+            "mono"
+        } else {
+            "stereo"
+        };
+        let mut graph_parts = Vec::new();
+        let mut concat_inputs = String::new();
+        for i in 0..n {
+            graph_parts.push(format!(
+                "[{i}:a:0]aresample={sr}:async=1,aformat=channel_layouts={layout},asetpts=PTS-STARTPTS[a{i}]"
+            ));
+            concat_inputs.push_str(&format!("[a{i}]"));
+        }
+        graph_parts.push(format!("{concat_inputs}concat=n={n}:v=0:a=1[acat]"));
+        graph_parts.push(format!("[acat]{}[aout]", af.join(",")));
+        push_kv(&mut args, "-filter_complex", graph_parts.join(";"));
+        push_kv(&mut args, "-map", "[aout]");
+        if let Some(trim) = &task.edit.trim {
+            if trim.start_secs > 0.0 {
+                push_kv(&mut args, "-ss", format!("{:.3}", trim.start_secs));
+            }
+            if let Some(end) = trim.end_secs.filter(|end| *end > trim.start_secs) {
+                push_kv(&mut args, "-t", format!("{:.3}", end - trim.start_secs));
+            }
+        }
+    } else {
+        if !task.edit.streams.audio_indices.is_empty() {
+            for idx in &task.edit.streams.audio_indices {
+                push_kv(&mut args, "-map", format!("0:{idx}"));
+            }
+        }
+        push_kv(&mut args, "-af", af.join(","));
+    }
+
+    args.extend([
+        "-vn".to_string(),
+        "-sn".to_string(),
+        "-dn".to_string(),
+        "-f".to_string(),
+        "null".to_string(),
+        null_sink().to_string(),
+    ]);
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,5 +899,70 @@ mod tests {
             .expect("expected -filter_complex for transcode merge");
         assert!(fc.contains("concat=n=2:v=1:a=1"), "got {fc}");
         assert!(fc.contains("scale=1920:1080"), "got {fc}");
+    }
+
+    #[test]
+    fn audio_fx_forces_audio_reencode_and_builds_pass1_args() {
+        let mut task = ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            sample_output(VideoCodec::Copy, AudioCodec::Copy, "mp4"),
+        );
+        task.duration_secs = Some(12.0);
+        task.edit.trim = Some(TrimSpec {
+            start_secs: 2.0,
+            end_secs: Some(10.0),
+        });
+        task.edit.speed = Some(1.0);
+        task.edit.audio_fx = Some(mc_core::AudioEffectSpec {
+            volume_db: Some(3.5),
+            fade_in_secs: Some(0.5),
+            fade_out_secs: Some(1.5),
+            loudness_normalize: true,
+            target_lufs: Some(-14.0),
+            true_peak_db: Some(-1.0),
+            lra: Some(7.0),
+            ..Default::default()
+        });
+
+        let args = build_ffmpeg_args(&task, &HardwareCaps::default(), false, None);
+        // Video stays copy while audio is forced to AAC
+        assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
+        let af = args
+            .windows(2)
+            .find(|w| w[0] == "-af")
+            .map(|w| w[1].as_str())
+            .expect("expected -af");
+        assert!(af.contains("volume=3.50dB"), "got {af}");
+        assert!(af.contains("afade=t=in:st=0:d=0.500"), "got {af}");
+        assert!(af.contains("afade=t=out:st=6.500:d=1.500"), "got {af}");
+        assert!(
+            af.contains("loudnorm=I=-14.00:TP=-1.00:LRA=7.00"),
+            "got {af}"
+        );
+
+        let (fx, _) = derive_audio_fx_options(&task, Some(8.0), None).unwrap();
+        let p1 = build_loudnorm_pass1_args(&task, None, fx.as_ref().unwrap());
+        assert!(p1.iter().any(|a| a == "-vn"));
+        assert!(p1.windows(2).any(|w| w == ["-ss", "2.000"]));
+        assert!(p1.windows(2).any(|w| w == ["-t", "8.000"]));
+        assert!(p1.windows(2).any(|w| w == ["-f", "null"]));
+        assert_eq!(p1.last().map(String::as_str), Some(null_sink()));
+        let p1_af = p1
+            .windows(2)
+            .find(|w| w[0] == "-af")
+            .map(|w| w[1].as_str())
+            .expect("expected pass1 -af");
+        assert!(p1_af.contains("volume=3.50dB"), "got {p1_af}");
+        assert!(p1_af.contains("afade=t=in:st=0:d=0.500"), "got {p1_af}");
+        assert!(
+            p1_af.contains("afade=t=out:st=6.500:d=1.500"),
+            "got {p1_af}"
+        );
+        assert!(
+            p1_af.contains("loudnorm=I=-14.00:TP=-1.00:LRA=7.00:print_format=json"),
+            "got {p1_af}"
+        );
     }
 }

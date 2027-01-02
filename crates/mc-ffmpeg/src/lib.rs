@@ -21,14 +21,15 @@ mod streams;
 mod thumb;
 mod two_pass;
 
-pub use args::{build_ffmpeg_args, build_ffmpeg_args_with_options};
+pub use args::{build_ffmpeg_args, build_ffmpeg_args_with_options, build_loudnorm_pass1_args};
 pub use audio_ops::{
     build_audio_mix_args, build_silence_remove_args, run_audio_mix, run_silence_remove,
 };
 pub use error::{classify_ffmpeg_error, FfmpegError};
 pub use filters::{
-    build_audio_filters, build_audio_filters_ext, build_drawtext_filter, build_video_filters,
-    AudioFxOptions, DrawTextSpec,
+    build_audio_filters, build_audio_filters_before_loudnorm, build_audio_filters_ext,
+    build_drawtext_filter, build_loudnorm_pass1_filter, build_video_filters,
+    derive_audio_fx_options, parse_loudnorm_json, AudioFxOptions, DrawTextSpec, LoudnormMeasured,
 };
 pub use hw_caps::{
     load_or_probe_hw_caps, probe_and_cache_hw_caps, probe_ffmpeg_version, probe_hardware_caps,

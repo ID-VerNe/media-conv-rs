@@ -2,8 +2,8 @@
 
 use anyhow::{bail, Context, Result};
 use mc_core::{
-    CollisionPolicy, ConversionTask, CropSpec, HwAccelKind, OutputSpec, RotateMode, ScaleSpec,
-    StreamSelection, SubtitleSpec, TrimSpec,
+    AudioEffectSpec, CollisionPolicy, ConversionTask, CropSpec, HwAccelKind, OutputSpec,
+    RotateMode, ScaleSpec, StreamSelection, SubtitleSpec, TrimSpec,
 };
 use mc_media_tools::{GifOptions, MediaTagEdits, TagEdit, WaveformOptions};
 use mc_presets::PresetCategory;
@@ -242,6 +242,43 @@ pub fn apply_convert_flags(
             bail!("--volume must be between 0.0 and 5.0");
         }
         task.edit.volume = Some(v);
+    }
+
+    let gain_db: Option<f32> = parse_opt(args, "--gain-db")?;
+    let fade_in: Option<f64> = parse_opt(args, "--fade-in")?;
+    let fade_out: Option<f64> = parse_opt(args, "--fade-out")?;
+    let loudnorm = has_flag(args, "--loudnorm");
+    let target_lufs: Option<f32> = parse_opt(args, "--target-lufs")?;
+    let true_peak: Option<f32> = parse_opt(args, "--true-peak")?;
+    let lra: Option<f32> = parse_opt(args, "--lra")?;
+    let has_audio_fx_flags = gain_db.is_some()
+        || fade_in.is_some()
+        || fade_out.is_some()
+        || loudnorm
+        || target_lufs.is_some()
+        || true_peak.is_some()
+        || lra.is_some();
+    if has_audio_fx_flags {
+        if task.edit.strip_audio {
+            bail!("audio effect flags (--gain-db, --fade-in, --fade-out, --loudnorm) cannot be used with --no-audio");
+        }
+        let fx = AudioEffectSpec {
+            volume_db: gain_db,
+            volume_multiplier: None,
+            fade_in_secs: fade_in,
+            fade_out_secs: fade_out,
+            loudness_normalize: loudnorm
+                || target_lufs.is_some()
+                || true_peak.is_some()
+                || lra.is_some(),
+            target_lufs,
+            true_peak_db: true_peak,
+            lra,
+        };
+        fx.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if !fx.is_identity() {
+            task.edit.audio_fx = Some(fx);
+        }
     }
     if let Some(sub) = flag_value(args, "--sub") {
         task.edit.subtitle = Some(SubtitleSpec {
@@ -540,5 +577,65 @@ mod tests {
         )
         .unwrap();
         assert!(task.edit.strip_metadata);
+    }
+
+    #[test]
+    fn audio_fx_flags_parse_and_validate_ranges() {
+        let catalog = PresetCatalog::builtin();
+        let preset = catalog.get("mp4-h264-1080p").unwrap();
+        let mut out_spec = preset.output.clone();
+        let mut task = ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            out_spec.clone(),
+        );
+        let flags = s(&[
+            "in.mp4",
+            "out.mp4",
+            "--gain-db",
+            "4.5",
+            "--fade-in",
+            "0.75",
+            "--fade-out",
+            "1.5",
+            "--loudnorm",
+            "--target-lufs",
+            "-16.0",
+            "--true-peak",
+            "-1.5",
+            "--lra",
+            "11.0",
+        ]);
+        apply_convert_flags(&flags, &mut task, &mut out_spec).unwrap();
+        let fx = task.edit.audio_fx.as_ref().expect("audio_fx should be set");
+        assert_eq!(fx.volume_db, Some(4.5));
+        assert_eq!(fx.fade_in_secs, Some(0.75));
+        assert_eq!(fx.fade_out_secs, Some(1.5));
+        assert!(fx.loudness_normalize);
+        assert_eq!(fx.target_lufs, Some(-16.0));
+        assert_eq!(fx.true_peak_db, Some(-1.5));
+        assert_eq!(fx.lra, Some(11.0));
+
+        // Reject out-of-range, non-finite, and --no-audio conflicts
+        for bad in [
+            s(&["in.mp4", "out.mp4", "--gain-db", "75.0"]),
+            s(&["in.mp4", "out.mp4", "--gain-db", "NaN"]),
+            s(&["in.mp4", "out.mp4", "--fade-in", "-1.0"]),
+            s(&["in.mp4", "out.mp4", "--fade-out", "inf"]),
+            s(&["in.mp4", "out.mp4", "--loudnorm", "--target-lufs", "-2.0"]),
+            s(&["in.mp4", "out.mp4", "--loudnorm", "--true-peak", "1.0"]),
+            s(&["in.mp4", "out.mp4", "--loudnorm", "--lra", "0.5"]),
+            s(&["in.mp4", "out.mp4", "--no-audio", "--loudnorm"]),
+        ] {
+            let mut t = ConversionTask::new(
+                PathBuf::from("in.mp4"),
+                PathBuf::from("out.mp4"),
+                out_spec.clone(),
+            );
+            assert!(
+                apply_convert_flags(&bad, &mut t, &mut out_spec).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }
