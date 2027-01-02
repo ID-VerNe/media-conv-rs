@@ -1,8 +1,11 @@
 //! Asynchronous FFmpeg execution with real-time progress streaming,
 //! cooperative cancellation, optional timeout, and bounded stderr tail.
 
-use crate::args::{build_ffmpeg_args_with_options, merge_uses_concat_filter};
+use crate::args::{
+    build_ffmpeg_args_with_options, build_loudnorm_pass1_args, merge_uses_concat_filter,
+};
 use crate::error::{FfmpegError, StderrTail, STDERR_TAIL_LINES};
+use crate::filters::{derive_audio_fx_options, parse_loudnorm_json, AudioFxOptions};
 use crate::hw_caps::HardwareCaps;
 use crate::progress::ProgressParser;
 use crate::subtitles::shift_subtitle_file;
@@ -109,6 +112,10 @@ pub(crate) fn validate_task_args(task: &ConversionTask) -> Result<(), FfmpegErro
     if let Some(sub) = &task.edit.subtitle {
         ffmpeg_local_path(&sub.path).map_err(|msg| FfmpegError::InvalidStreams(msg.into()))?;
     }
+    if let Some(fx) = &task.edit.audio_fx {
+        fx.validate()
+            .map_err(|e| FfmpegError::InvalidStreams(e.to_string()))?;
+    }
     if let Some(font) = task
         .edit
         .text_watermark
@@ -129,11 +136,39 @@ pub(crate) async fn run_ffmpeg_args_cancellable<F>(
     task_id: Uuid,
     duration_secs: Option<f64>,
     args: &[String],
+    cancel: watch::Receiver<bool>,
+    deadline: Option<tokio::time::Instant>,
+    timeout_budget: Option<Duration>,
+    on_progress: F,
+) -> Result<(), FfmpegError>
+where
+    F: FnMut(ProgressUpdate) + Send,
+{
+    run_ffmpeg_args_cancellable_capture_stderr(
+        ffmpeg,
+        task_id,
+        duration_secs,
+        args,
+        cancel,
+        deadline,
+        timeout_budget,
+        on_progress,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_ffmpeg_args_cancellable_capture_stderr<F>(
+    ffmpeg: &str,
+    task_id: Uuid,
+    duration_secs: Option<f64>,
+    args: &[String],
     mut cancel: watch::Receiver<bool>,
     deadline: Option<tokio::time::Instant>,
     timeout_budget: Option<Duration>,
     mut on_progress: F,
-) -> Result<(), FfmpegError>
+) -> Result<String, FfmpegError>
 where
     F: FnMut(ProgressUpdate) + Send,
 {
@@ -242,9 +277,74 @@ where
                     stderr: stderr_buf,
                 });
             }
-            Ok(())
+            Ok(stderr_buf)
         }
     }
+}
+
+/// Resolve `AudioFxOptions` for a task, running a cancellable pass-1 EBU R128
+/// loudness analysis when `loudness_normalize` is enabled.
+///
+/// Falls back cleanly to single-pass dynamic `loudnorm` when effective duration
+/// is shorter than 3 seconds, when `media_info` reports no audio streams, or
+/// when pass-1 produces non-finite JSON measurements (e.g. silent audio).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_audio_fx_with_loudnorm_pass1<F>(
+    ffmpeg: &str,
+    task: &ConversionTask,
+    concat_list_path: Option<&Path>,
+    media_info: Option<&MediaInfo>,
+    duration: Option<f64>,
+    cancel: watch::Receiver<bool>,
+    deadline: Option<tokio::time::Instant>,
+    timeout_budget: Option<Duration>,
+    on_progress: F,
+) -> Result<(Option<AudioFxOptions>, bool), FfmpegError>
+where
+    F: FnMut(ProgressUpdate) + Send,
+{
+    let (Some(mut fx), warning) = derive_audio_fx_options(task, duration, None)? else {
+        return Ok((None, false));
+    };
+    if let Some(msg) = warning {
+        eprintln!("warning: {msg}");
+    }
+    if !fx.loudnorm {
+        return Ok((Some(fx), false));
+    }
+    if media_info.is_some_and(|info| info.audio_streams.is_empty()) {
+        return Ok((Some(fx), false));
+    }
+    if let Some(dur) = duration {
+        if dur < 3.0 {
+            eprintln!(
+                "note: effective duration ({dur:.2}s) is shorter than 3s; falling back to single-pass dynamic loudnorm"
+            );
+            return Ok((Some(fx), false));
+        }
+    }
+
+    let pass1_args = build_loudnorm_pass1_args(task, concat_list_path, &fx);
+    let stderr = run_ffmpeg_args_cancellable_capture_stderr(
+        ffmpeg,
+        task.id,
+        duration,
+        &pass1_args,
+        cancel,
+        deadline,
+        timeout_budget,
+        on_progress,
+    )
+    .await?;
+
+    if let Some(measured) = parse_loudnorm_json(&stderr) {
+        fx.measured = Some(measured);
+    } else {
+        eprintln!(
+            "warning: loudnorm pass-1 did not yield finite EBU R128 measurements; falling back to single-pass dynamic loudnorm"
+        );
+    }
+    Ok((Some(fx), true))
 }
 
 /// Execute an FFmpeg conversion task with real-time progress callback.
@@ -326,7 +426,7 @@ pub async fn run_ffmpeg_cancellable_with_info<F>(
     media_info: Option<&MediaInfo>,
     cancel: watch::Receiver<bool>,
     timeout: Option<Duration>,
-    on_progress: F,
+    mut on_progress: F,
 ) -> Result<(), FfmpegError>
 where
     F: FnMut(ProgressUpdate) + Send,
@@ -362,16 +462,33 @@ where
         std::borrow::Cow::Borrowed(task)
     };
 
+    let duration = effective_duration_secs(&effective_task);
+    let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
+
+    let (audio_fx, ran_pass1) = resolve_audio_fx_with_loudnorm_pass1(
+        ffmpeg,
+        &effective_task,
+        concat_file.as_deref(),
+        media_info,
+        duration,
+        cancel.clone(),
+        deadline,
+        timeout,
+        |mut p| {
+            p.percent = (p.percent * 0.20).clamp(0.0, 20.0);
+            on_progress(p);
+        },
+    )
+    .await?;
+
     let args = build_ffmpeg_args_with_options(
         &effective_task,
         caps,
         force_software,
         concat_file.as_deref(),
         media_info,
-        None,
+        audio_fx.as_ref(),
     );
-    let duration = effective_duration_secs(&effective_task);
-    let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
 
     let res = run_ffmpeg_args_cancellable(
         ffmpeg,
@@ -381,7 +498,12 @@ where
         cancel,
         deadline,
         timeout,
-        on_progress,
+        |mut p| {
+            if ran_pass1 {
+                p.percent = (20.0 + p.percent * 0.80).clamp(20.0, 100.0);
+            }
+            on_progress(p);
+        },
     )
     .await;
 
@@ -525,5 +647,194 @@ mod tests {
 
         let _ = std::fs::remove_file(&deterministic);
         assert_eq!(std::fs::read(&canary).unwrap(), b"ORIGINAL_CANARY_CONTENT");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_pass_loudnorm_runner_passes_measured_values_and_supports_pass1_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("invocations.log");
+        let stub = dir.path().join("fake-ffmpeg-loudnorm.sh");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{}"
+for arg in "$@"; do
+  case "$arg" in
+    *print_format=json*)
+      cat >&2 <<'EOF'
+[Parsed_loudnorm_0 @ 0x1]
+{{
+  "input_i" : "-20.50",
+  "input_tp" : "-3.00",
+  "input_lra" : "5.20",
+  "input_thresh" : "-30.80",
+  "target_offset" : "0.15"
+}}
+EOF
+      exit 0
+      ;;
+  esac
+done
+exit 0
+"#,
+            log_file.display()
+        );
+        std::fs::write(&stub, script).unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        let mut task = sample_merge_task(vec![dir.path().join("in.mp4")]);
+        task.output_path = dir.path().join("out.mp4");
+        task.duration_secs = Some(10.0);
+        task.edit.audio_fx = Some(mc_core::AudioEffectSpec {
+            volume_db: Some(2.0),
+            fade_in_secs: Some(0.5),
+            fade_out_secs: Some(1.0),
+            loudness_normalize: true,
+            target_lufs: Some(-14.0),
+            true_peak_db: Some(-1.0),
+            lra: Some(7.0),
+            ..Default::default()
+        });
+
+        let (_tx, rx) = watch::channel(false);
+        run_ffmpeg_cancellable(
+            stub.to_str().unwrap(),
+            &task,
+            &HardwareCaps::default(),
+            true,
+            rx,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        let lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(lines.len(), 2, "expected pass-1 + encode pass: {lines:?}");
+        assert!(
+            lines[0].contains("print_format=json"),
+            "pass1: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("measured_I=-20.50:measured_TP=-3.00:measured_LRA=5.20:measured_thresh=-30.80:offset=0.15:linear=true"),
+            "pass2: {}",
+            lines[1]
+        );
+
+        // Cancellation during pass 1 aborts before pass 2 runs.
+        let hang_stub = dir.path().join("fake-ffmpeg-pass1-hang.sh");
+        std::fs::write(&hang_stub, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&hang_stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hang_stub, perms).unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let cancel_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = tx.send(true);
+        });
+        let err = run_ffmpeg_cancellable(
+            hang_stub.to_str().unwrap(),
+            &task,
+            &HardwareCaps::default(),
+            true,
+            rx,
+            Some(Duration::from_secs(5)),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        cancel_handle.await.unwrap();
+        assert!(matches!(err, FfmpegError::Cancelled));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    async fn e2e_two_pass_loudnorm_gain_fades_and_pass1_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("sample.mp4");
+        let output = dir.path().join("normalized.mp4");
+
+        // Generate a 4-second synthetic clip with libx264 + aac (available on Windows CI).
+        let gen = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:size=160x90:rate=24:duration=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=4",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(
+            gen.status.success(),
+            "failed to generate sample clip: {}",
+            String::from_utf8_lossy(&gen.stderr)
+        );
+
+        let mut task = sample_merge_task(vec![input.clone()]);
+        task.output_path = output.clone();
+        task.duration_secs = Some(4.0);
+        task.edit.audio_fx = Some(mc_core::AudioEffectSpec {
+            volume_db: Some(3.0),
+            fade_in_secs: Some(0.5),
+            fade_out_secs: Some(0.5),
+            loudness_normalize: true,
+            target_lufs: Some(-16.0),
+            true_peak_db: Some(-1.5),
+            lra: Some(11.0),
+            ..Default::default()
+        });
+
+        let (_tx, rx) = watch::channel(false);
+        run_ffmpeg_cancellable(
+            "ffmpeg",
+            &task,
+            &HardwareCaps::default(),
+            true,
+            rx,
+            Some(Duration::from_secs(60)),
+            |_| {},
+        )
+        .await
+        .expect("two-pass loudnorm + gain + fades conversion should succeed");
+
+        let meta = std::fs::metadata(&output).expect("output file should exist");
+        assert!(meta.len() > 0, "output file should be non-empty");
+
+        // Verify cooperative cancellation aborts before/during pass 1.
+        let (tx, rx) = watch::channel(true);
+        let _ = tx;
+        let cancelled = run_ffmpeg_cancellable(
+            "ffmpeg",
+            &task,
+            &HardwareCaps::default(),
+            true,
+            rx,
+            Some(Duration::from_secs(10)),
+            |_| {},
+        )
+        .await;
+        assert!(matches!(cancelled, Err(FfmpegError::Cancelled)));
     }
 }

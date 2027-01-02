@@ -4,8 +4,8 @@ use crate::i18n::Lang;
 use crate::theme::ThemeMode;
 use crate::worker::{Export, Published};
 use mc_core::{
-    AudioCodec, CollisionPolicy, ConversionTask, CropSpec, EditSpec, HwAccelKind, MediaInfo,
-    OutputSpec, PostQueueAction, RotateMode, ScaleSpec, StreamSelection, SubtitleSpec,
+    AudioCodec, AudioEffectSpec, CollisionPolicy, ConversionTask, CropSpec, EditSpec, HwAccelKind,
+    MediaInfo, OutputSpec, PostQueueAction, RotateMode, ScaleSpec, StreamSelection, SubtitleSpec,
     SubtitleStyleSpec, TaskSource, TaskState, TextWatermarkSpec, TrimSpec, VideoCodec,
     WatermarkSpec,
 };
@@ -803,6 +803,13 @@ pub struct QuickEditState {
     pub rotate: RotateMode,
     pub speed: f64,
     pub volume: f64,
+    pub gain_db: f32,
+    pub fade_in: String,
+    pub fade_out: String,
+    pub loudnorm: bool,
+    pub target_lufs: String,
+    pub true_peak_db: String,
+    pub lra: String,
     pub subtitle_path: String,
     pub burn_sub: bool,
     pub sub_offset_ms: String,
@@ -845,6 +852,13 @@ impl Default for QuickEditState {
             rotate: RotateMode::None,
             speed: 1.0,
             volume: 1.0,
+            gain_db: 0.0,
+            fade_in: String::new(),
+            fade_out: String::new(),
+            loudnorm: false,
+            target_lufs: AudioEffectSpec::DEFAULT_TARGET_LUFS.to_string(),
+            true_peak_db: AudioEffectSpec::DEFAULT_TRUE_PEAK_DB.to_string(),
+            lra: AudioEffectSpec::DEFAULT_LRA.to_string(),
             subtitle_path: String::new(),
             burn_sub: false,
             sub_offset_ms: String::new(),
@@ -882,6 +896,10 @@ impl QuickEditState {
             || self.rotate != RotateMode::None
             || (self.speed - 1.0).abs() > 1e-3
             || (self.volume - 1.0).abs() > 1e-3
+            || self.gain_db.abs() > 1e-3
+            || !self.fade_in.trim().is_empty()
+            || !self.fade_out.trim().is_empty()
+            || self.loudnorm
             || !self.subtitle_path.trim().is_empty()
             || self.burn_sub
             || !self.sub_offset_ms.trim().is_empty()
@@ -1242,6 +1260,100 @@ impl QuickEditState {
         };
 
         let duration = end.or(info.duration_secs).map(|d| (d - start) / self.speed);
+        let audio_fx = if !self.strip_audio {
+            if !self.gain_db.is_finite() || !(-60.0..=60.0).contains(&self.gain_db) {
+                return Err((
+                    "gain_db",
+                    l.text(
+                        "增益范围须在 -60 到 +60 dB 之间。",
+                        "Gain must be between -60 and +60 dB.",
+                    ),
+                ));
+            }
+            let fade_in = seconds(&self.fade_in, "fade_in")?;
+            let fade_out = seconds(&self.fade_out, "fade_out")?;
+            if let Some(dur) = duration.filter(|d| d.is_finite() && *d > 0.0) {
+                let total_fade = fade_in.unwrap_or(0.0) + fade_out.unwrap_or(0.0);
+                if total_fade > dur + 1e-6 {
+                    return Err((
+                        "fade_out",
+                        l.text(
+                            "淡入与淡出时长之和不能超过成片时长。",
+                            "Fade-in plus fade-out cannot exceed output duration.",
+                        ),
+                    ));
+                }
+            }
+            let (target_lufs, true_peak_db, lra) = if self.loudnorm {
+                let parse_f32_range = |raw: &str,
+                                       default: f32,
+                                       min: f32,
+                                       max: f32,
+                                       key: &'static str,
+                                       msg: &'static str| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Ok(Some(default));
+                    }
+                    trimmed
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (min..=max).contains(v))
+                        .map(Some)
+                        .ok_or((key, msg))
+                };
+                let lufs = parse_f32_range(
+                    &self.target_lufs,
+                    AudioEffectSpec::DEFAULT_TARGET_LUFS,
+                    -70.0,
+                    -5.0,
+                    "target_lufs",
+                    l.text(
+                        "目标响度须在 -70 到 -5 LUFS 之间。",
+                        "Target LUFS must be between -70 and -5.",
+                    ),
+                )?;
+                let tp = parse_f32_range(
+                    &self.true_peak_db,
+                    AudioEffectSpec::DEFAULT_TRUE_PEAK_DB,
+                    -9.0,
+                    0.0,
+                    "true_peak",
+                    l.text(
+                        "真峰值须在 -9 到 0 dBTP 之间。",
+                        "True peak must be between -9 and 0 dBTP.",
+                    ),
+                )?;
+                let lra_val = parse_f32_range(
+                    &self.lra,
+                    AudioEffectSpec::DEFAULT_LRA,
+                    1.0,
+                    50.0,
+                    "lra",
+                    l.text(
+                        "响度范围 (LRA) 须在 1 到 50 LU 之间。",
+                        "LRA must be between 1 and 50 LU.",
+                    ),
+                )?;
+                (lufs, tp, lra_val)
+            } else {
+                (None, None, None)
+            };
+            let spec = AudioEffectSpec {
+                volume_db: (self.gain_db.abs() > 1e-3).then_some(self.gain_db),
+                volume_multiplier: None,
+                fade_in_secs: fade_in.filter(|d| *d > 0.0),
+                fade_out_secs: fade_out.filter(|d| *d > 0.0),
+                loudness_normalize: self.loudnorm,
+                target_lufs,
+                true_peak_db,
+                lra,
+            };
+            (!spec.is_identity()).then_some(spec)
+        } else {
+            None
+        };
+
         Ok((
             EditSpec {
                 streams: self.streams.clone(),
@@ -1265,6 +1377,7 @@ impl QuickEditState {
                 text_watermark,
                 strip_audio: self.strip_audio,
                 strip_metadata: self.strip_metadata,
+                audio_fx,
             },
             duration,
         ))
@@ -2389,6 +2502,29 @@ impl AppState {
             self.quick_edit.rotate = t.edit.rotate;
             self.quick_edit.speed = t.edit.speed.unwrap_or(1.0);
             self.quick_edit.volume = t.edit.volume.unwrap_or(1.0);
+            if let Some(fx) = &t.edit.audio_fx {
+                self.quick_edit.gain_db = fx.volume_db.unwrap_or(0.0);
+                self.quick_edit.fade_in = fx
+                    .fade_in_secs
+                    .filter(|d| *d > 0.0)
+                    .map(|d| d.to_string())
+                    .unwrap_or_default();
+                self.quick_edit.fade_out = fx
+                    .fade_out_secs
+                    .filter(|d| *d > 0.0)
+                    .map(|d| d.to_string())
+                    .unwrap_or_default();
+                self.quick_edit.loudnorm = fx.loudness_normalize;
+                self.quick_edit.target_lufs = fx
+                    .target_lufs
+                    .unwrap_or(AudioEffectSpec::DEFAULT_TARGET_LUFS)
+                    .to_string();
+                self.quick_edit.true_peak_db = fx
+                    .true_peak_db
+                    .unwrap_or(AudioEffectSpec::DEFAULT_TRUE_PEAK_DB)
+                    .to_string();
+                self.quick_edit.lra = fx.lra.unwrap_or(AudioEffectSpec::DEFAULT_LRA).to_string();
+            }
             self.quick_edit.strip_audio = t.edit.strip_audio;
             self.quick_edit.strip_metadata = t.edit.strip_metadata;
             self.navigate(AppView::QuickEdit);
