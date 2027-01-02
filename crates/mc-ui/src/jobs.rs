@@ -428,6 +428,20 @@ impl AppState {
                 }
             }
             StreamsProbed { request, result } => self.finish_stream_probe(request, result),
+            PreviewFrameReady {
+                request,
+                filtered,
+                result,
+            } => self
+                .quick_edit
+                .finish_preview_frame(request, filtered, result),
+            WatermarkImageReady {
+                request,
+                path,
+                result,
+            } => self
+                .quick_edit
+                .finish_watermark_image(request, &path, result),
             MetadataLoaded(id, input, result) => self.metadata.finish(id, input, result),
             Exported(view, id, result) if self.exporting.get(&view) == Some(&id) => {
                 self.exporting.remove(&view);

@@ -53,7 +53,11 @@ pub use streams::{
     is_bitmap_subtitle_codec, probe_task_input, validate_stream_selection, SubtitleIncompatibility,
 };
 pub use subtitles::{shift_ass_bytes, shift_srt_vtt_bytes, shift_subtitle_file};
-pub use thumb::{build_thumbnail_args, extract_thumbnail_frame};
+pub use thumb::{
+    build_filtered_preview_frame_args, build_image_rgba_args, build_preview_frame_args,
+    build_thumbnail_args, extract_filtered_preview_frame, extract_image_rgba,
+    extract_preview_frame, extract_thumbnail_frame, parse_pam_rgba, PreviewFrame,
+};
 pub use two_pass::{
     build_two_pass_args, estimate_output_size_bytes, null_sink, run_ffmpeg_two_pass,
     run_two_pass_cancellable, validate_two_pass_codec,

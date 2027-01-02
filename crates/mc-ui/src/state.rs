@@ -9,7 +9,7 @@ use mc_core::{
     SubtitleStyleSpec, TaskSource, TaskState, TextWatermarkSpec, TrimSpec, VideoCodec,
     WatermarkSpec,
 };
-use mc_ffmpeg::HardwareCaps;
+use mc_ffmpeg::{HardwareCaps, PreviewFrame};
 use mc_media_tools::{
     GifOptions, ImageConvertOptions, ImageResizeMode, MediaTagEdits, MediaTags, OutputImageFormat,
     TagEdit, WaveformOptions,
@@ -22,6 +22,176 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const PREVIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+pub const QUICK_EDIT_PREVIEW_DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Wrapper around `egui::TextureHandle` that implements `Debug` so `QuickEditState`
+/// remains `Debug + Clone`.
+#[derive(Clone)]
+pub struct PreviewTexture(pub eframe::egui::TextureHandle);
+
+impl std::fmt::Debug for PreviewTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PreviewTexture")
+            .field(&self.0.size())
+            .finish()
+    }
+}
+
+/// Identifies a unique QuickEdit source-frame preview request so unchanged inputs
+/// do not trigger redundant FFmpeg extractions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewRequestKey {
+    pub input: PathBuf,
+    pub timestamp_ms: u64,
+    pub rotate: RotateMode,
+    pub video_stream_index: Option<u32>,
+}
+
+/// 9-point watermark placement presets modeled on Shutter Encoder's `VideoPlayerOverlay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatermarkAnchor {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    Center,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl WatermarkAnchor {
+    pub const GRID: [[WatermarkAnchor; 3]; 3] = [
+        [Self::TopLeft, Self::TopCenter, Self::TopRight],
+        [Self::MiddleLeft, Self::Center, Self::MiddleRight],
+        [Self::BottomLeft, Self::BottomCenter, Self::BottomRight],
+    ];
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::TopLeft => "↖",
+            Self::TopCenter => "↑",
+            Self::TopRight => "↗",
+            Self::MiddleLeft => "←",
+            Self::Center => "·",
+            Self::MiddleRight => "→",
+            Self::BottomLeft => "↙",
+            Self::BottomCenter => "↓",
+            Self::BottomRight => "↘",
+        }
+    }
+
+    pub fn label(self, l: Lang) -> &'static str {
+        match self {
+            Self::TopLeft => l.text("左上", "Top-left"),
+            Self::TopCenter => l.text("正上", "Top-center"),
+            Self::TopRight => l.text("右上", "Top-right"),
+            Self::MiddleLeft => l.text("左中", "Middle-left"),
+            Self::Center => l.text("居中", "Center"),
+            Self::MiddleRight => l.text("右中", "Middle-right"),
+            Self::BottomLeft => l.text("左下", "Bottom-left"),
+            Self::BottomCenter => l.text("正下", "Bottom-center"),
+            Self::BottomRight => l.text("右下", "Bottom-right"),
+        }
+    }
+}
+
+/// Compute frame dimensions after applying `RotateMode`.
+pub fn rotated_frame_dimensions(width: u32, height: u32, rotate: RotateMode) -> (u32, u32) {
+    if matches!(rotate, RotateMode::Cw90 | RotateMode::Cw270) {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+/// Snap and clamp a candidate crop rectangle into positive even dimensions
+/// strictly within `frame_w × frame_h`.
+pub fn snap_crop_spec(
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<CropSpec> {
+    if frame_w < 2 || frame_h < 2 {
+        return None;
+    }
+    let max_even_w = frame_w - (frame_w % 2);
+    let max_even_h = frame_h - (frame_h % 2);
+    let snap_even_dim = |val: i64, max_even: u32| -> u32 {
+        let clamped = val.clamp(2, max_even as i64) as u32;
+        ((clamped + 1) & !1).min(max_even).max(2)
+    };
+    let w = snap_even_dim(width, max_even_w);
+    let h = snap_even_dim(height, max_even_h);
+    let max_x = frame_w.saturating_sub(w);
+    let max_y = frame_h.saturating_sub(h);
+    let snap_even_pos = |val: i64, max_pos: u32| -> u32 {
+        let clamped = val.clamp(0, max_pos as i64) as u32;
+        (clamped & !1).min(max_pos)
+    };
+    Some(CropSpec {
+        x: snap_even_pos(x, max_x),
+        y: snap_even_pos(y, max_y),
+        width: w,
+        height: h,
+    })
+}
+
+/// Compute `(x, y)` watermark coordinates for a 9-point preset within `frame_w × frame_h`.
+pub fn watermark_preset_position(
+    anchor: WatermarkAnchor,
+    frame_w: u32,
+    frame_h: u32,
+    wm_w: u32,
+    wm_h: u32,
+    margin: u32,
+) -> (u32, u32) {
+    let max_x = frame_w.saturating_sub(wm_w);
+    let max_y = frame_h.saturating_sub(wm_h);
+    let x = match anchor {
+        WatermarkAnchor::TopLeft | WatermarkAnchor::MiddleLeft | WatermarkAnchor::BottomLeft => {
+            margin.min(max_x)
+        }
+        WatermarkAnchor::TopCenter | WatermarkAnchor::Center | WatermarkAnchor::BottomCenter => {
+            max_x / 2
+        }
+        WatermarkAnchor::TopRight | WatermarkAnchor::MiddleRight | WatermarkAnchor::BottomRight => {
+            max_x.saturating_sub(margin)
+        }
+    };
+    let y = match anchor {
+        WatermarkAnchor::TopLeft | WatermarkAnchor::TopCenter | WatermarkAnchor::TopRight => {
+            margin.min(max_y)
+        }
+        WatermarkAnchor::MiddleLeft | WatermarkAnchor::Center | WatermarkAnchor::MiddleRight => {
+            max_y / 2
+        }
+        WatermarkAnchor::BottomLeft
+        | WatermarkAnchor::BottomCenter
+        | WatermarkAnchor::BottomRight => max_y.saturating_sub(margin),
+    };
+    (x, y)
+}
+
+/// Format a non-negative timestamp in seconds with up to 3 decimal places, trimming trailing zeros.
+pub fn format_timestamp_secs(secs: f64) -> String {
+    let clamped = if secs.is_finite() && secs > 0.0 {
+        secs
+    } else {
+        0.0
+    };
+    let s = format!("{clamped:.3}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() {
+        "0".into()
+    } else {
+        trimmed.into()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppView {
@@ -819,6 +989,9 @@ pub struct QuickEditState {
     pub strip_audio: bool,
     pub strip_metadata: bool,
     pub watermark_path: String,
+    pub watermark_x: String,
+    pub watermark_y: String,
+    pub watermark_opacity: f32,
     pub text_wm_text: String,
     pub text_wm_font_path: String,
     pub text_wm_font_size: u16,
@@ -829,6 +1002,18 @@ pub struct QuickEditState {
     pub text_wm_shadow: bool,
     pub thumb_timestamp: String,
     pub streams: StreamSelection,
+    pub preview_time: f64,
+    pub preview_request: Option<Uuid>,
+    pub preview_pending: Option<(Instant, PreviewRequestKey)>,
+    pub preview_key: Option<PreviewRequestKey>,
+    pub preview_frame: Option<PreviewFrame>,
+    pub preview_texture: Option<PreviewTexture>,
+    pub preview_error: Option<String>,
+    pub preview_filtered: bool,
+    pub watermark_request: Option<Uuid>,
+    pub watermark_loaded_path: Option<PathBuf>,
+    pub watermark_frame: Option<PreviewFrame>,
+    pub watermark_texture: Option<PreviewTexture>,
 }
 
 impl Default for QuickEditState {
@@ -868,6 +1053,9 @@ impl Default for QuickEditState {
             strip_audio: false,
             strip_metadata: false,
             watermark_path: String::new(),
+            watermark_x: "16".into(),
+            watermark_y: "16".into(),
+            watermark_opacity: 0.9,
             text_wm_text: String::new(),
             text_wm_font_path: String::new(),
             text_wm_font_size: 24,
@@ -878,6 +1066,18 @@ impl Default for QuickEditState {
             text_wm_shadow: false,
             thumb_timestamp: "1.0".into(),
             streams: StreamSelection::default(),
+            preview_time: 0.0,
+            preview_request: None,
+            preview_pending: None,
+            preview_key: None,
+            preview_frame: None,
+            preview_texture: None,
+            preview_error: None,
+            preview_filtered: false,
+            watermark_request: None,
+            watermark_loaded_path: None,
+            watermark_frame: None,
+            watermark_texture: None,
         }
     }
 }
@@ -964,6 +1164,67 @@ impl QuickEditState {
         output
     }
 
+    pub fn clear_preview_runtime_state(&mut self) {
+        self.preview_request = None;
+        self.preview_pending = None;
+        self.preview_key = None;
+        self.preview_frame = None;
+        self.preview_texture = None;
+        self.preview_error = None;
+        self.preview_filtered = false;
+        self.watermark_request = None;
+        self.watermark_loaded_path = None;
+        self.watermark_frame = None;
+        self.watermark_texture = None;
+    }
+
+    pub fn finish_preview_frame(
+        &mut self,
+        request: Uuid,
+        filtered: bool,
+        result: Result<PreviewFrame, String>,
+    ) {
+        if self.preview_request != Some(request) {
+            return;
+        }
+        self.preview_request = None;
+        match result {
+            Ok(frame) => {
+                self.preview_frame = Some(frame);
+                self.preview_texture = None;
+                self.preview_error = None;
+                self.preview_filtered = filtered;
+            }
+            Err(err) => {
+                self.preview_error = Some(err);
+            }
+        }
+    }
+
+    pub fn finish_watermark_image(
+        &mut self,
+        request: Uuid,
+        path: &Path,
+        result: Result<PreviewFrame, String>,
+    ) {
+        if self.watermark_request != Some(request) || Path::new(self.watermark_path.trim()) != path
+        {
+            return;
+        }
+        self.watermark_request = None;
+        self.watermark_loaded_path = Some(path.to_path_buf());
+        match result {
+            Ok(frame) => {
+                self.watermark_frame = Some(frame);
+                self.watermark_texture = None;
+            }
+            Err(_) => {
+                self.watermark_frame = None;
+                self.watermark_texture = None;
+            }
+        }
+    }
+
     pub fn change_source(&mut self) {
         let dirty = self.has_edits();
         let snapshot = if dirty {
@@ -971,6 +1232,7 @@ impl QuickEditState {
             snap.undo_snapshot = None;
             snap.changed_source = false;
             snap.copy_error_shown = false;
+            snap.clear_preview_runtime_state();
             if !self.committed_input_path.is_empty() {
                 snap.input_path = self.committed_input_path.clone();
             }
@@ -999,6 +1261,7 @@ impl QuickEditState {
         *self = *snap;
         self.changed_source = false;
         self.undo_snapshot = None;
+        self.clear_preview_runtime_state();
         self.committed_input_path = self.input_path.trim().to_string();
         true
     }
@@ -1215,11 +1478,39 @@ impl QuickEditState {
                     ),
                 ));
             }
+            let parse_coord =
+                |raw: &str, key: &'static str| -> Result<u32, (&'static str, &'static str)> {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Ok(0);
+                    }
+                    trimmed.parse::<u32>().map_err(|_| {
+                        (
+                            key,
+                            l.text(
+                                "水印坐标须为非负整数。",
+                                "Watermark coordinates must be non-negative integers.",
+                            ),
+                        )
+                    })
+                };
+            let x = parse_coord(&self.watermark_x, "watermark_x")?;
+            let y = parse_coord(&self.watermark_y, "watermark_y")?;
+            if !self.watermark_opacity.is_finite() || !(0.0..=1.0).contains(&self.watermark_opacity)
+            {
+                return Err((
+                    "watermark_opacity",
+                    l.text(
+                        "水印不透明度范围为 0–100%。",
+                        "Watermark opacity must be between 0% and 100%.",
+                    ),
+                ));
+            }
             Some(WatermarkSpec {
                 image_path: PathBuf::from(self.watermark_path.trim()),
-                x: 16,
-                y: 16,
-                opacity: 0.9,
+                x,
+                y,
+                opacity: self.watermark_opacity,
             })
         } else {
             None
@@ -2319,6 +2610,7 @@ impl AppState {
             if let Some(trim) = &t.edit.trim {
                 self.quick_edit.trim_start = trim.start_secs.to_string();
                 self.quick_edit.trim_end = trim.end_secs.map(|v| v.to_string()).unwrap_or_default();
+                self.quick_edit.preview_time = trim.start_secs.max(0.0);
             }
             if let Some(c) = &t.edit.crop {
                 self.quick_edit.crop = format!("{}:{}:{}:{}", c.x, c.y, c.width, c.height);
@@ -2329,6 +2621,9 @@ impl AppState {
             }
             if let Some(w) = &t.edit.watermark {
                 self.quick_edit.watermark_path = w.image_path.display().to_string();
+                self.quick_edit.watermark_x = w.x.to_string();
+                self.quick_edit.watermark_y = w.y.to_string();
+                self.quick_edit.watermark_opacity = w.opacity.clamp(0.0, 1.0);
             }
             if let Some(s) = &t.edit.subtitle {
                 self.quick_edit.subtitle_path = s.path.display().to_string();
@@ -2896,6 +3191,183 @@ mod tests {
         assert!(q.undo_source_change());
         assert_eq!(q.input_path, "a.mp4");
         assert!(q.strip_metadata);
+    }
+
+    #[test]
+    fn preview_frame_and_watermark_ignore_stale_requests_and_clear_on_source_change() {
+        let mut q = QuickEditState {
+            input_path: "clip.mp4".into(),
+            committed_input_path: "clip.mp4".into(),
+            watermark_path: "logo.png".into(),
+            ..Default::default()
+        };
+        let stale_id = Uuid::new_v4();
+        let active_id = Uuid::new_v4();
+        q.preview_request = Some(active_id);
+
+        let stale_frame = PreviewFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![1; 16],
+        };
+        let active_frame = PreviewFrame {
+            width: 4,
+            height: 2,
+            rgba: vec![2; 32],
+        };
+        q.finish_preview_frame(stale_id, false, Ok(stale_frame));
+        assert!(q.preview_frame.is_none());
+        assert_eq!(q.preview_request, Some(active_id));
+
+        q.finish_preview_frame(active_id, true, Ok(active_frame.clone()));
+        assert_eq!(q.preview_frame, Some(active_frame));
+        assert!(q.preview_filtered);
+        assert!(q.preview_request.is_none());
+
+        let wm_old = Uuid::new_v4();
+        let wm_cur = Uuid::new_v4();
+        q.watermark_request = Some(wm_cur);
+        q.finish_watermark_image(
+            wm_old,
+            Path::new("logo.png"),
+            Ok(PreviewFrame {
+                width: 2,
+                height: 2,
+                rgba: vec![0; 16],
+            }),
+        );
+        assert!(q.watermark_frame.is_none());
+        q.finish_watermark_image(
+            wm_cur,
+            Path::new("other.png"),
+            Ok(PreviewFrame {
+                width: 2,
+                height: 2,
+                rgba: vec![0; 16],
+            }),
+        );
+        assert!(q.watermark_frame.is_none());
+        let wm_frame = PreviewFrame {
+            width: 8,
+            height: 4,
+            rgba: vec![255; 128],
+        };
+        q.finish_watermark_image(wm_cur, Path::new("logo.png"), Ok(wm_frame.clone()));
+        assert_eq!(q.watermark_frame, Some(wm_frame));
+
+        q.input_path = "next.mp4".into();
+        q.change_source();
+        assert!(q.preview_frame.is_none());
+        assert!(q.preview_request.is_none());
+        assert!(!q.preview_filtered);
+        assert!(q.watermark_frame.is_none());
+    }
+
+    #[test]
+    fn snap_crop_spec_always_passes_validation_for_all_rotate_modes() {
+        let info = mc_ffmpeg::parse_ffprobe_json(
+            Path::new("clip.mp4"),
+            br#"{"format":{"duration":"8"},"streams":[{"index":0,"codec_type":"video","width":640,"height":360}]}"#,
+        )
+        .unwrap();
+        for rotate in [
+            RotateMode::None,
+            RotateMode::Cw90,
+            RotateMode::Cw180,
+            RotateMode::Cw270,
+            RotateMode::HFlip,
+            RotateMode::VFlip,
+        ] {
+            let (rw, rh) = rotated_frame_dimensions(640, 360, rotate);
+            for (x, y, w, h) in [
+                (-10, -5, 101, 73),
+                (17, 23, 5000, 5000),
+                (rw as i64 - 1, rh as i64 - 1, 1, 1),
+                (33, 41, 199, 145),
+            ] {
+                let snapped = snap_crop_spec(x, y, w, h, rw, rh).unwrap();
+                assert_eq!(snapped.width % 2, 0);
+                assert_eq!(snapped.height % 2, 0);
+                assert!(snapped.width >= 2 && snapped.height >= 2);
+                assert!(snapped.x + snapped.width <= rw);
+                assert!(snapped.y + snapped.height <= rh);
+
+                let q = QuickEditState {
+                    source_info: StreamProbe::Ready(info.clone()),
+                    rotate,
+                    crop: format!(
+                        "{}:{}:{}:{}",
+                        snapped.x, snapped.y, snapped.width, snapped.height
+                    ),
+                    ..Default::default()
+                };
+                q.validate(true, Lang::EnUs)
+                    .expect("snapped crop must pass validation");
+            }
+        }
+    }
+
+    #[test]
+    fn watermark_presets_validation_and_open_task_round_trip() {
+        assert_eq!(
+            watermark_preset_position(WatermarkAnchor::TopLeft, 1920, 1080, 100, 50, 16),
+            (16, 16)
+        );
+        assert_eq!(
+            watermark_preset_position(WatermarkAnchor::Center, 1920, 1080, 100, 50, 16),
+            (910, 515)
+        );
+        assert_eq!(
+            watermark_preset_position(WatermarkAnchor::BottomRight, 1920, 1080, 100, 50, 16),
+            (1804, 1014)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let wm_file = dir.path().join("logo.png");
+        std::fs::write(&wm_file, b"png").unwrap();
+        let info = mc_ffmpeg::parse_ffprobe_json(
+            Path::new("clip.mp4"),
+            br#"{"format":{"duration":"10"},"streams":[{"index":0,"codec_type":"video","width":1280,"height":720}]}"#,
+        )
+        .unwrap();
+
+        let mut q = QuickEditState {
+            source_info: StreamProbe::Ready(info),
+            watermark_path: wm_file.display().to_string(),
+            watermark_x: "bad".into(),
+            watermark_y: "24".into(),
+            watermark_opacity: 0.7,
+            ..Default::default()
+        };
+        assert_eq!(q.validate(true, Lang::EnUs).unwrap_err().0, "watermark_x");
+
+        q.watermark_x = "42".into();
+        q.watermark_y = "-5".into();
+        assert_eq!(q.validate(true, Lang::EnUs).unwrap_err().0, "watermark_y");
+
+        q.watermark_y = "24".into();
+        q.watermark_opacity = 1.5;
+        assert_eq!(
+            q.validate(true, Lang::EnUs).unwrap_err().0,
+            "watermark_opacity"
+        );
+
+        q.watermark_opacity = 0.7;
+        let (edit, _) = q.validate(true, Lang::EnUs).unwrap();
+        let wm = edit.watermark.as_ref().unwrap();
+        assert_eq!(wm.x, 42);
+        assert_eq!(wm.y, 24);
+        assert!((wm.opacity - 0.7).abs() < 1e-5);
+
+        let mut app = AppState::default();
+        app.add_files(vec![PathBuf::from("clip.mp4")]);
+        app.tasks[0].edit = edit;
+        let id = app.tasks[0].id;
+        app.open_task_in_quick_edit(id);
+        assert_eq!(app.quick_edit.watermark_path, wm_file.display().to_string());
+        assert_eq!(app.quick_edit.watermark_x, "42");
+        assert_eq!(app.quick_edit.watermark_y, "24");
+        assert!((app.quick_edit.watermark_opacity - 0.7).abs() < 1e-5);
     }
 
     #[test]
