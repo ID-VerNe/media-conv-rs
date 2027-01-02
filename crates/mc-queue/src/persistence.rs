@@ -61,3 +61,66 @@ pub(crate) async fn load_queue_file(
     }
     Ok((persisted.tasks, persisted.history))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_core::{
+        AudioCodec, AudioEffectSpec, ColorMode, FrameRateMode, HwAccelKind, OutputSpec, VideoCodec,
+    };
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn queue_persistence_preserves_audio_fx_and_loads_legacy_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+
+        let mut task = ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            OutputSpec {
+                container: "mp4".into(),
+                video_codec: VideoCodec::H264,
+                audio_codec: AudioCodec::Aac,
+                crf: Some(23),
+                video_bitrate_kbps: None,
+                audio_bitrate_kbps: None,
+                sample_rate_hz: None,
+                channels: None,
+                fps: None,
+                pixel_format: None,
+                faststart: true,
+                hw_accel: HwAccelKind::Software,
+                encoder_preset: None,
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
+            },
+        );
+        // Save without audio_fx and verify key is omitted (backward compatible).
+        save_queue_file(&path, vec![task.clone()], vec![])
+            .await
+            .unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("audio_fx"), "None audio_fx should be omitted");
+        let (loaded, _) = load_queue_file(&path).await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].edit.audio_fx.is_none());
+
+        // Save with full AudioEffectSpec and verify round-trip.
+        task.edit.audio_fx = Some(AudioEffectSpec {
+            volume_db: Some(3.5),
+            volume_multiplier: None,
+            fade_in_secs: Some(0.5),
+            fade_out_secs: Some(1.5),
+            loudness_normalize: true,
+            target_lufs: Some(-14.0),
+            true_peak_db: Some(-1.0),
+            lra: Some(7.0),
+        });
+        save_queue_file(&path, vec![task.clone()], vec![])
+            .await
+            .unwrap();
+        let (loaded, _) = load_queue_file(&path).await.unwrap();
+        assert_eq!(loaded[0].edit.audio_fx, task.edit.audio_fx);
+    }
+}
