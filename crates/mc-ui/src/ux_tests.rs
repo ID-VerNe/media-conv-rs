@@ -2414,3 +2414,91 @@ fn power_countdown_modal_opens_on_successful_batch_and_can_be_cancelled() {
         .receive(UiEvent::BatchEnded(run2, vec![cancelled_job]));
     assert!(s.app.power_countdown.is_none());
 }
+
+#[test]
+fn quick_edit_and_convert_persist_audio_fx_and_disable_when_strip_audio_enabled() {
+    let mut s = Screen::new();
+    s.app.add_files(vec![PathBuf::from("podcast.mp4")]);
+    let task_id = s.app.tasks[0].id;
+    s.app.tasks[0].stream_probe = probe();
+
+    // 1. Open task in Quick Edit, configure gain, fades, and -14 LUFS preset, then Apply.
+    s.app.open_task_in_quick_edit(task_id);
+    s.app.quick_edit.gain_db = 4.5;
+    s.app.quick_edit.fade_in = "0.5".into();
+    s.app.quick_edit.fade_out = "1.5".into();
+    s.app.quick_edit.loudnorm = true;
+    s.click("-14 LUFS");
+    assert_eq!(s.app.quick_edit.target_lufs, "-14.0");
+    assert_eq!(s.app.quick_edit.true_peak_db, "-1.0");
+    assert_eq!(s.app.quick_edit.lra, "7.0");
+
+    // Validation rejects fade_in + fade_out exceeding effective duration (5s).
+    s.app.quick_edit.fade_in = "3.0".into();
+    s.app.quick_edit.fade_out = "3.0".into();
+    assert_eq!(
+        s.app.quick_edit.validate(true, Lang::EnUs).unwrap_err().0,
+        "fade_out"
+    );
+    s.app.quick_edit.fade_in = "0.5".into();
+    s.app.quick_edit.fade_out = "1.5".into();
+
+    // Apply to original task and confirm ConversionTask persists AudioEffectSpec.
+    s.click("Apply to original task");
+    let built = s.app.build_conversion_task(&s.app.tasks[0]).unwrap();
+    let fx = built
+        .edit
+        .audio_fx
+        .as_ref()
+        .expect("ConversionTask should persist AudioEffectSpec from Quick Edit");
+    assert_eq!(fx.volume_db, Some(4.5));
+    assert_eq!(fx.fade_in_secs, Some(0.5));
+    assert_eq!(fx.fade_out_secs, Some(1.5));
+    assert!(fx.loudness_normalize);
+    assert_eq!(fx.target_lufs, Some(-14.0));
+    assert_eq!(fx.true_peak_db, Some(-1.0));
+    assert_eq!(fx.lra, Some(7.0));
+
+    // 2. In Convert view, expand Audio Effects, switch preset to -23 LUFS, and verify persistence.
+    s.app.navigate(AppView::Convert);
+    s.click("Audio Effects (+4.5 dB · in 0.5s · out 1.5s · -14 LUFS)");
+    s.click("-23 LUFS");
+    let built_after_convert = s.app.build_conversion_task(&s.app.tasks[0]).unwrap();
+    let fx_convert = built_after_convert
+        .edit
+        .audio_fx
+        .as_ref()
+        .expect("Convert should persist updated AudioEffectSpec");
+    assert_eq!(fx_convert.target_lufs, Some(-23.0));
+    assert_eq!(fx_convert.true_peak_db, Some(-1.0));
+    assert_eq!(fx_convert.lra, Some(11.0));
+
+    // 3. When strip_audio is enabled in Convert, audio effect controls are disabled.
+    s.app.tasks[0].edit.strip_audio = true;
+    let convert_out = s.frame(vec![]);
+    let convert_tree = convert_out.platform_output.accesskit_update.unwrap();
+    let convert_ln = convert_tree
+        .nodes
+        .iter()
+        .find_map(|(_, n)| (n.label() == Some("Loudness Normalization (EBU R128)")).then_some(n))
+        .expect("Convert loudnorm checkbox should be present");
+    assert!(
+        convert_ln.is_disabled(),
+        "Convert audio effect controls must be disabled when strip_audio is enabled"
+    );
+
+    // 4. When strip_audio is enabled in Quick Edit, audio effect controls are disabled.
+    s.app.open_task_in_quick_edit(task_id);
+    assert!(s.app.quick_edit.strip_audio);
+    let edit_out = s.frame(vec![]);
+    let edit_tree = edit_out.platform_output.accesskit_update.unwrap();
+    let edit_ln = edit_tree
+        .nodes
+        .iter()
+        .find_map(|(_, n)| (n.label() == Some("Loudness Normalization (EBU R128)")).then_some(n))
+        .expect("Quick Edit loudnorm checkbox should be present");
+    assert!(
+        edit_ln.is_disabled(),
+        "Quick Edit audio effect controls must be disabled when strip_audio is enabled"
+    );
+}
