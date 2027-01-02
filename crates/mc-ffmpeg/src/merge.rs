@@ -389,6 +389,7 @@ impl MergeCheck {
             video_streams,
             audio_streams: Vec::new(),
             subtitle_streams: Vec::new(),
+            chapters: Vec::new(),
         }
     }
 

@@ -50,7 +50,8 @@ pub use runner::{
 pub use streams::{
     build_extract_audio_args, build_extract_subtitle_args, build_stream_map_args,
     check_subtitle_compatibility, extract_audio_stream, extract_subtitle_stream,
-    is_bitmap_subtitle_codec, probe_task_input, validate_stream_selection, SubtitleIncompatibility,
+    has_explicit_stream_maps, is_bitmap_subtitle_codec, probe_task_input, resolve_track_rules,
+    validate_stream_selection, SubtitleIncompatibility,
 };
 pub use subtitles::{shift_ass_bytes, shift_srt_vtt_bytes, shift_subtitle_file};
 pub use thumb::{build_thumbnail_args, extract_thumbnail_frame};

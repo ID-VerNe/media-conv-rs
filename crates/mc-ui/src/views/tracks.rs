@@ -254,7 +254,15 @@ impl TrackPicker<'_> {
                         }
                     }
                     for a in &info.audio_streams {
-                        let mut label = track_label(a.index, &a.codec_name, a.language.as_deref());
+                        let mut label = track_label_with_meta(
+                            lang,
+                            a.index,
+                            &a.codec_name,
+                            a.language.as_deref(),
+                            a.title.as_deref(),
+                            a.is_default,
+                            a.is_forced,
+                        );
                         if let Some(channels) = a.channels {
                             label.push_str(&format!("  {channels}ch"));
                         }
@@ -267,15 +275,36 @@ impl TrackPicker<'_> {
                             {
                                 edited = true;
                             }
-                        } else if track_checkbox(
-                            ui,
-                            &mut selected.audio_indices,
-                            a.index,
-                            &label,
-                            format!("{section} {label} {input_display}"),
-                            true,
-                        ) {
-                            edited = true;
+                        } else {
+                            if track_checkbox(
+                                ui,
+                                &mut selected.audio_indices,
+                                a.index,
+                                &label,
+                                format!("{section} {label} {input_display}"),
+                                true,
+                            ) {
+                                if !selected.audio_indices.contains(&a.index)
+                                    && selected.default_audio_stream == Some(a.index)
+                                {
+                                    selected.default_audio_stream = None;
+                                }
+                                edited = true;
+                            }
+                            if selected.audio_indices.contains(&a.index) {
+                                let is_def = selected.default_audio_stream == Some(a.index);
+                                let def_badge = tr(lang, "tracks.badge_default");
+                                if super::named(
+                                    ui.selectable_label(is_def, format!("[{def_badge}]")),
+                                    format!("{def_badge} {section} #{} {input_display}", a.index),
+                                )
+                                .clicked()
+                                {
+                                    selected.default_audio_stream =
+                                        if is_def { None } else { Some(a.index) };
+                                    edited = true;
+                                }
+                            }
                         }
                     }
                 });
@@ -303,7 +332,15 @@ impl TrackPicker<'_> {
                     section,
                     |ui, _| {
                         for s in &info.subtitle_streams {
-                            let label = track_label(s.index, &s.codec_name, s.language.as_deref());
+                            let label = track_label_with_meta(
+                                lang,
+                                s.index,
+                                &s.codec_name,
+                                s.language.as_deref(),
+                                s.title.as_deref(),
+                                s.is_default,
+                                s.is_forced,
+                            );
                             let incompat = check_subtitle_compatibility(
                                 &s.codec_name,
                                 self.output,
@@ -330,12 +367,57 @@ impl TrackPicker<'_> {
                                     a11y_label,
                                     enabled,
                                 ) {
-                                    if selected.subtitle_indices.contains(&s.index)
-                                        && selected.burn_subtitle_index == Some(s.index)
-                                    {
-                                        selected.burn_subtitle_index = None;
+                                    if selected.subtitle_indices.contains(&s.index) {
+                                        if selected.burn_subtitle_index == Some(s.index) {
+                                            selected.burn_subtitle_index = None;
+                                        }
+                                    } else {
+                                        if selected.default_subtitle_stream == Some(s.index) {
+                                            selected.default_subtitle_stream = None;
+                                        }
+                                        selected
+                                            .forced_subtitle_streams
+                                            .retain(|&idx| idx != s.index);
                                     }
                                     edited = true;
+                                }
+                                if selected.subtitle_indices.contains(&s.index) {
+                                    let is_def = selected.default_subtitle_stream == Some(s.index);
+                                    let def_badge = tr(lang, "tracks.badge_default");
+                                    if super::named(
+                                        ui.selectable_label(is_def, format!("[{def_badge}]")),
+                                        format!(
+                                            "{def_badge} {section} #{} {input_display}",
+                                            s.index
+                                        ),
+                                    )
+                                    .clicked()
+                                    {
+                                        selected.default_subtitle_stream =
+                                            if is_def { None } else { Some(s.index) };
+                                        edited = true;
+                                    }
+                                    let is_forced =
+                                        selected.forced_subtitle_streams.contains(&s.index);
+                                    let forced_badge = tr(lang, "tracks.badge_forced");
+                                    if super::named(
+                                        ui.selectable_label(is_forced, format!("[{forced_badge}]")),
+                                        format!(
+                                            "{forced_badge} {section} #{} {input_display}",
+                                            s.index
+                                        ),
+                                    )
+                                    .clicked()
+                                    {
+                                        if is_forced {
+                                            selected
+                                                .forced_subtitle_streams
+                                                .retain(|&idx| idx != s.index);
+                                        } else {
+                                            selected.forced_subtitle_streams.push(s.index);
+                                        }
+                                        edited = true;
+                                    }
                                 }
                                 let is_burned = selected.burn_subtitle_index == Some(s.index);
                                 let burn_text = if is_burned {
@@ -358,6 +440,12 @@ impl TrackPicker<'_> {
                                     } else {
                                         selected.burn_subtitle_index = Some(s.index);
                                         selected.subtitle_indices.retain(|i| *i != s.index);
+                                        if selected.default_subtitle_stream == Some(s.index) {
+                                            selected.default_subtitle_stream = None;
+                                        }
+                                        selected
+                                            .forced_subtitle_streams
+                                            .retain(|&idx| idx != s.index);
                                         if let Some(Some(ext)) =
                                             self.external_subtitle.as_deref_mut()
                                         {
@@ -394,6 +482,26 @@ impl TrackPicker<'_> {
                 {
                     edited = true;
                 }
+            }
+
+            if !info.chapters.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "{}: {}",
+                        tr(lang, "tracks.chapters"),
+                        info.chapters.len()
+                    ));
+                    let mut preserve = selected.preserve_chapters.unwrap_or(true);
+                    if super::named(
+                        ui.checkbox(&mut preserve, tr(lang, "tracks.preserve_chapters")),
+                        name("tracks.preserve_chapters"),
+                    )
+                    .changed()
+                    {
+                        selected.preserve_chapters = Some(preserve);
+                        edited = true;
+                    }
+                });
             }
 
             if edited {
@@ -761,16 +869,51 @@ fn render_mediainfo_drawer(ui: &mut Ui, lang: Lang, input: &Path, info: &MediaIn
                 if let Some(lang_tag) = &s.language {
                     parts.push(lang_tag.clone());
                 }
+                if let Some(title) = &s.title {
+                    parts.push(title.clone());
+                }
+                if s.is_default {
+                    parts.push(format!("[{}]", tr(lang, "tracks.badge_default")));
+                }
+                if s.is_forced {
+                    parts.push(format!("[{}]", tr(lang, "tracks.badge_forced")));
+                }
                 ui.label(parts.join(" · "));
+            }
+
+            if !info.chapters.is_empty() {
+                ui.label(format!(
+                    "{}: {}",
+                    tr(lang, "tracks.chapters"),
+                    info.chapters.len()
+                ));
             }
         });
 }
 
-fn track_label(index: u32, codec: &str, language: Option<&str>) -> String {
-    match language {
-        Some(lang) => format!("#{index}  {lang}  {codec}"),
+fn track_label_with_meta(
+    lang: Lang,
+    index: u32,
+    codec: &str,
+    language: Option<&str>,
+    title: Option<&str>,
+    is_default: bool,
+    is_forced: bool,
+) -> String {
+    let mut label = match language {
+        Some(l) => format!("#{index}  {l}  {codec}"),
         None => format!("#{index}  {codec}"),
+    };
+    if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
+        label.push_str(&format!("  \"{title}\""));
     }
+    if is_default {
+        label.push_str(&format!("  [{}]", tr(lang, "tracks.badge_default")));
+    }
+    if is_forced {
+        label.push_str(&format!("  [{}]", tr(lang, "tracks.badge_forced")));
+    }
+    label
 }
 
 fn track_checkbox(

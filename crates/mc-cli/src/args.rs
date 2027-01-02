@@ -343,7 +343,7 @@ pub fn apply_stream_flags(args: &[String], task: &mut ConversionTask) -> Result<
         video_index: parse_single_stream(args, "--video-stream")?,
         audio_indices: parse_stream_indices(args, "--audio-streams")?,
         subtitle_indices: parse_stream_indices(args, "--subtitle-streams")?,
-        burn_subtitle_index: None,
+        ..Default::default()
     };
     task.edit.strip_audio = has_flag(args, "--no-audio");
     task.edit.strip_metadata = has_flag(args, "--strip-metadata");

@@ -15,14 +15,14 @@ pub mod version;
 use std::path::Path;
 
 pub use github::{
-    check_latest_release, is_release_newer, parse_github_release_json, LatestReleaseInfo,
-    ReleaseAssetInfo,
+    check_latest_release, download_release_asset, is_release_newer, parse_github_release_json,
+    LatestReleaseInfo, ReleaseAssetInfo,
 };
 
 pub use manifest::{
-    evaluate_update_manifest, parse_sha256sums, sanitize_asset_name, validate_release_html_url,
-    ManifestAsset, SignatureVerifier, SignedBlock, UpdateEndpoints, UpdateInfo, UpdateManifest,
-    GITHUB_REPO, SIGNING_CONTEXT,
+    evaluate_update_manifest, parse_sha256sums, sanitize_asset_name, validate_release_download_url,
+    validate_release_html_url, ManifestAsset, SignatureVerifier, SignedBlock, UpdateEndpoints,
+    UpdateInfo, UpdateManifest, GITHUB_REPO, SIGNING_CONTEXT,
 };
 pub use state::{
     cleanup_old_installers, unix_now, PersistedUpdateState, RetryState, UpdateSchedule,

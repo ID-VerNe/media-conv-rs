@@ -26,6 +26,127 @@ pub fn open_folder(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Open a file with the platform's default application.
+pub fn open_file(file: &Path) -> io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(file)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(file).spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(file).spawn()?;
+    }
+    Ok(())
+}
+
+/// Free and total disk space for a filesystem volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpaceInfo {
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+}
+
+fn nearest_existing_dir(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        return path.to_path_buf();
+    }
+    for ancestor in path.ancestors() {
+        if !ancestor.as_os_str().is_empty() && ancestor.is_dir() {
+            return ancestor.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Query available and total disk space in bytes for the volume containing `path`
+/// (walking up to the nearest existing parent directory if `path` does not yet exist).
+pub fn disk_space_info(path: &Path) -> io::Result<DiskSpaceInfo> {
+    let dir = nearest_existing_dir(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut available: u64 = 0;
+        let mut total: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut total_free)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(DiskSpaceInfo {
+            available_bytes: available,
+            total_bytes: total,
+        })
+    }
+    #[cfg(unix)]
+    {
+        let normalized = normalize_leading_dash_path_lossy(&dir);
+        let output = Command::new("df").args(["-Pk", &normalized]).output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "df failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .ok_or_else(|| io::Error::other("empty df output"))?;
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        // POSIX `df -Pk`: Filesystem 1024-blocks Used Available Capacity% Mounted-on
+        // Anchor on the Capacity% token (e.g. "42%" or "-") to tolerate spaces in filesystem names.
+        let cap_idx = tokens
+            .iter()
+            .position(|t| t.ends_with('%') && t.len() >= 2)
+            .ok_or_else(|| io::Error::other(format!("unexpected df output: {line}")))?;
+        if cap_idx < 3 {
+            return Err(io::Error::other(format!("unexpected df output: {line}")));
+        }
+        let total_kb: u64 = tokens[cap_idx - 3]
+            .parse()
+            .map_err(|_| io::Error::other(format!("invalid df total blocks: {line}")))?;
+        let avail_kb: u64 = tokens[cap_idx - 1]
+            .parse()
+            .map_err(|_| io::Error::other(format!("invalid df available blocks: {line}")))?;
+        Ok(DiskSpaceInfo {
+            available_bytes: avail_kb.saturating_mul(1024),
+            total_bytes: total_kb.saturating_mul(1024),
+        })
+    }
+}
+
+/// Query available disk space in bytes for the volume containing `path`.
+pub fn available_disk_space(path: &Path) -> io::Result<u64> {
+    disk_space_info(path).map(|info| info.available_bytes)
+}
+
 /// Reveal and select a file in the platform file manager.
 pub fn reveal_in_folder(file: &Path) -> io::Result<()> {
     #[cfg(target_os = "windows")]
@@ -263,5 +384,20 @@ mod tests {
             r"file:C:\clips\demo.mp4"
         );
         assert!(ffmpeg_local_path(Path::new("a\0b.mp4")).is_err());
+    }
+
+    #[test]
+    fn disk_space_queries_existing_and_missing_nested_paths() {
+        let dir = std::env::temp_dir();
+        let info = disk_space_info(&dir).expect("temp dir should report disk space");
+        assert!(info.total_bytes > 0);
+        assert!(info.available_bytes <= info.total_bytes);
+
+        let nested = dir
+            .join("mc-nonexistent-subdir-12345")
+            .join("deep")
+            .join("out.mp4");
+        let avail = available_disk_space(&nested).expect("nonexistent path should resolve parent");
+        assert!(avail > 0);
     }
 }

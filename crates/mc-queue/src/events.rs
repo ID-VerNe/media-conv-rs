@@ -22,6 +22,12 @@ pub enum QueueEvent {
         task_id: Uuid,
         reason: String,
     },
+    LowDiskSpace {
+        task_id: Uuid,
+        path: std::path::PathBuf,
+        available_mb: u64,
+        required_mb: u64,
+    },
     BatchCompleted {
         succeeded: usize,
         failed: usize,

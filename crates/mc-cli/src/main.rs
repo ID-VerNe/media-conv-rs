@@ -80,7 +80,7 @@ fn print_usage() {
              [--sub <file>] [--burn-sub] [--sub-offset-ms <ms>] [--sub-encoding <enc>] [--sub-style <k=v,...>]\n    \
              [--text-watermark <text|k=v,...>] [--crf <n>] [--bitrate <kbps>]\n    \
              [--video-stream <idx>] [--audio-streams <i,j>|--no-audio] [--subtitle-streams <i,j>]\n    \
-             [--strip-metadata] [--overwrite|--skip]\n  \
+             [--strip-metadata] [--naming-template <tpl>] [--overwrite|--skip]\n  \
            compress <input> <output> --target-mb <MiB> [--audio-kbps 128] [--two-pass] [--preset <id>] [--overwrite|--skip]\n  \
            remux <input> <output> [--video-stream <idx>] [--audio-streams <i,j>|--no-audio] [--subtitle-streams <i,j>] [--strip-metadata] [--overwrite|--skip]\n  \
            merge <out> <in1> <in2> [...] [--preset <id>] [--overwrite|--skip]\n  \

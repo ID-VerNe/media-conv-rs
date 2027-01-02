@@ -8,6 +8,7 @@ mod merge;
 mod metadata;
 mod presets;
 mod settings;
+pub mod shortcuts;
 mod tools;
 mod tracks;
 
@@ -74,6 +75,24 @@ pub fn render_top_bar(
                 if state.settings.saved != state.settings.config() {
                     ui.label(lang.text("尚未保存 · 设置", "Unsaved · Settings"));
                 }
+                if state.settings.update.has_banner() {
+                    if let Some(tag) = state
+                        .settings
+                        .update
+                        .release
+                        .as_ref()
+                        .map(|r| r.tag_name.trim_start_matches('v').to_string())
+                    {
+                        let badge = format!("{} v{tag}", tr(lang, "update.badge"));
+                        let btn = egui::Button::new(
+                            RichText::new(&badge).size(12.0).color(palette.accent_text),
+                        )
+                        .fill(palette.accent_primary);
+                        if named(ui.add(btn), badge).clicked() {
+                            state.navigate(AppView::Settings);
+                        }
+                    }
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let theme_label = match state.settings.theme {
@@ -109,7 +128,7 @@ pub fn render_sidebar(ctx: &egui::Context, state: &mut AppState, palette: &Seman
         .frame(bar_frame(palette, egui::Margin::symmetric(10, 12)))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            for view in AppView::ALL {
+            for (idx, view) in AppView::ALL.into_iter().enumerate() {
                 let selected = state.view == view;
                 let fill = if selected {
                     palette.accent_primary
@@ -125,7 +144,10 @@ pub fn render_sidebar(ctx: &egui::Context, state: &mut AppState, palette: &Seman
                     egui::Button::new(RichText::new(tr(lang, view.i18n_key())).color(text_color))
                         .fill(fill)
                         .min_size(egui::vec2(ui.available_width(), 34.0));
-                if named(ui.add(btn), tr(lang, view.i18n_key())).clicked() {
+                if named(ui.add(btn), tr(lang, view.i18n_key()))
+                    .on_hover_text(shortcuts::shortcut_hint(&(idx + 1).to_string()))
+                    .clicked()
+                {
                     state.navigate(view);
                 }
             }
@@ -279,6 +301,7 @@ pub fn render_main_view(
     worker: &WorkerBridge,
     palette: &SemanticPalette,
 ) {
+    shortcuts::dispatch_shortcuts(ctx, state, worker);
     ctx.data_mut(|d| d.remove::<egui::Id>(egui::Id::new(PENDING_FOCUS_FALLBACK_KEY)));
     let lang = state.settings.lang;
     let panel = egui::CentralPanel::default()
@@ -349,20 +372,40 @@ pub fn render_main_view(
                         if let Some(e) = &t.error {
                             diagnostic(ui, l, e);
                         }
-                        if matches!(t.state, TaskState::Finished | TaskState::Skipped)
-                            && named(
-                                ui.button(tr(l, "action.reveal")),
-                                format!("{} {}", tr(l, "action.reveal"), t.output_path.display()),
-                            )
-                            .clicked()
-                        {
-                            reveal_file_in_os(&t.output_path);
+                        if matches!(t.state, TaskState::Finished | TaskState::Skipped) {
+                            ui.horizontal_wrapped(|ui| {
+                                if named(
+                                    ui.button(tr(l, "action.play_open")),
+                                    format!(
+                                        "{} {}",
+                                        tr(l, "action.play_open"),
+                                        t.output_path.display()
+                                    ),
+                                )
+                                .clicked()
+                                {
+                                    open_file_in_os(&t.output_path, &mut state.status_message, l);
+                                }
+                                if named(
+                                    ui.button(tr(l, "action.reveal")),
+                                    format!(
+                                        "{} {}",
+                                        tr(l, "action.reveal"),
+                                        t.output_path.display()
+                                    ),
+                                )
+                                .clicked()
+                                {
+                                    reveal_file_in_os(&t.output_path);
+                                }
+                            });
                         }
                     }
                     if state.exporting.contains_key(&state.view) {
                         ui.spinner();
                         ui.label(l.text("正在导出…", "Exporting…"));
                     }
+                    let mut play_exported: Option<std::path::PathBuf> = None;
                     if let Some(result) = state.exported.get(&state.view) {
                         match result {
                             Err(e) => diagnostic(ui, l, e),
@@ -375,16 +418,29 @@ pub fn render_main_view(
                                     tr(l, "status.finished"),
                                     path.display()
                                 ));
-                                if named(
-                                    ui.button(tr(l, "action.reveal")),
-                                    format!("{} {}", tr(l, "action.reveal"), path.display()),
-                                )
-                                .clicked()
-                                {
-                                    reveal_file_in_os(path);
-                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if named(
+                                        ui.button(tr(l, "action.play_open")),
+                                        format!("{} {}", tr(l, "action.play_open"), path.display()),
+                                    )
+                                    .clicked()
+                                    {
+                                        play_exported = Some(path.clone());
+                                    }
+                                    if named(
+                                        ui.button(tr(l, "action.reveal")),
+                                        format!("{} {}", tr(l, "action.reveal"), path.display()),
+                                    )
+                                    .clicked()
+                                    {
+                                        reveal_file_in_os(path);
+                                    }
+                                });
                             }
                         }
+                    }
+                    if let Some(path) = play_exported {
+                        open_file_in_os(&path, &mut state.status_message, l);
                     }
                 });
         });
@@ -1346,6 +1402,12 @@ pub(super) fn open_folder_in_os(dir: &std::path::Path) {
 
 pub(super) fn reveal_file_in_os(file: &std::path::Path) {
     let _ = mc_core::os::reveal_in_folder(file);
+}
+
+pub(super) fn open_file_in_os(file: &std::path::Path, status: &mut String, lang: Lang) {
+    if let Err(e) = mc_core::os::open_file(file) {
+        *status = format!("{}: {e}", lang.text("无法打开文件", "Cannot open file"));
+    }
 }
 
 #[cfg(test)]

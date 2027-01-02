@@ -64,14 +64,23 @@ pub(super) fn render(
     let mut move_down: Option<usize> = None;
     let mut remove_idx: Option<usize> = None;
     let mut changed = false;
+    let shortcut_open = state.queue.shortcut_open == Some(crate::state::AppView::Merge);
+    if shortcut_open {
+        state.queue.shortcut_open = None;
+    }
+    let shortcut_primary = state.queue.shortcut_primary == Some(crate::state::AppView::Merge);
+    if shortcut_primary {
+        state.queue.shortcut_primary = None;
+    }
 
     ui.add_enabled_ui(!running, |ui| {
         ui.horizontal(|ui| {
             let add = tr(lang, "merge.add_files");
-            let browse = super::named(ui.button(add), add);
+            let browse = super::named(ui.button(add), add)
+                .on_hover_text(super::shortcuts::shortcut_hint("O"));
             claim_main_focus(state, &browse);
             apply_pending_focus(state, FocusTarget::MergeAddFiles, &browse);
-            if browse.clicked() {
+            if browse.clicked() || (shortcut_open && !running) {
                 if let Some(files) = rfd::FileDialog::new().pick_files() {
                     if !files.is_empty() {
                         state
@@ -351,7 +360,9 @@ pub(super) fn render(
     ui.horizontal(|ui| {
         if ui
             .focus_add_enabled(can_run, accent_button(tr(lang, "action.run"), palette))
+            .on_hover_text(super::shortcuts::shortcut_hint("Enter"))
             .clicked()
+            || (shortcut_primary && can_run)
         {
             let spec = state.merge.output_spec();
             let mut task = ConversionTask::new(

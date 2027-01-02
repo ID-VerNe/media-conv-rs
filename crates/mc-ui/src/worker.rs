@@ -14,7 +14,9 @@ use mc_media_tools::{
 };
 use mc_queue::{BatchScheduler, OutputFile, ProtectedPaths, QueueEvent, SchedulerConfig};
 use mc_update::{
-    check_latest_release, current_version, is_release_newer, StoragePaths, GITHUB_REPO,
+    check_latest_release, current_version, download_release_asset, is_release_newer,
+    sanitize_asset_name, unix_now, LatestReleaseInfo, PersistedUpdateState, StoragePaths,
+    GITHUB_REPO,
 };
 use std::{
     collections::BTreeMap,
@@ -85,7 +87,13 @@ pub enum WorkerCommand {
         kind: Export,
         policy: CollisionPolicy,
     },
-    CheckUpdates,
+    CheckUpdates {
+        manual: bool,
+    },
+    DownloadUpdate {
+        url: String,
+        asset_name: String,
+    },
     InstallPluginLocal {
         id: String,
         source_path: PathBuf,
@@ -134,7 +142,11 @@ pub enum UiEvent {
     Image(Uuid, PathBuf, Published),
     ImagesEnded(Result<(), String>),
     ToolsProbed(Uuid, HardwareCaps, Vec<ToolProbeEntry>),
-    UpdateChecked(Result<(String, bool), String>),
+    UpdateResult {
+        result: Result<(LatestReleaseInfo, bool), String>,
+        manual: bool,
+    },
+    UpdateDownloaded(Result<PathBuf, String>),
     PluginInstalled {
         result: Result<String, String>,
         plugins_dir: PathBuf,
@@ -525,19 +537,41 @@ async fn process(cmd: WorkerCommand, tx: EventSender) {
             .await;
             tx.send(UiEvent::ToolsProbed(request, caps, entries));
         }
-        CheckUpdates => {
+        CheckUpdates { manual } => {
             let result = tokio::task::spawn_blocking(|| {
-                check_latest_release(GITHUB_REPO)
+                let res = check_latest_release(GITHUB_REPO)
                     .map(|r| {
                         let newer = is_release_newer(current_version(), &r);
-                        (format!("{} {}", r.tag_name, r.html_url), newer)
+                        (r, newer)
                     })
-                    .map_err(message)
+                    .map_err(message);
+                let state_path = StoragePaths::default_paths().update_state_file();
+                let mut persisted = PersistedUpdateState::load(&state_path);
+                persisted.record_check(unix_now());
+                let _ = persisted.save(&state_path);
+                res
             })
             .await
             .map_err(message)
             .and_then(|r| r);
-            tx.send(UiEvent::UpdateChecked(result));
+            tx.send(UiEvent::UpdateResult { result, manual });
+        }
+        DownloadUpdate { url, asset_name } => {
+            let result = tokio::task::spawn_blocking(move || {
+                let paths = StoragePaths::default_paths();
+                let safe_name = sanitize_asset_name(&asset_name);
+                let dest = paths.updates_dir().join(safe_name);
+                download_release_asset(&url, &dest).map_err(message)?;
+                let state_path = paths.update_state_file();
+                let mut persisted = PersistedUpdateState::load(&state_path);
+                persisted.record_download(unix_now());
+                let _ = persisted.save(&state_path);
+                Ok(dest)
+            })
+            .await
+            .map_err(message)
+            .and_then(|r| r);
+            tx.send(UiEvent::UpdateDownloaded(result));
         }
         InstallPluginLocal {
             id,

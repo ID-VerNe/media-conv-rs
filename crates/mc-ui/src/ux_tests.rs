@@ -807,7 +807,7 @@ fn queue_scope_preset_dialog_five_tracks_and_undo() {
         video_index: Some(1),
         audio_indices: vec![3, 2],
         subtitle_indices: vec![5, 4],
-        burn_subtitle_index: None,
+        ..Default::default()
     };
     s.app.tasks[0].edit.streams = tracks.clone();
     s.app.queue.preset = Some((None, "mp3-320k".into()));
@@ -857,7 +857,7 @@ fn restricted_track_changes_are_previewed_in_export_order() {
         video_index: Some(0),
         audio_indices: vec![3, 2],
         subtitle_indices: vec![5, 4],
-        burn_subtitle_index: None,
+        ..Default::default()
     };
     s.app.tasks[0].edit.streams = original.clone();
     s.app.apply_batch_preset("mp3-320k");
@@ -974,7 +974,7 @@ async fn five_tracks_mp3_copy_and_restored_mp4_match_preset_preview() {
         video_index: Some(1),
         audio_indices: vec![3, 2],
         subtitle_indices: vec![5, 4],
-        burn_subtitle_index: None,
+        ..Default::default()
     };
     let worker = WorkerBridge::spawn(s.ctx.clone());
     for (pid, preview, button, standalone) in [
@@ -2257,6 +2257,231 @@ fn settings_output_dir_path_picker_has_accesskit_labelled_by() {
     assert!(
         !field.labelled_by().is_empty(),
         "Settings Default Output Folder text field must be associated with its caption via labelled_by"
+    );
+}
+
+#[test]
+fn centralized_shortcuts_navigate_pause_delete_undo_escape_and_respect_text_input() {
+    let mut s = Screen::new();
+    s.app.add_files(vec!["alpha.mkv".into(), "beta.mkv".into()]);
+    let first_id = s.app.tasks[0].id;
+    s.app.queue.selected_task = Some(first_id);
+    s.frame(vec![]);
+
+    let key_event = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+
+    // Cmd/Ctrl+2..9 navigates across views; Cmd/Ctrl+1 returns to Convert.
+    s.frame(vec![key_event(egui::Key::Num8, egui::Modifiers::COMMAND)]);
+    assert_eq!(s.app.view, AppView::Presets);
+    s.frame(vec![key_event(egui::Key::Num1, egui::Modifiers::COMMAND)]);
+    assert_eq!(s.app.view, AppView::Convert);
+
+    // Navigation is blocked while a modal is open.
+    s.app.queue.clear_requested = true;
+    s.frame(vec![key_event(egui::Key::Num9, egui::Modifiers::COMMAND)]);
+    assert_eq!(s.app.view, AppView::Convert);
+    s.app.queue.clear_requested = false;
+    s.frame(vec![]);
+
+    // Delete removes selected task when no text input is focused; Cmd/Ctrl+Z restores it.
+    s.frame(vec![key_event(egui::Key::Delete, egui::Modifiers::NONE)]);
+    assert_eq!(s.app.tasks.len(), 1);
+    assert_eq!(s.app.queue.removed.len(), 1);
+    s.frame(vec![key_event(egui::Key::Z, egui::Modifiers::COMMAND)]);
+    assert_eq!(s.app.tasks.len(), 2);
+
+    // Focus search box via Cmd/Ctrl+F, type text, verify Delete does NOT remove task while typing.
+    s.app.queue.selected_task = Some(first_id);
+    s.frame(vec![key_event(egui::Key::F, egui::Modifiers::COMMAND)]);
+    s.frame(vec![egui::Event::Text("alpha".into())]);
+    assert_eq!(s.app.queue.search, "alpha");
+    s.frame(vec![key_event(egui::Key::Delete, egui::Modifiers::NONE)]);
+    assert_eq!(
+        s.app.tasks.len(),
+        2,
+        "Delete must not remove task while search has focus"
+    );
+
+    // Escape clears search filter.
+    s.frame(vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)]);
+    assert!(s.app.queue.search.is_empty());
+
+    // Cmd/Ctrl+P toggles pause when a batch run is active.
+    s.app.queue.run = Some(uuid::Uuid::new_v4());
+    assert!(!s.app.queue_paused);
+    s.frame(vec![key_event(egui::Key::P, egui::Modifiers::COMMAND)]);
+    assert!(s.app.queue_paused);
+    s.frame(vec![key_event(egui::Key::P, egui::Modifiers::COMMAND)]);
+    assert!(!s.app.queue_paused);
+}
+
+#[test]
+fn track_picker_renders_titles_disposition_badges_and_chapters() {
+    let mut s = Screen::new();
+    s.app.add_files(vec!["movie.mkv".into()]);
+    let info = mc_ffmpeg::parse_ffprobe_json(
+        std::path::Path::new("movie.mkv"),
+        br#"{
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+                {"index": 1, "codec_type": "audio", "codec_name": "aac", "tags": {"language": "jpn", "title": "Original"}, "disposition": {"default": 1}},
+                {"index": 2, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "eng", "title": "Signs"}, "disposition": {"forced": 1}}
+            ],
+            "chapters": [
+                {"id": 0, "start_time": "0.0", "end_time": "60.0", "tags": {"title": "Intro"}},
+                {"id": 1, "start_time": "60.0", "end_time": "120.0", "tags": {"title": "Main"}}
+            ]
+        }"#,
+    )
+    .unwrap();
+    s.app.tasks[0].stream_probe = StreamProbe::Ready(info);
+    let out = s.frame(vec![]);
+    let texts: Vec<String> = out
+        .shapes
+        .iter()
+        .filter_map(|sh| match &sh.shape {
+            Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Original") && t.contains("[default]")),
+        "expected audio title and [default] badge in {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Signs") && t.contains("[forced]")),
+        "expected subtitle title and [forced] badge in {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("Chapters: 2")),
+        "expected chapter count in {texts:?}"
+    );
+    s.click("Preserve chapters");
+    assert_eq!(s.app.tasks[0].edit.streams.preserve_chapters, Some(false));
+}
+
+#[test]
+fn update_banner_dismiss_and_silent_background_error() {
+    let state_file = mc_update::StoragePaths::default_paths().update_state_file();
+    let backup = std::fs::read(&state_file).ok();
+    let _ = std::fs::remove_file(&state_file);
+
+    let mut s = Screen::new();
+    // Background error must stay silent.
+    s.app.receive(crate::worker::UiEvent::UpdateResult {
+        result: Err("offline".into()),
+        manual: false,
+    });
+    assert!(s.app.settings.update.error.is_none());
+    assert!(!s.app.settings.update.has_banner());
+
+    // Newer release surfaces top-bar badge; clicking it navigates to Settings; Dismiss hides it.
+    let release = mc_update::LatestReleaseInfo {
+        tag_name: "v9.9.9".into(),
+        html_url: "https://github.com/ID-VerNe/media-conv-rs/releases/tag/v9.9.9".into(),
+        body: Some("Highlights:\n- Faster queue".into()),
+        assets: vec![mc_update::ReleaseAssetInfo {
+            name: "media-conv-9.9.9-setup.exe".into(),
+            browser_download_url:
+                "https://github.com/ID-VerNe/media-conv-rs/releases/download/v9.9.9/media-conv-9.9.9-setup.exe"
+                    .into(),
+            size: 1024,
+        }],
+        published_at: None,
+    };
+    s.app.receive(crate::worker::UiEvent::UpdateResult {
+        result: Ok((release, true)),
+        manual: false,
+    });
+    assert!(s.app.settings.update.has_banner());
+    let badge_label = format!("{} v9.9.9", tr(Lang::EnUs, "update.badge"));
+    let run_with_top_bar = |s: &mut Screen, events| {
+        s.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1020.0, 720.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let p = s.app.settings.theme.palette();
+                crate::views::render_top_bar(ctx, &mut s.app, &p, &mut false);
+                crate::views::render_main_view(ctx, &mut s.app, &s.worker, &p);
+            },
+        )
+    };
+    let out = run_with_top_bar(&mut s, vec![]);
+    let badge_pos = out
+        .shapes
+        .iter()
+        .find_map(|sh| match &sh.shape {
+            Shape::Text(t) if t.galley.text() == badge_label => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        })
+        .expect("top-bar update badge");
+    for pressed in [true, false] {
+        run_with_top_bar(
+            &mut s,
+            vec![
+                egui::Event::PointerMoved(badge_pos),
+                egui::Event::PointerButton {
+                    pos: badge_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    assert_eq!(s.app.view, AppView::Settings);
+    let out = s.frame(vec![]);
+    assert!(out.shapes.iter().any(|sh| matches!(
+        &sh.shape,
+        Shape::Text(t) if t.galley.text().contains(tr(Lang::EnUs, "update.open_release"))
+    )));
+    s.click(tr(Lang::EnUs, "update.dismiss"));
+    assert!(!s.app.settings.update.has_banner());
+
+    match backup {
+        Some(bytes) => {
+            let _ = std::fs::write(&state_file, bytes);
+        }
+        None => {
+            let _ = std::fs::remove_file(&state_file);
+        }
+    }
+}
+
+#[test]
+fn naming_template_change_prompts_and_updates_idle_tasks() {
+    let mut s = Screen::new();
+    s.app.add_files(vec!["clip.mkv".into()]);
+    assert!(s.app.tasks[0]
+        .output_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .contains("clip_converted.mp4"));
+
+    s.app.settings.output_naming = mc_core::OutputNamingPolicy::new("{stem}_{preset}.{ext}");
+    s.app.queue.pending_naming = true;
+    s.click("Update ready tasks");
+    assert!(!s.app.queue.pending_naming);
+    assert_eq!(
+        s.app.tasks[0].output_path.file_name().unwrap(),
+        "clip_mp4-h264-1080p.mp4"
     );
 }
 

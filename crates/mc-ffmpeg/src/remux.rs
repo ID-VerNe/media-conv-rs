@@ -22,7 +22,10 @@ pub fn filter_media_info_for_task(
     strip_audio: bool,
 ) -> MediaInfo {
     let mut filtered = info.clone();
-    if selection.is_empty() {
+    let has_explicit_maps = selection.video_index.is_some()
+        || !selection.audio_indices.is_empty()
+        || !selection.subtitle_indices.is_empty();
+    if !has_explicit_maps {
         if strip_audio {
             filtered.audio_streams.clear();
         }
@@ -273,8 +276,12 @@ mod tests {
                 channel_layout: Some("stereo".into()),
                 bitrate_kbps: Some(128),
                 language: Some("eng".into()),
+                title: None,
+                is_default: false,
+                is_forced: false,
             }],
             subtitle_streams: vec![],
+            chapters: vec![],
         }
     }
 
@@ -341,6 +348,9 @@ mod tests {
                     channel_layout: None,
                     bitrate_kbps: Some(128),
                     language: Some("eng".into()),
+                    title: None,
+                    is_default: false,
+                    is_forced: false,
                 },
                 AudioStreamInfo {
                     index: 2,
@@ -350,13 +360,20 @@ mod tests {
                     channel_layout: None,
                     bitrate_kbps: Some(768),
                     language: Some("jpn".into()),
+                    title: None,
+                    is_default: false,
+                    is_forced: false,
                 },
             ],
             subtitle_streams: vec![mc_core::SubtitleStreamInfo {
                 index: 3,
                 codec_name: "hdmv_pgs_subtitle".into(),
                 language: Some("eng".into()),
+                title: None,
+                is_default: false,
+                is_forced: false,
             }],
+            chapters: vec![],
         };
 
         // Selecting all streams into MP4 fails because track #2 (dts) and #3 (pgs) are incompatible.
@@ -371,7 +388,7 @@ mod tests {
             video_index: Some(0),
             audio_indices: vec![1],
             subtitle_indices: vec![],
-            burn_subtitle_index: None,
+            ..Default::default()
         };
         let filtered = can_lossless_remux_for_selection(&info, "mp4", &selection, false);
         assert!(

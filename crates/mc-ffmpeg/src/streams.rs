@@ -3,7 +3,10 @@
 use crate::error::FfmpegError;
 use crate::probe::probe_media;
 use mc_core::os::ffmpeg_local_path_lossy;
-use mc_core::{AudioCodec, ConversionTask, MediaInfo, OutputSpec, StreamSelection, VideoCodec};
+use mc_core::{
+    AudioCodec, AudioTrackRule, ConversionTask, MediaInfo, OutputSpec, StreamSelection,
+    SubtitleTrackRule, TrackSelectionRules, VideoCodec,
+};
 use std::collections::HashSet;
 use std::path::Path;
 use tokio::process::Command;
@@ -119,6 +122,158 @@ fn validate_subtitle_codecs(task: &ConversionTask, info: &MediaInfo) -> Result<(
     Ok(())
 }
 
+/// Returns `true` when explicit `-map` stream indices are specified.
+pub fn has_explicit_stream_maps(selection: &StreamSelection) -> bool {
+    selection.video_index.is_some()
+        || !selection.audio_indices.is_empty()
+        || !selection.subtitle_indices.is_empty()
+        || selection.burn_subtitle_index.is_some()
+}
+
+fn lang_matches(stream_lang: Option<&str>, preferred: &str) -> bool {
+    let Some(raw) = stream_lang else {
+        return false;
+    };
+    let s = raw.trim().to_ascii_lowercase();
+    let p = preferred.trim().to_ascii_lowercase();
+    if s.is_empty() || p.is_empty() {
+        return false;
+    }
+    s == p
+        || s.starts_with(&format!("{p}-"))
+        || s.starts_with(&format!("{p}_"))
+        || (p.len() == 2 && s.starts_with(&p))
+        || (s.len() == 2 && p.starts_with(&s))
+}
+
+/// Deterministically resolve preset [`TrackSelectionRules`] against probed [`MediaInfo`].
+pub fn resolve_track_rules(
+    info: &MediaInfo,
+    rules: &TrackSelectionRules,
+    output: &OutputSpec,
+    speed: Option<f64>,
+) -> StreamSelection {
+    let mut sel = StreamSelection {
+        preserve_chapters: Some(rules.preserve_chapters),
+        ..Default::default()
+    };
+
+    if output.video_codec != VideoCodec::None {
+        sel.video_index = info.video_streams.first().map(|v| v.index);
+    }
+
+    // Audio selection
+    if output.audio_codec != AudioCodec::None && rules.audio_rule != AudioTrackRule::Strip {
+        let mut chosen: Vec<u32> = match rules.audio_rule {
+            AudioTrackRule::KeepAll => info.audio_streams.iter().map(|a| a.index).collect(),
+            AudioTrackRule::FirstOnly => info
+                .audio_streams
+                .iter()
+                .find(|a| a.is_default)
+                .or_else(|| info.audio_streams.first())
+                .map(|a| vec![a.index])
+                .unwrap_or_default(),
+            AudioTrackRule::PreferredLanguages => {
+                let mut matched = Vec::new();
+                for pref in &rules.preferred_audio_languages {
+                    for a in &info.audio_streams {
+                        if lang_matches(a.language.as_deref(), pref) && !matched.contains(&a.index)
+                        {
+                            matched.push(a.index);
+                        }
+                    }
+                }
+                if matched.is_empty() {
+                    // Fallback: keep default audio track, else first audio track.
+                    if let Some(fallback) = info
+                        .audio_streams
+                        .iter()
+                        .find(|a| a.is_default)
+                        .or_else(|| info.audio_streams.first())
+                    {
+                        matched.push(fallback.index);
+                    }
+                }
+                matched
+            }
+            AudioTrackRule::Strip => Vec::new(),
+        };
+        if rules.single_audio_track || output.single_audio_track() {
+            chosen.truncate(1);
+        }
+        sel.audio_indices = chosen;
+    }
+
+    // Subtitle selection (filtering out incompatible codecs for the target container/mode)
+    if output.video_codec != VideoCodec::None && rules.subtitle_rule != SubtitleTrackRule::Strip {
+        let compatible: Vec<_> = info
+            .subtitle_streams
+            .iter()
+            .filter(|s| check_subtitle_compatibility(&s.codec_name, output, speed).is_none())
+            .collect();
+        sel.subtitle_indices = match rules.subtitle_rule {
+            SubtitleTrackRule::KeepAll => compatible.iter().map(|s| s.index).collect(),
+            SubtitleTrackRule::ForcedOnly => {
+                let forced: Vec<_> = compatible.iter().copied().filter(|s| s.is_forced).collect();
+                if rules.preferred_subtitle_languages.is_empty() {
+                    forced.iter().map(|s| s.index).collect()
+                } else {
+                    let mut matched = Vec::new();
+                    for pref in &rules.preferred_subtitle_languages {
+                        for s in &forced {
+                            if lang_matches(s.language.as_deref(), pref)
+                                && !matched.contains(&s.index)
+                            {
+                                matched.push(s.index);
+                            }
+                        }
+                    }
+                    matched
+                }
+            }
+            SubtitleTrackRule::PreferredLanguages => {
+                let mut matched = Vec::new();
+                for pref in &rules.preferred_subtitle_languages {
+                    for s in &compatible {
+                        if lang_matches(s.language.as_deref(), pref) && !matched.contains(&s.index)
+                        {
+                            matched.push(s.index);
+                        }
+                    }
+                }
+                matched
+            }
+            SubtitleTrackRule::Strip => Vec::new(),
+        };
+    }
+
+    // Disposition preservation
+    if rules.preserve_dispositions {
+        sel.default_audio_stream = sel.audio_indices.iter().copied().find(|idx| {
+            info.audio_streams
+                .iter()
+                .any(|a| a.index == *idx && a.is_default)
+        });
+        sel.default_subtitle_stream = sel.subtitle_indices.iter().copied().find(|idx| {
+            info.subtitle_streams
+                .iter()
+                .any(|s| s.index == *idx && s.is_default)
+        });
+        sel.forced_subtitle_streams = sel
+            .subtitle_indices
+            .iter()
+            .copied()
+            .filter(|idx| {
+                info.subtitle_streams
+                    .iter()
+                    .any(|s| s.index == *idx && s.is_forced)
+            })
+            .collect();
+    }
+
+    sel
+}
+
 /// Duration is best-effort for automatic selection. Explicit absolute indices
 /// require a successful probe: `-map 0:2` alone cannot check the stream type.
 pub async fn probe_task_input(
@@ -131,6 +286,7 @@ pub async fn probe_task_input(
         task.output.container = ext.to_ascii_lowercase();
     }
     let selection = &task.edit.streams;
+    let has_explicit = has_explicit_stream_maps(selection);
     if let Err(err) = task.edit.validate_subtitle_burn_in(task.output.video_codec) {
         return Err(FfmpegError::InvalidStreams(err.to_string()));
     }
@@ -144,10 +300,10 @@ pub async fn probe_task_input(
     };
     let needs_copy_probe =
         task.output.video_codec == VideoCodec::Copy || task.output.audio_codec == AudioCodec::Copy;
-    if selection.is_empty() && task.duration_secs.is_some() && !needs_copy_probe {
+    if !has_explicit && task.duration_secs.is_some() && !needs_copy_probe {
         return Ok(None);
     }
-    if !selection.is_empty() {
+    if has_explicit {
         if task.is_merge() {
             return Err(FfmpegError::InvalidStreams(
                 "select tracks on individual inputs before merging".into(),
@@ -178,7 +334,7 @@ pub async fn probe_task_input(
     }
     let info = match probe_media(ffprobe, input).await {
         Ok(info) => info,
-        Err(_) if selection.is_empty() => return Ok(None),
+        Err(_) if !has_explicit => return Ok(None),
         Err(err) => return Err(err),
     };
     validate_stream_selection(selection, &info)?;
@@ -405,7 +561,7 @@ mod tests {
             video_index: Some(2),
             audio_indices: vec![8, 0],
             subtitle_indices: vec![4],
-            burn_subtitle_index: None,
+            ..Default::default()
         };
         validate_stream_selection(&selection, &info).unwrap();
         selection.audio_indices = vec![8, 8];
@@ -494,6 +650,61 @@ mod tests {
             check_subtitle_compatibility("hdmv_pgs_subtitle", &out, None),
             None
         );
+    }
+
+    #[test]
+    fn resolve_track_rules_handles_languages_fallback_bitmap_and_dispositions() {
+        let info = crate::parse_ffprobe_json(
+            Path::new("movie.mkv"),
+            br#"{
+                "streams": [
+                    { "index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080 },
+                    { "index": 1, "codec_type": "audio", "codec_name": "aac", "disposition": { "default": 1 }, "tags": { "language": "eng" } },
+                    { "index": 2, "codec_type": "audio", "codec_name": "aac", "disposition": { "default": 0 }, "tags": { "language": "jpn" } },
+                    { "index": 3, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle", "disposition": { "forced": 1 }, "tags": { "language": "eng" } },
+                    { "index": 4, "codec_type": "subtitle", "codec_name": "subrip", "disposition": { "forced": 1, "default": 1 }, "tags": { "language": "eng" } },
+                    { "index": 5, "codec_type": "subtitle", "codec_name": "subrip", "disposition": { "forced": 0 }, "tags": { "language": "zho" } }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mp4: OutputSpec =
+            serde_json::from_str(r#"{"container":"mp4","video_codec":"h264","audio_codec":"aac"}"#)
+                .unwrap();
+
+        let rules = TrackSelectionRules {
+            audio_rule: AudioTrackRule::PreferredLanguages,
+            preferred_audio_languages: vec!["jpn".into(), "eng".into()],
+            single_audio_track: true,
+            subtitle_rule: SubtitleTrackRule::ForcedOnly,
+            preferred_subtitle_languages: vec!["eng".into()],
+            preserve_dispositions: true,
+            preserve_chapters: true,
+        };
+        let sel = resolve_track_rules(&info, &rules, &mp4, None);
+        assert_eq!(sel.video_index, Some(0));
+        assert_eq!(sel.audio_indices, vec![2]); // jpn preferred + single_audio_track
+        assert_eq!(sel.subtitle_indices, vec![4]); // #3 PGS filtered out for mp4 transcode
+        assert_eq!(sel.default_audio_stream, None); // #2 was not default
+        assert_eq!(sel.default_subtitle_stream, Some(4));
+        assert_eq!(sel.forced_subtitle_streams, vec![4]);
+        assert_eq!(sel.preserve_chapters, Some(true));
+
+        // Unmatched language falls back to default audio track (#1)
+        let fallback_rules = TrackSelectionRules {
+            audio_rule: AudioTrackRule::PreferredLanguages,
+            preferred_audio_languages: vec!["fra".into()],
+            single_audio_track: false,
+            subtitle_rule: SubtitleTrackRule::Strip,
+            preferred_subtitle_languages: vec![],
+            preserve_dispositions: true,
+            preserve_chapters: false,
+        };
+        let sel2 = resolve_track_rules(&info, &fallback_rules, &mp4, None);
+        assert_eq!(sel2.audio_indices, vec![1]);
+        assert_eq!(sel2.default_audio_stream, Some(1));
+        assert!(sel2.subtitle_indices.is_empty());
+        assert_eq!(sel2.preserve_chapters, Some(false));
     }
 
     #[test]
