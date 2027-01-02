@@ -28,5 +28,5 @@ anyhow = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 tempfile = "3"
 eframe = "0.31"
-rfd = "0.15"
+rfd = "0.18"
 zip = { version = "9", default-features = false, features = ["deflate"] }
