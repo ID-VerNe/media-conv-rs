@@ -347,10 +347,66 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
         "speed",
         ui.focus_slider(&mut q.speed, 0.25..=4., tr(l, "edit.speed")),
     );
-    fields.insert(
-        "volume",
-        ui.focus_slider(&mut q.volume, 0.0..=3., tr(l, "edit.volume")),
-    );
+    let audio_enabled = !q.strip_audio && spec.audio_codec != mc_core::AudioCodec::None;
+    ui.add_enabled_ui(audio_enabled, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            fields.insert(
+                "volume",
+                ui.focus_slider(&mut q.volume, 0.0..=3., tr(l, "edit.volume")),
+            );
+            let gain_label = tr(l, "edit.gain_db");
+            fields.insert(
+                "gain_db",
+                ui.focus_add_enabled(
+                    true,
+                    egui::Slider::new(&mut q.gain_db, -24.0..=24.0)
+                        .suffix(" dB")
+                        .text(gain_label),
+                ),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (key, label, value) in [
+                ("fade_in", tr(l, "edit.fade_in"), &mut q.fade_in),
+                ("fade_out", tr(l, "edit.fade_out"), &mut q.fade_out),
+            ] {
+                let caption = ui.label(label);
+                fields.insert(
+                    key,
+                    text_field(ui, value, 68., label).labelled_by(caption.id),
+                );
+            }
+            ui.focus_checkbox(&mut q.loudnorm, tr(l, "edit.loudnorm"));
+            ui.add_enabled_ui(q.loudnorm, |ui| {
+                for (preset_label, lufs, tp, lra) in [
+                    ("-23 LUFS", "-23.0", "-1.0", "11.0"),
+                    ("-16 LUFS", "-16.0", "-1.5", "11.0"),
+                    ("-14 LUFS", "-14.0", "-1.0", "7.0"),
+                ] {
+                    if ui.focus_button(preset_label).clicked() {
+                        q.target_lufs = lufs.into();
+                        q.true_peak_db = tp.into();
+                        q.lra = lra.into();
+                    }
+                }
+            });
+        });
+        if q.loudnorm {
+            ui.horizontal_wrapped(|ui| {
+                for (key, label, value) in [
+                    ("target_lufs", tr(l, "edit.target_lufs"), &mut q.target_lufs),
+                    ("true_peak", tr(l, "edit.true_peak"), &mut q.true_peak_db),
+                    ("lra", tr(l, "edit.lra"), &mut q.lra),
+                ] {
+                    let caption = ui.label(label);
+                    fields.insert(
+                        key,
+                        text_field(ui, value, 64., label).labelled_by(caption.id),
+                    );
+                }
+            });
+        }
+    });
     if video {
         fields.insert(
             "subtitle",
@@ -636,20 +692,24 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
     }
     let origin_index = origin.map(|(i, _)| i);
     super::destination(ui, state, &state.quick_edit.output_path);
-    let apply = origin_index.is_some()
-        && ui
+    let mut apply = false;
+    let mut copy = false;
+    ui.horizontal_wrapped(|ui| {
+        apply = origin_index.is_some()
+            && ui
+                .focus_add_enabled(
+                    can_apply,
+                    egui::Button::new(l.text("应用到原任务", "Apply to original task")),
+                )
+                .clicked();
+        copy = ui
             .focus_add_enabled(
-                can_apply,
-                egui::Button::new(l.text("应用到原任务", "Apply to original task")),
+                state.queue.standalone_active.is_none()
+                    && !state.exporting.contains_key(&AppView::QuickEdit),
+                accent_button(l.text("导出副本", "Export a copy"), p),
             )
             .clicked();
-    let copy = ui
-        .focus_add_enabled(
-            state.queue.standalone_active.is_none()
-                && !state.exporting.contains_key(&AppView::QuickEdit),
-            accent_button(l.text("导出副本", "Export a copy"), p),
-        )
-        .clicked();
+    });
     if state.queue.standalone_active.is_some() {
         super::standalone_busy_notice(ui, state, worker, p);
     }
@@ -871,7 +931,7 @@ fn render_preview_section(
         });
 
         let avail_w = ui.available_width().clamp(240.0, 640.0);
-        let canvas_h = 220.0_f32;
+        let canvas_h = 180.0_f32;
         let (outer_rect, _) =
             ui.allocate_exact_size(egui::vec2(avail_w, canvas_h), egui::Sense::hover());
         let painter = ui.painter_at(outer_rect);

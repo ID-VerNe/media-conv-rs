@@ -730,6 +730,7 @@ pub(super) fn render(
                                     external_subtitle: Some(&mut t.edit.subtitle),
                                 }
                                 .show(ui, l, worker);
+                                render_task_audio_fx(ui, l, t, &pr.output);
                             }
                         }
                         if matches!(t.state, Running | Finished | Cancelling) {
@@ -792,4 +793,184 @@ pub(super) fn render(
     if let Some(id) = edit {
         state.open_task_in_quick_edit(id);
     }
+}
+
+fn render_task_audio_fx(
+    ui: &mut Ui,
+    l: crate::i18n::Lang,
+    t: &mut crate::state::UiTaskItem,
+    output: &mc_core::OutputSpec,
+) {
+    let audio_enabled = !t.edit.strip_audio && output.audio_codec != mc_core::AudioCodec::None;
+    let key = ui.make_persistent_id(("audio_fx_expanded", t.id));
+    let mut expanded = ui.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
+
+    let summary = t.edit.audio_fx.as_ref().map(|fx| {
+        let mut parts = Vec::new();
+        if let Some(db) = fx.volume_db.filter(|v| v.abs() > 1e-3) {
+            parts.push(format!("{db:+.1} dB"));
+        }
+        if let Some(fi) = fx.fade_in_secs.filter(|v| *v > 0.0) {
+            parts.push(format!("in {fi:.1}s"));
+        }
+        if let Some(fo) = fx.fade_out_secs.filter(|v| *v > 0.0) {
+            parts.push(format!("out {fo:.1}s"));
+        }
+        if fx.loudness_normalize {
+            let lufs = fx
+                .target_lufs
+                .unwrap_or(mc_core::AudioEffectSpec::DEFAULT_TARGET_LUFS);
+            parts.push(format!("{lufs:.0} LUFS"));
+        }
+        parts.join(" · ")
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        let base = tr(l, "edit.audio_fx");
+        let label = match summary.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => format!("{base} ({s})"),
+            None => base.to_string(),
+        };
+        let btn = named(ui.button(&label), format!("{base} {}", t.id));
+        ui.ctx()
+            .accesskit_node_builder(btn.id, |node| node.set_expanded(expanded));
+        if btn.clicked() {
+            expanded = !expanded;
+            ui.data_mut(|d| d.insert_temp(key, expanded));
+        }
+        if t.edit.strip_audio {
+            ui.small(l.text(
+                "已移除音轨，音频效果已禁用",
+                "Audio stripped; audio effects disabled",
+            ));
+        }
+    });
+
+    if !expanded {
+        return;
+    }
+
+    let mut fx = t.edit.audio_fx.clone().unwrap_or_default();
+    let mut gain_db = fx.volume_db.unwrap_or(0.0);
+    let mut fade_in = fx.fade_in_secs.unwrap_or(0.0);
+    let mut fade_out = fx.fade_out_secs.unwrap_or(0.0);
+    let mut target_lufs = fx
+        .target_lufs
+        .unwrap_or(mc_core::AudioEffectSpec::DEFAULT_TARGET_LUFS);
+    let mut true_peak = fx
+        .true_peak_db
+        .unwrap_or(mc_core::AudioEffectSpec::DEFAULT_TRUE_PEAK_DB);
+    let mut lra = fx.lra.unwrap_or(mc_core::AudioEffectSpec::DEFAULT_LRA);
+
+    ui.add_enabled_ui(audio_enabled, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let gain_label = tr(l, "edit.gain_db");
+            let gain_caption = ui.label(gain_label);
+            named(
+                ui.add(
+                    egui::DragValue::new(&mut gain_db)
+                        .range(-60.0..=60.0)
+                        .speed(0.5)
+                        .suffix(" dB"),
+                )
+                .labelled_by(gain_caption.id),
+                gain_label,
+            );
+            let fi_label = tr(l, "edit.fade_in");
+            let fi_caption = ui.label(fi_label);
+            named(
+                ui.add(
+                    egui::DragValue::new(&mut fade_in)
+                        .range(0.0..=600.0)
+                        .speed(0.1)
+                        .suffix(" s"),
+                )
+                .labelled_by(fi_caption.id),
+                fi_label,
+            );
+            let fo_label = tr(l, "edit.fade_out");
+            let fo_caption = ui.label(fo_label);
+            named(
+                ui.add(
+                    egui::DragValue::new(&mut fade_out)
+                        .range(0.0..=600.0)
+                        .speed(0.1)
+                        .suffix(" s"),
+                )
+                .labelled_by(fo_caption.id),
+                fo_label,
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            let ln_label = tr(l, "edit.loudnorm");
+            named(ui.checkbox(&mut fx.loudness_normalize, ln_label), ln_label);
+            ui.add_enabled_ui(fx.loudness_normalize, |ui| {
+                for (preset_label, lufs_v, tp_v, lra_v) in [
+                    ("-23 LUFS", -23.0_f32, -1.0_f32, 11.0_f32),
+                    ("-16 LUFS", -16.0_f32, -1.5_f32, 11.0_f32),
+                    ("-14 LUFS", -14.0_f32, -1.0_f32, 7.0_f32),
+                ] {
+                    if named(ui.button(preset_label), preset_label).clicked() {
+                        target_lufs = lufs_v;
+                        true_peak = tp_v;
+                        lra = lra_v;
+                    }
+                }
+            });
+        });
+        ui.add_enabled_ui(fx.loudness_normalize, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let lufs_label = tr(l, "edit.target_lufs");
+                let lufs_caption = ui.label(lufs_label);
+                named(
+                    ui.add(
+                        egui::DragValue::new(&mut target_lufs)
+                            .range(-70.0..=-5.0)
+                            .speed(0.5)
+                            .suffix(" LUFS"),
+                    )
+                    .labelled_by(lufs_caption.id),
+                    lufs_label,
+                );
+                let tp_label = tr(l, "edit.true_peak");
+                let tp_caption = ui.label(tp_label);
+                named(
+                    ui.add(
+                        egui::DragValue::new(&mut true_peak)
+                            .range(-9.0..=0.0)
+                            .speed(0.1)
+                            .suffix(" dBTP"),
+                    )
+                    .labelled_by(tp_caption.id),
+                    tp_label,
+                );
+                let lra_label = tr(l, "edit.lra");
+                let lra_caption = ui.label(lra_label);
+                named(
+                    ui.add(
+                        egui::DragValue::new(&mut lra)
+                            .range(1.0..=50.0)
+                            .speed(0.5)
+                            .suffix(" LU"),
+                    )
+                    .labelled_by(lra_caption.id),
+                    lra_label,
+                );
+            });
+        });
+    });
+
+    fx.volume_db = (gain_db.abs() > 1e-3).then_some(gain_db);
+    fx.fade_in_secs = (fade_in > 0.0).then_some(fade_in);
+    fx.fade_out_secs = (fade_out > 0.0).then_some(fade_out);
+    if fx.loudness_normalize {
+        fx.target_lufs = Some(target_lufs);
+        fx.true_peak_db = Some(true_peak);
+        fx.lra = Some(lra);
+    } else {
+        fx.target_lufs = None;
+        fx.true_peak_db = None;
+        fx.lra = None;
+    }
+    t.edit.audio_fx = (!fx.is_identity()).then_some(fx);
 }
