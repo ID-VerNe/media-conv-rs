@@ -2256,3 +2256,83 @@ fn settings_output_dir_path_picker_has_accesskit_labelled_by() {
         "Settings Default Output Folder text field must be associated with its caption via labelled_by"
     );
 }
+
+#[test]
+fn quick_edit_preview_canvas_scrubber_watermark_and_audio_only_safety() {
+    let dir = tempfile::tempdir().unwrap();
+    let video_path = dir.path().join("sample.mp4");
+    let wm_path = dir.path().join("logo.png");
+    std::fs::write(&video_path, b"video").unwrap();
+    std::fs::write(&wm_path, b"png").unwrap();
+
+    let mut s = Screen::new();
+    s.app.navigate(AppView::QuickEdit);
+    s.app.quick_edit.input_path = video_path.display().to_string();
+    s.app.quick_edit.committed_input_path = video_path.display().to_string();
+    s.app.quick_edit.output_path = dir.path().join("out.mp4").display().to_string();
+    s.app.quick_edit.source_info = probe();
+    s.app.quick_edit.preview_time = 1.25;
+
+    // Preview canvas renders with Set Start / Set End controls.
+    let out = s.frame(vec![]);
+    assert!(out.shapes.iter().any(|sh| matches!(
+        &sh.shape,
+        Shape::Text(t) if t.galley.text() == "Preview & Timeline"
+    )));
+
+    // Clicking Set Start & Set End updates trim_start and trim_end.
+    s.click("Set Start");
+    assert_eq!(s.app.quick_edit.trim_start, "1.25");
+    s.app.quick_edit.preview_time = 3.5;
+    s.click("Set End");
+    assert_eq!(s.app.quick_edit.trim_end, "3.5");
+
+    // Receiving PreviewFrameReady uploads an egui::TextureHandle.
+    let req_id = Uuid::new_v4();
+    s.app.quick_edit.preview_request = Some(req_id);
+    s.app.receive(UiEvent::PreviewFrameReady {
+        request: req_id,
+        filtered: false,
+        result: Ok(mc_ffmpeg::PreviewFrame {
+            width: 4,
+            height: 2,
+            rgba: vec![200; 32],
+        }),
+    });
+    s.frame(vec![]);
+    assert!(s.app.quick_edit.preview_texture.is_some());
+
+    // Watermark placement presets and Filtered Frame Preview command.
+    s.app.quick_edit.watermark_path = wm_path.display().to_string();
+    s.app.quick_edit.watermark_loaded_path = Some(wm_path.clone());
+    s.app.quick_edit.watermark_frame = Some(mc_ffmpeg::PreviewFrame {
+        width: 80,
+        height: 40,
+        rgba: vec![255; 80 * 40 * 4],
+    });
+    s.app.quick_edit.watermark_opacity = 0.7;
+    s.app.quick_edit.crop = "0:0:320:240".into();
+    s.app.quick_edit.scale_w = "640".into();
+    s.app.quick_edit.scale_h = "480".into();
+    s.frame(vec![]);
+    // Drain any pending commands before clicking Filtered Frame Preview.
+    while s.commands.try_recv().is_ok() {}
+    s.click("Preview Filtered Frame");
+    let mut saw_filtered = false;
+    while let Ok(cmd) = s.commands.try_recv() {
+        if let WorkerCommand::ExtractFilteredPreviewFrame { task, .. } = cmd {
+            assert_eq!(task.edit.crop.as_ref().unwrap().width, 320);
+            assert!((task.edit.watermark.as_ref().unwrap().opacity - 0.7).abs() < 1e-5);
+            saw_filtered = true;
+        }
+    }
+    assert!(saw_filtered, "expected ExtractFilteredPreviewFrame command");
+
+    // Audio-only destination hides the video preview canvas.
+    s.app.quick_edit.output_path = dir.path().join("audio.mp3").display().to_string();
+    let audio_out = s.frame(vec![]);
+    assert!(!audio_out.shapes.iter().any(|sh| matches!(
+        &sh.shape,
+        Shape::Text(t) if t.galley.text() == "Preview & Timeline"
+    )));
+}

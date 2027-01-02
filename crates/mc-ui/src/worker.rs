@@ -2,10 +2,11 @@
 //! subsequent cancel must see the scheduler and all its rows already registered.
 use crate::state::{AppView, ToolProbeEntry};
 use eframe::egui;
-use mc_core::{CollisionPolicy, ConversionTask, MediaInfo};
+use mc_core::{CollisionPolicy, ConversionTask, MediaInfo, RotateMode};
 use mc_ffmpeg::{
+    extract_filtered_preview_frame, extract_image_rgba, extract_preview_frame,
     extract_thumbnail_frame, load_or_probe_hw_caps, probe_and_cache_hw_caps, probe_media,
-    run_audio_mix, run_silence_remove, HardwareCaps,
+    run_audio_mix, run_silence_remove, HardwareCaps, PreviewFrame,
 };
 use mc_media_tools::{
     convert_image, embed_cover_art, extract_cover_art, extract_frames, find_tool_in_path,
@@ -117,6 +118,24 @@ pub enum WorkerCommand {
         request: Uuid,
         force_refresh: bool,
     },
+    ExtractPreviewFrame {
+        request: Uuid,
+        input: PathBuf,
+        timestamp_secs: f64,
+        max_width: u32,
+        rotate: RotateMode,
+        video_stream_index: Option<u32>,
+    },
+    ExtractFilteredPreviewFrame {
+        request: Uuid,
+        task: Box<ConversionTask>,
+        timestamp_secs: f64,
+        max_width: u32,
+    },
+    LoadWatermarkImage {
+        request: Uuid,
+        path: PathBuf,
+    },
 }
 
 pub type Published = Result<Option<PathBuf>, String>;
@@ -164,6 +183,16 @@ pub enum UiEvent {
         request: Uuid,
         result: Result<usize, String>,
         registered: bool,
+    },
+    PreviewFrameReady {
+        request: Uuid,
+        filtered: bool,
+        result: Result<PreviewFrame, String>,
+    },
+    WatermarkImageReady {
+        request: Uuid,
+        path: PathBuf,
+        result: Result<PreviewFrame, String>,
     },
 }
 
@@ -244,6 +273,7 @@ fn dispatch(commands: Receiver<WorkerCommand>, events: EventSender) {
         .expect("UI worker runtime");
     let mut active: Option<ActiveBatch> = None;
     let mut active_standalone: Option<ActiveBatch> = None;
+    let mut active_preview: Option<tokio::task::JoinHandle<()>> = None;
     for cmd in commands {
         match cmd {
             RunBatch {
@@ -350,10 +380,19 @@ fn dispatch(commands: Receiver<WorkerCommand>, events: EventSender) {
                     _ => unreachable!(),
                 };
             }
+            ExtractPreviewFrame { .. } | ExtractFilteredPreviewFrame { .. } => {
+                if let Some(prev) = active_preview.take() {
+                    prev.abort();
+                }
+                active_preview = Some(rt.spawn(process(cmd, events.clone())));
+            }
             _ => {
                 rt.spawn(process(cmd, events.clone()));
             }
         }
+    }
+    if let Some(handle) = active_preview {
+        handle.abort();
     }
     if let Some(batch) = active {
         rt.block_on(batch.scheduler.cancel_all());
@@ -652,6 +691,55 @@ async fn process(cmd: WorkerCommand, tx: EventSender) {
                 request,
                 result,
                 registered,
+            });
+        }
+        ExtractPreviewFrame {
+            request,
+            input,
+            timestamp_secs,
+            max_width,
+            rotate,
+            video_stream_index,
+        } => {
+            let result = extract_preview_frame(
+                "ffmpeg",
+                &input,
+                timestamp_secs,
+                max_width,
+                rotate,
+                video_stream_index,
+            )
+            .await
+            .map_err(message);
+            tx.send(UiEvent::PreviewFrameReady {
+                request,
+                filtered: false,
+                result,
+            });
+        }
+        ExtractFilteredPreviewFrame {
+            request,
+            task,
+            timestamp_secs,
+            max_width,
+        } => {
+            let result = extract_filtered_preview_frame("ffmpeg", &task, timestamp_secs, max_width)
+                .await
+                .map_err(message);
+            tx.send(UiEvent::PreviewFrameReady {
+                request,
+                filtered: true,
+                result,
+            });
+        }
+        LoadWatermarkImage { request, path } => {
+            let result = extract_image_rgba("ffmpeg", &path, None)
+                .await
+                .map_err(message);
+            tx.send(UiEvent::WatermarkImageReady {
+                request,
+                path,
+                result,
             });
         }
         _ => unreachable!("queue control must be ordered"),
