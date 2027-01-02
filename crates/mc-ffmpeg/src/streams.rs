@@ -3,13 +3,60 @@
 use crate::error::FfmpegError;
 use crate::probe::probe_media;
 use mc_core::os::ffmpeg_local_path_lossy;
-use mc_core::{AudioCodec, ConversionTask, MediaInfo, StreamSelection, VideoCodec};
+use mc_core::{AudioCodec, ConversionTask, MediaInfo, OutputSpec, StreamSelection, VideoCodec};
 use std::collections::HashSet;
 use std::path::Path;
 use tokio::process::Command;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleIncompatibility {
+    /// Non-1.0 playback speed cannot retime embedded subtitles.
+    Retimed,
+    /// Bitmap subtitles cannot be transcoded on non-copy presets.
+    BitmapTranscode,
+    /// Stream-copying this subtitle codec into the target container is unsupported.
+    CopyContainer,
+}
+
+pub(crate) fn copy_embedded_subtitles_for_output(output: &OutputSpec) -> bool {
+    output.video_codec == VideoCodec::Copy && output.audio_codec == AudioCodec::Copy
+}
+
 pub(crate) fn copy_embedded_subtitles(task: &ConversionTask) -> bool {
-    task.output.video_codec == VideoCodec::Copy && task.output.audio_codec == AudioCodec::Copy
+    copy_embedded_subtitles_for_output(&task.output)
+}
+
+pub fn check_subtitle_compatibility(
+    codec_name: &str,
+    output: &OutputSpec,
+    speed: Option<f64>,
+) -> Option<SubtitleIncompatibility> {
+    if speed.is_some_and(|s| (s - 1.0).abs() > 1e-4) {
+        return Some(SubtitleIncompatibility::Retimed);
+    }
+    let container = output.container.to_ascii_lowercase();
+    if copy_embedded_subtitles_for_output(output) {
+        let incompatible = match container.as_str() {
+            "mp4" | "m4v" | "mov" => {
+                matches!(
+                    codec_name,
+                    "subrip" | "ass" | "ssa" | "webvtt" | "hdmv_pgs_subtitle"
+                )
+            }
+            "mkv" => codec_name == "mov_text",
+            "webm" => codec_name != "webvtt",
+            _ => false,
+        };
+        if incompatible {
+            return Some(SubtitleIncompatibility::CopyContainer);
+        }
+    } else if matches!(
+        codec_name,
+        "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub"
+    ) {
+        return Some(SubtitleIncompatibility::BitmapTranscode);
+    }
+    None
 }
 
 fn validate_subtitle_codecs(task: &ConversionTask, info: &MediaInfo) -> Result<(), FfmpegError> {
@@ -30,32 +77,21 @@ fn validate_subtitle_codecs(task: &ConversionTask, info: &MediaInfo) -> Result<(
             continue;
         }
         let codec = sub.codec_name.as_str();
-        if copy_embedded_subtitles(task) {
-            let incompatible = match container.as_str() {
-                "mp4" | "m4v" | "mov" => {
-                    matches!(
-                        codec,
-                        "subrip" | "ass" | "ssa" | "webvtt" | "hdmv_pgs_subtitle"
-                    )
-                }
-                "mkv" => codec == "mov_text",
-                "webm" => codec != "webvtt",
-                _ => false,
-            };
-            if incompatible {
-                return Err(FfmpegError::InvalidStreams(format!(
+        if let Some(reason) = check_subtitle_compatibility(codec, &task.output, task.edit.speed) {
+            return Err(match reason {
+                SubtitleIncompatibility::Retimed => FfmpegError::InvalidStreams(
+                    "embedded subtitles cannot be retimed; use normal speed or deselect the subtitles"
+                        .into(),
+                ),
+                SubtitleIncompatibility::CopyContainer => FfmpegError::InvalidStreams(format!(
                     "cannot copy subtitle #{} ({codec}) to {container}; choose a compatible container or transcode the subtitles",
                     sub.index
-                )));
-            }
-        } else if matches!(
-            codec,
-            "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub"
-        ) {
-            return Err(FfmpegError::InvalidStreams(format!(
-                "subtitle #{} ({codec}) is a bitmap; select a text track or use lossless MKV",
-                sub.index
-            )));
+                )),
+                SubtitleIncompatibility::BitmapTranscode => FfmpegError::InvalidStreams(format!(
+                    "subtitle #{} ({codec}) is a bitmap; select a text track or use lossless MKV",
+                    sub.index
+                )),
+            });
         }
     }
     Ok(())
@@ -360,5 +396,59 @@ mod tests {
         let sub = build_extract_subtitle_args(Path::new("in.mkv"), Path::new("out.srt"), Some(5));
         assert!(sub.windows(2).any(|w| w == ["-map", "0:5"]));
         assert!(sub.windows(2).any(|w| w == ["-c:s", "copy"]));
+    }
+
+    #[test]
+    fn check_subtitle_compatibility_covers_bitmap_container_and_speed() {
+        let mut out = OutputSpec {
+            container: "mp4".into(),
+            video_codec: VideoCodec::H264,
+            audio_codec: AudioCodec::Aac,
+            crf: None,
+            video_bitrate_kbps: None,
+            audio_bitrate_kbps: None,
+            sample_rate_hz: None,
+            channels: None,
+            fps: None,
+            pixel_format: None,
+            faststart: false,
+            hw_accel: mc_core::HwAccelKind::Software,
+            encoder_preset: None,
+        };
+        assert_eq!(check_subtitle_compatibility("subrip", &out, None), None);
+        assert_eq!(
+            check_subtitle_compatibility("subrip", &out, Some(1.0)),
+            None
+        );
+        assert_eq!(
+            check_subtitle_compatibility("subrip", &out, Some(1.5)),
+            Some(SubtitleIncompatibility::Retimed)
+        );
+        assert_eq!(
+            check_subtitle_compatibility("hdmv_pgs_subtitle", &out, None),
+            Some(SubtitleIncompatibility::BitmapTranscode)
+        );
+        assert_eq!(
+            check_subtitle_compatibility("dvd_subtitle", &out, None),
+            Some(SubtitleIncompatibility::BitmapTranscode)
+        );
+
+        // Copy preset into MP4 rejects subrip/pgs, but MKV allows them.
+        out.video_codec = VideoCodec::Copy;
+        out.audio_codec = AudioCodec::Copy;
+        assert_eq!(
+            check_subtitle_compatibility("subrip", &out, None),
+            Some(SubtitleIncompatibility::CopyContainer)
+        );
+        assert_eq!(
+            check_subtitle_compatibility("hdmv_pgs_subtitle", &out, None),
+            Some(SubtitleIncompatibility::CopyContainer)
+        );
+
+        out.container = "mkv".into();
+        assert_eq!(
+            check_subtitle_compatibility("hdmv_pgs_subtitle", &out, None),
+            None
+        );
     }
 }

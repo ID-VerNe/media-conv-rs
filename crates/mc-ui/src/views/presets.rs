@@ -1,6 +1,6 @@
 //! Preset library browser and inspector view.
 
-use super::card_frame_styled;
+use super::{accessible_modal, card_frame_styled, claim_main_focus, FocusUiExt};
 use crate::i18n::{tr, Lang};
 use crate::state::{
     AppState, AppView, PresetConfirmCache, PresetPreviewRow, StreamProbe, UiTaskItem,
@@ -15,28 +15,30 @@ pub(super) fn render(ui: &mut Ui, state: &mut AppState, palette: &SemanticPalett
     ui.add_space(6.0);
 
     ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut state.preset_filter, None, tr(lang, "presets.cat_all"));
-        ui.selectable_value(
+        let all =
+            ui.focus_selectable_value(&mut state.preset_filter, None, tr(lang, "presets.cat_all"));
+        claim_main_focus(state, &all);
+        ui.focus_selectable_value(
             &mut state.preset_filter,
             Some(PresetCategory::Video),
             tr(lang, "presets.cat_video"),
         );
-        ui.selectable_value(
+        ui.focus_selectable_value(
             &mut state.preset_filter,
             Some(PresetCategory::Audio),
             tr(lang, "presets.cat_audio"),
         );
-        ui.selectable_value(
+        ui.focus_selectable_value(
             &mut state.preset_filter,
             Some(PresetCategory::Web),
             tr(lang, "presets.cat_web"),
         );
-        ui.selectable_value(
+        ui.focus_selectable_value(
             &mut state.preset_filter,
             Some(PresetCategory::Lossless),
             tr(lang, "presets.cat_lossless"),
         );
-        ui.selectable_value(
+        ui.focus_selectable_value(
             &mut state.preset_filter,
             Some(PresetCategory::Custom),
             tr(lang, "presets.cat_custom"),
@@ -262,11 +264,14 @@ pub(super) fn confirm(ctx: &egui::Context, state: &mut AppState) {
     }
     let mut apply = false;
     let mut close = false;
-    let modal =
-        egui::Modal::new("preset_change".into()).show(ctx, |ui| {
-            ui.set_width(470.);
-            ui.heading(&pr.name);
-            let scope = if row.is_none() {
+    let outcome = accessible_modal(
+        ctx,
+        "preset_change",
+        &pr.name,
+        Some(470.),
+        None,
+        |ui, scope| {
+            let scope_text = if row.is_none() {
                 l.text("同时用于新任务", "Also use for new tasks")
             } else {
                 l.text("仅此任务", "This task only")
@@ -277,27 +282,52 @@ pub(super) fn confirm(ctx: &egui::Context, state: &mut AppState) {
                 .as_ref()
                 .map(|c| c.rows.as_slice())
                 .unwrap_or(&[]);
-            ui.label(format!(
-                "{}: {} · {scope}",
+            let summary_text = format!(
+                "{}: {} · {scope_text}",
                 l.text("影响任务数", "Affected tasks"),
                 preview_rows.len()
-            ));
+            );
+            ui.label(&summary_text);
             if let Some((w, h)) = pr.scale.as_ref().and_then(|s| s.width.zip(s.height)) {
-                ui.label(format!("{w}×{h} · {}", l.text(
-                "默认等比补边，可在行内选择裁切。手动尺寸优先。",
-                "Fit and pad by default. Choose crop on the row. Custom sizes take priority.",
-            )));
+                ui.label(format!(
+                    "{w}×{h} · {}",
+                    l.text(
+                        "默认等比补边，可在行内选择裁切。手动尺寸优先。",
+                        "Fit and pad by default. Choose crop on the row. Custom sizes take priority.",
+                    )
+                ));
             }
             let row_height = if preview_rows.iter().any(|r| r.keep_custom_size) {
                 58.0
             } else {
                 40.0
             };
-            egui::ScrollArea::vertical().max_height(235.).show_rows(
-                ui,
-                row_height,
-                preview_rows.len(),
-                |ui, range| {
+            let scroll_focus_id = egui::Id::new("preset_change_preview_scroll");
+            let offset_id = scroll_focus_id.with("offset");
+            let mut offset_y = ui
+                .ctx()
+                .data(|d| d.get_temp::<f32>(offset_id))
+                .unwrap_or(0.0);
+            if ui.ctx().memory(|m| m.has_focus(scroll_focus_id)) {
+                let page = 200.0;
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                    offset_y += row_height;
+                }
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                    offset_y = (offset_y - row_height).max(0.0);
+                }
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)) {
+                    offset_y += page;
+                }
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)) {
+                    offset_y = (offset_y - page).max(0.0);
+                }
+            }
+            let scroll_out = egui::ScrollArea::vertical()
+                .id_salt("preset_change_preview_area")
+                .max_height(235.)
+                .vertical_scroll_offset(offset_y)
+                .show_rows(ui, row_height, preview_rows.len(), |ui, range| {
                     for entry in &preview_rows[range] {
                         ui.label(&entry.input_label);
                         if entry.keep_custom_size {
@@ -305,16 +335,30 @@ pub(super) fn confirm(ctx: &egui::Context, state: &mut AppState) {
                         }
                         ui.label(&entry.track_summary);
                     }
-                },
-            );
+                });
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(offset_id, scroll_out.state.offset.y));
+            if !preview_rows.is_empty() {
+                let scroll_focus = super::named(
+                    ui.interact(
+                        scroll_out.inner_rect,
+                        scroll_focus_id,
+                        egui::Sense::focusable_noninteractive(),
+                    ),
+                    summary_text,
+                );
+                scope.register(&scroll_focus);
+            }
             ui.horizontal(|ui| {
-                if ui.button(tr(l, "action.cancel")).clicked() {
+                if scope.safe_button(ui, tr(l, "action.cancel")).clicked() {
                     close = true;
                 }
-                apply = ui.button(tr(l, "action.apply")).clicked();
+                apply = scope.button(ui, tr(l, "action.apply")).clicked();
             });
-        });
-    if close || modal.should_close() {
+            close || apply
+        },
+    );
+    if close || outcome.closed_by_escape_or_backdrop {
         state.queue.preset = None;
         state.queue.preset_preview = None;
     }

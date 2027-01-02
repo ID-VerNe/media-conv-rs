@@ -1,6 +1,8 @@
 //! GIF, waveform PNG, and frame extraction tools view.
 
-use super::{accent_button, card_frame, path_picker_row};
+use super::{
+    accent_button, accessible_combo, card_frame, claim_main_focus, path_picker_row, FocusUiExt,
+};
 use crate::i18n::tr;
 use crate::state::{AppState, ToolTab};
 use crate::theme::SemanticPalette;
@@ -22,22 +24,23 @@ pub(super) fn render(
     let previous = state.tools.active_tab;
     ui.add_enabled_ui(!busy, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(
+            let gif = ui.focus_selectable_value(
                 &mut state.tools.active_tab,
                 ToolTab::Gif,
                 tr(lang, "tools.tab_gif"),
             );
-            ui.selectable_value(
+            claim_main_focus(state, &gif);
+            ui.focus_selectable_value(
                 &mut state.tools.active_tab,
                 ToolTab::Waveform,
                 tr(lang, "tools.tab_waveform"),
             );
-            ui.selectable_value(
+            ui.focus_selectable_value(
                 &mut state.tools.active_tab,
                 ToolTab::Frames,
                 tr(lang, "tools.tab_frames"),
             );
-            ui.selectable_value(
+            ui.focus_selectable_value(
                 &mut state.tools.active_tab,
                 ToolTab::AudioFx,
                 tr(lang, "tools.tab_audio_fx"),
@@ -97,9 +100,10 @@ pub(super) fn render(
 
             match state.tools.active_tab {
                 ToolTab::Gif => {
-                    ui.add(
-                        egui::Slider::new(&mut state.tools.gif.fps, 1.0..=30.0)
-                            .text(tr(lang, "tools.gif_fps")),
+                    ui.focus_slider(
+                        &mut state.tools.gif.fps,
+                        1.0..=30.0,
+                        tr(lang, "tools.gif_fps"),
                     );
                     let mut w = state.tools.gif.width.unwrap_or(640);
                     let width = tr(lang, "tools.gif_width");
@@ -111,14 +115,14 @@ pub(super) fn render(
                     }
                     let mut q = state.tools.gif.quality.unwrap_or(90);
                     if ui
-                        .add(egui::Slider::new(&mut q, 1..=100).text(tr(lang, "tools.gif_quality")))
+                        .focus_slider(&mut q, 1..=100, tr(lang, "tools.gif_quality"))
                         .changed()
                     {
                         state.tools.gif.quality = Some(q);
                     }
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut state.tools.gif.fast, tr(lang, "tools.gif_fast"));
-                        ui.checkbox(&mut state.tools.gif.once, tr(lang, "tools.gif_once"));
+                        ui.focus_checkbox(&mut state.tools.gif.fast, tr(lang, "tools.gif_fast"));
+                        ui.focus_checkbox(&mut state.tools.gif.once, tr(lang, "tools.gif_once"));
                     });
                 }
                 ToolTab::Waveform => {
@@ -149,7 +153,7 @@ pub(super) fn render(
                             ),
                             tr(lang, "tools.wf_zoom"),
                         );
-                        ui.checkbox(
+                        ui.focus_checkbox(
                             &mut state.tools.waveform.split_channels,
                             tr(lang, "tools.wf_split"),
                         );
@@ -157,10 +161,17 @@ pub(super) fn render(
                 }
                 ToolTab::Frames => {
                     ui.horizontal(|ui| {
-                        ui.label(tr(lang, "tools.frame_format"));
-                        let combo = egui::ComboBox::from_id_salt("frame_fmt_combo")
-                            .selected_text(state.tools.frame_format.as_str())
-                            .show_ui(ui, |ui| {
+                        let fmt_label = tr(lang, "tools.frame_format");
+                        let fmt_caption = ui.label(fmt_label);
+                        let current = state.tools.frame_format.clone();
+                        accessible_combo(
+                            ui,
+                            "frame_fmt_combo",
+                            fmt_label,
+                            &current,
+                            None,
+                            Some(fmt_caption.id),
+                            |ui| {
                                 for f in ["png", "jpg", "bmp"] {
                                     ui.selectable_value(
                                         &mut state.tools.frame_format,
@@ -168,16 +179,13 @@ pub(super) fn render(
                                         f,
                                     );
                                 }
-                            });
-                        super::named_combo(
-                            combo.response,
-                            tr(lang, "tools.frame_format"),
-                            &state.tools.frame_format,
+                            },
                         );
                     });
-                    ui.add(
-                        egui::Slider::new(&mut state.tools.frame_fps, 0.1..=30.0)
-                            .text(tr(lang, "tools.frame_fps")),
+                    ui.focus_slider(
+                        &mut state.tools.frame_fps,
+                        0.1..=30.0,
+                        tr(lang, "tools.frame_fps"),
                     );
                 }
                 ToolTab::AudioFx => {
@@ -192,14 +200,16 @@ pub(super) fn render(
                     if prior_bgm != state.tools.bgm_path {
                         state.exported.remove(&state.view);
                     }
-                    ui.checkbox(&mut state.tools.mix_replace, tr(lang, "tools.mix_replace"));
-                    ui.add(
-                        egui::Slider::new(&mut state.tools.mix_orig_vol, 0.0..=3.0)
-                            .text(tr(lang, "tools.mix_orig_vol")),
+                    ui.focus_checkbox(&mut state.tools.mix_replace, tr(lang, "tools.mix_replace"));
+                    ui.focus_slider(
+                        &mut state.tools.mix_orig_vol,
+                        0.0..=3.0,
+                        tr(lang, "tools.mix_orig_vol"),
                     );
-                    ui.add(
-                        egui::Slider::new(&mut state.tools.mix_bgm_vol, 0.0..=3.0)
-                            .text(tr(lang, "tools.mix_bgm_vol")),
+                    ui.focus_slider(
+                        &mut state.tools.mix_bgm_vol,
+                        0.0..=3.0,
+                        tr(lang, "tools.mix_bgm_vol"),
                     );
                     let bgm = PathBuf::from(state.tools.bgm_path.trim());
                     if !bgm.is_file() {
@@ -209,13 +219,13 @@ pub(super) fn render(
                         ));
                     }
                     if ui
-                        .add_enabled(
+                        .focus_add_enabled(
                             ready && bgm.is_file(),
                             accent_button(tr(lang, "tools.mix_run"), palette),
                         )
                         .clicked()
                     {
-                        state.export(
+                        state.request_export(
                             worker,
                             input.clone(),
                             output.clone(),
@@ -228,19 +238,24 @@ pub(super) fn render(
                         );
                     }
                     ui.separator();
-                    ui.add(
-                        egui::Slider::new(&mut state.tools.silence_threshold_db, -60.0..=-10.0)
-                            .text(tr(lang, "tools.silence_db")),
+                    ui.focus_slider(
+                        &mut state.tools.silence_threshold_db,
+                        -60.0..=-10.0,
+                        tr(lang, "tools.silence_db"),
                     );
-                    ui.add(
-                        egui::Slider::new(&mut state.tools.silence_min_dur_secs, 0.1..=5.0)
-                            .text(tr(lang, "tools.silence_min_dur")),
+                    ui.focus_slider(
+                        &mut state.tools.silence_min_dur_secs,
+                        0.1..=5.0,
+                        tr(lang, "tools.silence_min_dur"),
                     );
                     if ui
-                        .add_enabled(ready, accent_button(tr(lang, "tools.silence_run"), palette))
+                        .focus_add_enabled(
+                            ready,
+                            accent_button(tr(lang, "tools.silence_run"), palette),
+                        )
                         .clicked()
                     {
-                        state.export(
+                        state.request_export(
                             worker,
                             input,
                             output,
@@ -256,7 +271,7 @@ pub(super) fn render(
 
             ui.add_space(10.0);
             if ui
-                .add_enabled(ready, accent_button(tr(lang, "action.run"), palette))
+                .focus_add_enabled(ready, accent_button(tr(lang, "action.run"), palette))
                 .clicked()
             {
                 let kind = match state.tools.active_tab {
@@ -267,7 +282,7 @@ pub(super) fn render(
                     }
                     ToolTab::AudioFx => unreachable!(),
                 };
-                state.export(worker, input, output, kind);
+                state.request_export(worker, input, output, kind);
             }
         });
     });

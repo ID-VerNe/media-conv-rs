@@ -667,7 +667,7 @@ fn navigation_and_control_bounds_in_all_nine_views() {
     crate::install_cjk_fallback_fonts(&s.ctx);
     let long = PathBuf::from(format!("长目录/{} clip.mkv", "long名".repeat(19)));
     s.app.add_files(vec![long.clone()]);
-    s.app.merge.inputs = vec![long.clone(), "second.mkv".into()];
+    s.app.merge.inputs = vec![long.clone().into(), PathBuf::from("second.mkv").into()];
     s.app.images.inputs.push(ImageItem::from(long));
     for lang in [Lang::ZhCn, Lang::EnUs] {
         for theme in [ThemeMode::Dark, ThemeMode::Light] {
@@ -1084,7 +1084,6 @@ fn editing_targets_one_row_or_a_separate_copy_and_focuses_first_error() {
     assert_eq!(s.app.quick_edit.crop, "oops");
     s.app.quick_edit.crop.clear();
     s.app.quick_edit.trim_start = "1".into();
-    s.app.quick_edit.stream_probe = StreamProbe::Loading(Uuid::new_v4());
     s.click("Apply to original task");
     assert!(matches!(s.app.tasks[0].stream_probe, StreamProbe::Ready(_)));
     assert_eq!(s.app.view, AppView::Convert);
@@ -1283,6 +1282,9 @@ fn retry_images_protects_other_sources_and_results_even_when_overwriting() {
         s.app.images.inputs.push(row);
     }
     s.click("Retry failed only");
+    assert!(s.app.pending_confirm.is_some());
+    assert!(s.commands.try_recv().is_err());
+    s.click("Overwrite and Continue");
     let command = s.commands.try_recv().unwrap();
     let WorkerCommand::ConvertImages {
         ref inputs,
@@ -1655,6 +1657,352 @@ fn large_queues_virtualize_rows_and_preset_modal_caches_preview() {
 }
 
 #[test]
+fn landmarks_and_skip_to_main_in_all_views() {
+    let mut s = Screen::new();
+    s.app.status_message = "Ready".into();
+    let run_shell = |s: &mut Screen, events: Vec<egui::Event>| {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(860., 560.));
+        s.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let palette = s.app.settings.theme.palette();
+                let mut theme_changed = false;
+                crate::views::render_top_bar(ctx, &mut s.app, &palette, &mut theme_changed);
+                crate::views::render_sidebar(ctx, &mut s.app, &palette);
+                crate::views::render_bottom_status(ctx, &mut s.app, &s.worker, &palette);
+                crate::views::render_main_view(ctx, &mut s.app, &s.worker, &palette);
+            },
+        )
+    };
+    for lang in [Lang::EnUs, Lang::ZhCn] {
+        s.app.settings.lang = lang;
+        for view in AppView::ALL {
+            s.app.navigate(view);
+            if view == AppView::Settings {
+                s.app.status_message = "Ready".into();
+            }
+            let out = run_shell(&mut s, vec![]);
+            let ak = out.platform_output.accesskit_update.as_ref().unwrap();
+            let has_role = |role: egui::accesskit::Role| {
+                ak.nodes
+                    .iter()
+                    .any(|(_, n)| n.role() == role && n.label().is_some_and(|l| !l.is_empty()))
+            };
+            assert!(has_role(egui::accesskit::Role::Banner), "{view:?} {lang:?}");
+            assert!(
+                has_role(egui::accesskit::Role::Navigation),
+                "{view:?} {lang:?}"
+            );
+            assert!(has_role(egui::accesskit::Role::Main), "{view:?} {lang:?}");
+            if view == AppView::Settings {
+                assert!(
+                    has_role(egui::accesskit::Role::ContentInfo),
+                    "{view:?} {lang:?}"
+                );
+            }
+
+            // Click Skip to main content and verify focus lands inside main (not on skip button).
+            let skip_label = crate::i18n::tr(lang, "a11y.skip_to_main");
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|sh| match &sh.shape {
+                    Shape::Text(t) if t.galley.text() == skip_label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing skip button in {view:?} {lang:?}"));
+            for pressed in [true, false] {
+                run_shell(
+                    &mut s,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            let after = run_shell(&mut s, vec![]);
+            let ak_after = after.platform_output.accesskit_update.as_ref().unwrap();
+            let focused_label = ak_after
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == ak_after.focus)
+                .and_then(|(_, n)| n.label());
+            assert_ne!(
+                focused_label,
+                Some(skip_label),
+                "skip to main did not move focus in {view:?} {lang:?}"
+            );
+            assert!(
+                focused_label.is_some(),
+                "expected focused control in {view:?} {lang:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn accessible_modals_trap_focus_and_restore_on_escape() {
+    let mut s = Screen::new();
+    s.app
+        .add_files(vec!["clip_a.mp4".into(), "clip_b.mp4".into()]);
+    // Focus "Clear All" via FocusTarget and activate it via Enter so return_focus captures it.
+    s.app
+        .request_focus(crate::state::FocusTarget::ConvertClearAll);
+    s.frame(vec![]);
+    s.frame(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(s.app.queue.clear_requested);
+    let out = s.frame(vec![]);
+    let ak = out.platform_output.accesskit_update.as_ref().unwrap();
+    // Dialog role + modal + labelled_by heading.
+    let dialog = ak
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::Dialog)
+        .expect("Dialog node should exist");
+    assert!(dialog.1.is_modal());
+    assert!(!dialog.1.labelled_by().is_empty());
+    // Initial focus should be on the safe "Back" button.
+    let focus_label = |ak: &egui::accesskit::TreeUpdate| {
+        ak.nodes
+            .iter()
+            .find(|(id, _)| *id == ak.focus)
+            .and_then(|(_, n)| n.label())
+            .map(str::to_string)
+    };
+    assert_eq!(focus_label(ak).as_deref(), Some("Back"));
+
+    // Tab cycles within modal buttons and wraps back to "Back".
+    let tab_event = || egui::Event::Key {
+        key: egui::Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut visited = Vec::new();
+    for _ in 0..3 {
+        let out = s.frame(vec![tab_event()]);
+        visited.push(focus_label(
+            out.platform_output.accesskit_update.as_ref().unwrap(),
+        ));
+    }
+    assert!(visited.iter().any(|l| l.as_deref() == Some("Clear Done")));
+    assert!(visited
+        .iter()
+        .any(|l| l.as_deref() == Some("Cancel and clear")));
+    assert_eq!(visited.last().unwrap().as_deref(), Some("Back"));
+
+    // Escape closes the modal and restores focus to Clear All.
+    let esc = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    s.frame(vec![esc]);
+    assert!(!s.app.queue.clear_requested);
+    // Step through egui's 1-frame top_modal_layer teardown + requested repaint.
+    s.frame(vec![]);
+    let after = s.frame(vec![]);
+    let ak_after = after.platform_output.accesskit_update.as_ref().unwrap();
+    assert_eq!(focus_label(ak_after).as_deref(), Some("Clear All"));
+}
+
+#[test]
+fn destructive_guards_undo_buffers_and_overwrite_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Screen::new();
+
+    // 1. Images Clear All -> Undo clear.
+    s.app.navigate(AppView::Images);
+    s.app.images.inputs = vec![
+        ImageItem::from(dir.path().join("a.png")),
+        ImageItem::from(dir.path().join("b.png")),
+    ];
+    s.app.images.failed_only = true;
+    s.click("Clear All");
+    assert!(s.app.images.inputs.is_empty());
+    assert!(s.app.images.undo_clear.is_some());
+    s.click("Undo clear");
+    assert_eq!(s.app.images.inputs.len(), 2);
+    assert!(s.app.images.failed_only);
+    assert!(s.app.images.undo_clear.is_none());
+
+    // 2. Metadata Discard draft -> Undo discard.
+    s.app.navigate(AppView::Metadata);
+    s.app.metadata.draft = Some((
+        dir.path().join("song.mp3"),
+        mc_media_tools::MediaTags {
+            title: Some("Draft Title".into()),
+            ..Default::default()
+        },
+    ));
+    s.click("Discard draft");
+    assert!(s.app.metadata.draft.is_none());
+    assert!(s.app.metadata.undo_discard.is_some());
+    s.click("Undo discard");
+    assert!(s.app.metadata.draft.is_some());
+    assert!(s.app.metadata.undo_discard.is_none());
+
+    // 3. Settings plugin Remove opens confirmation modal before sending RemovePlugin.
+    s.app.navigate(AppView::Settings);
+    s.app.settings.needs_settings_refresh = false;
+    let gifski_spec = mc_plugins::find_spec("gifski").unwrap();
+    s.app.settings.plugin_statuses = vec![mc_plugins::PluginStatus {
+        spec: gifski_spec,
+        source: mc_plugins::PluginSource::PluginDataDir,
+        resolved_path: Some(dir.path().join("gifski")),
+        installed_record: None,
+    }];
+    s.click("Remove");
+    assert!(s.app.pending_confirm.is_some());
+    assert!(s.commands.try_recv().is_err());
+    s.click("Cancel");
+    assert!(s.app.pending_confirm.is_none());
+    assert!(s.commands.try_recv().is_err());
+    s.click("Remove");
+    s.click("Remove Plugin");
+    assert!(matches!(
+        s.commands.try_recv(),
+        Ok(WorkerCommand::RemovePlugin { id, .. }) if id == "gifski"
+    ));
+
+    // 4. Metadata export with CollisionPolicy::Overwrite and existing target file opens modal.
+    s.app.navigate(AppView::Metadata);
+    s.app.settings.collision_policy = mc_core::CollisionPolicy::Overwrite;
+    let in_file = dir.path().join("in.mp3");
+    let out_file = dir.path().join("out.mp3");
+    std::fs::write(&in_file, b"in").unwrap();
+    std::fs::write(&out_file, b"existing").unwrap();
+    s.app.metadata.input_path = in_file.display().to_string();
+    s.app.metadata.output_path = out_file.display().to_string();
+    s.app.metadata.source = Some(in_file);
+    s.click("Write & Save");
+    assert!(s.app.pending_confirm.is_some());
+    assert!(s.commands.try_recv().is_err());
+    s.click("Overwrite and Continue");
+    assert!(matches!(
+        s.commands.try_recv(),
+        Ok(WorkerCommand::Export { .. })
+    ));
+}
+
+#[test]
+fn focus_target_queue_removal_reorder_and_navigation_clear() {
+    let mut s = Screen::new();
+    // Navigate clears pending focus.
+    s.app
+        .request_focus(crate::state::FocusTarget::ConvertAddFiles);
+    s.app.navigate(AppView::Merge);
+    assert!(s.app.pending_focus.is_none());
+
+    // Merge row removal & boundary reorder focus transfer.
+    s.app.merge.inputs = vec![PathBuf::from("a.mp4").into(), PathBuf::from("b.mp4").into()];
+    let second_id = s.app.merge.inputs[1].id;
+    s.frame(vec![]);
+    // Move second item up to index 0 -> Move Up unmounts, focus transfers to Move Down on same item.
+    s.click("Move Up");
+    assert_eq!(s.app.merge.inputs[0].id, second_id);
+    let out = s.frame(vec![]);
+    let ak = out.platform_output.accesskit_update.as_ref().unwrap();
+    let focused = ak
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == ak.focus)
+        .and_then(|(_, n)| n.label());
+    assert!(
+        focused.is_some_and(|l| l.contains("Move Down") && l.contains("b.mp4")),
+        "expected focus on Move Down for b.mp4, got {focused:?}"
+    );
+}
+
+#[test]
+fn quick_edit_and_metadata_guidance_accesskit_error_links_and_probe_preservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Screen::new();
+    let src = dir.path().join("clip.mp4");
+    std::fs::write(&src, b"video").unwrap();
+    s.app.add_files(vec![src.clone()]);
+    let task_id = s.app.tasks[0].id;
+    let ready_info = mc_ffmpeg::parse_ffprobe_json(
+        &src,
+        br#"{"format":{"duration":"10.0"},"streams":[{"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080}]}"#,
+    )
+    .unwrap();
+    s.app.tasks[0].stream_probe = StreamProbe::Ready(ready_info.clone());
+
+    s.app.open_task_in_quick_edit(task_id);
+    s.app.quick_edit.crop = "bad".into();
+    let out = s.frame(vec![]);
+    let ak = out.platform_output.accesskit_update.as_ref().unwrap();
+    // Crop field has labelled_by, described_by (hint + error), and error_message.
+    let crop_node = ak
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Crop (x:y:w:h)"))
+        .map(|(_, n)| n)
+        .expect("Crop input node");
+    assert!(!crop_node.labelled_by().is_empty());
+    assert!(!crop_node.described_by().is_empty());
+    assert!(crop_node.error_message().is_some());
+    // Width and Height have visible captions and described_by scale hint.
+    let width_node = ak
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Width"))
+        .map(|(_, n)| n)
+        .expect("Scale Width node");
+    assert!(!width_node.labelled_by().is_empty());
+    assert!(!width_node.described_by().is_empty());
+
+    // Metadata disabled Write & Save shows output-required hint linked via described_by.
+    s.app.navigate(AppView::Metadata);
+    s.app.metadata.input_path = src.display().to_string();
+    s.app.metadata.source = Some(src);
+    s.app.metadata.output_path.clear();
+    let out = s.frame(vec![]);
+    let ak = out.platform_output.accesskit_update.as_ref().unwrap();
+    let write_node = ak
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Write & Save"))
+        .map(|(_, n)| n)
+        .expect("Write & Save button");
+    assert!(write_node.is_disabled());
+    assert!(!write_node.described_by().is_empty());
+}
+
+#[test]
+fn high_contrast_theme_focus_stroke() {
+    let ctx = egui::Context::default();
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        let p = mode.palette();
+        p.apply(&ctx, mode);
+        let stroke = ctx.style().visuals.selection.stroke;
+        assert_eq!(stroke.width, 2.0);
+        assert_eq!(stroke.color, p.text_primary);
+    }
+}
+
+#[test]
 fn quick_edit_commits_source_change_only_on_commit_and_supports_undo() {
     let mut s = Screen::new();
     s.app.add_files(vec!["first.mp4".into()]);
@@ -1823,6 +2171,8 @@ fn batch_images_lossless_quality_resize_mode_ico_ceiling_and_overwrite_collision
         mc_media_tools::ImageResizeMode::CropToFill
     );
     s.click("Convert all images");
+    assert!(s.app.pending_confirm.is_some());
+    s.click("Overwrite and Continue");
     let WorkerCommand::ConvertImages { opts, .. } = s.commands.try_recv().unwrap() else {
         panic!("expected ConvertImages");
     };

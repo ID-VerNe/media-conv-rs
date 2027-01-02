@@ -12,11 +12,30 @@ mod tools;
 mod tracks;
 
 use crate::i18n::{tr, Lang};
-use crate::state::{AppState, AppView};
+use crate::state::{AppState, AppView, FocusTarget, PendingConfirm};
 use crate::theme::{SemanticPalette, ThemeMode};
-use crate::worker::WorkerBridge;
+use crate::worker::{WorkerBridge, WorkerCommand};
 use eframe::egui::{self, RichText, Ui};
 use mc_core::{CollisionPolicy, TaskState};
+
+const PENDING_FOCUS_FALLBACK_KEY: &str = "__mc_pending_focus_fallback";
+const PENDING_MODAL_RETURN_FOCUS_KEY: &str = "__mc_pending_modal_return_focus";
+
+fn set_landmark(
+    ctx: &egui::Context,
+    id: egui::Id,
+    role: egui::accesskit::Role,
+    label: impl Into<String>,
+) {
+    ctx.accesskit_node_builder(id, |node| {
+        node.set_role(role);
+        node.set_label(label.into());
+    });
+}
+
+pub(super) fn any_modal_open(state: &AppState) -> bool {
+    state.queue.clear_requested || state.queue.preset.is_some() || state.pending_confirm.is_some()
+}
 
 pub fn render_top_bar(
     ctx: &egui::Context,
@@ -25,11 +44,21 @@ pub fn render_top_bar(
     theme_changed: &mut bool,
 ) {
     let lang = state.settings.lang;
-    egui::TopBottomPanel::top("top_bar")
+    let panel = egui::TopBottomPanel::top("top_bar")
         .exact_height(44.0)
         .frame(bar_frame(palette, egui::Margin::symmetric(14, 6)))
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
+                let skip_label = tr(lang, "a11y.skip_to_main");
+                let skip_btn = egui::Button::new(
+                    RichText::new(skip_label)
+                        .size(12.0)
+                        .color(palette.text_primary),
+                );
+                if named(ui.add(skip_btn), skip_label).clicked() {
+                    state.request_focus(FocusTarget::MainContent(state.view));
+                    ui.ctx().request_repaint();
+                }
                 ui.label(
                     RichText::new(tr(lang, "app.title"))
                         .size(16.0)
@@ -64,11 +93,17 @@ pub fn render_top_bar(
                 });
             });
         });
+    set_landmark(
+        ctx,
+        panel.response.id,
+        egui::accesskit::Role::Banner,
+        tr(lang, "a11y.landmark_banner"),
+    );
 }
 
 pub fn render_sidebar(ctx: &egui::Context, state: &mut AppState, palette: &SemanticPalette) {
     let lang = state.settings.lang;
-    egui::SidePanel::left("sidebar")
+    let panel = egui::SidePanel::left("sidebar")
         .resizable(false)
         .exact_width(176.0)
         .frame(bar_frame(palette, egui::Margin::symmetric(10, 12)))
@@ -95,6 +130,12 @@ pub fn render_sidebar(ctx: &egui::Context, state: &mut AppState, palette: &Seman
                 }
             }
         });
+    set_landmark(
+        ctx,
+        panel.response.id,
+        egui::accesskit::Role::Navigation,
+        tr(lang, "a11y.landmark_nav"),
+    );
 }
 
 pub fn render_bottom_status(
@@ -110,7 +151,7 @@ pub fn render_bottom_status(
     if !has_status && !batch_active && !standalone_active {
         return;
     }
-    egui::TopBottomPanel::bottom("status_bar")
+    let panel = egui::TopBottomPanel::bottom("status_bar")
         .frame(bar_frame(palette, egui::Margin::symmetric(14, 4)))
         .show(ctx, |ui| {
             if has_status {
@@ -148,7 +189,8 @@ pub fn render_bottom_status(
                             "Batch queue · Running {running} · Waiting {waiting} · Finished {finished}"
                         ),
                     ));
-                    if ui.button(lang.text("查看队列", "View queue")).clicked() {
+                    let view_label = lang.text("查看队列", "View queue");
+                    if named(ui.button(view_label), view_label).clicked() {
                         if let Some(id) = first_active_id {
                             state.show_queue_task(id);
                         } else {
@@ -201,9 +243,9 @@ pub fn render_bottom_status(
                         color,
                         format!("{view_label} · {badge} {:.0}%", slot.item.percent),
                     );
+                    let open_label = lang.text("前往页面", "Open view");
                     if state.view != slot.view
-                        && ui
-                            .button(lang.text("前往页面", "Open view"))
+                        && named(ui.button(open_label), format!("{open_label} {view_label}"))
                             .clicked()
                     {
                         state.navigate(slot.view);
@@ -223,6 +265,12 @@ pub fn render_bottom_status(
                 });
             }
         });
+    set_landmark(
+        ctx,
+        panel.response.id,
+        egui::accesskit::Role::ContentInfo,
+        tr(lang, "a11y.landmark_status"),
+    );
 }
 
 pub fn render_main_view(
@@ -231,7 +279,9 @@ pub fn render_main_view(
     worker: &WorkerBridge,
     palette: &SemanticPalette,
 ) {
-    egui::CentralPanel::default()
+    ctx.data_mut(|d| d.remove::<egui::Id>(egui::Id::new(PENDING_FOCUS_FALLBACK_KEY)));
+    let lang = state.settings.lang;
+    let panel = egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(palette.bg_canvas)
@@ -255,10 +305,8 @@ pub fn render_main_view(
                             "Install missing FFmpeg or ffprobe, then check again.",
                         ),
                     );
-                    if ui
-                        .button(l.text("查看工具状态", "View tool status"))
-                        .clicked()
-                    {
+                    let status_label = l.text("查看工具状态", "View tool status");
+                    if named(ui.button(status_label), status_label).clicked() {
                         state.navigate(AppView::Settings);
                         state.settings.show_tools = true;
                     }
@@ -302,7 +350,11 @@ pub fn render_main_view(
                             diagnostic(ui, l, e);
                         }
                         if matches!(t.state, TaskState::Finished | TaskState::Skipped)
-                            && ui.button(tr(l, "action.reveal")).clicked()
+                            && named(
+                                ui.button(tr(l, "action.reveal")),
+                                format!("{} {}", tr(l, "action.reveal"), t.output_path.display()),
+                            )
+                            .clicked()
                         {
                             reveal_file_in_os(&t.output_path);
                         }
@@ -323,7 +375,12 @@ pub fn render_main_view(
                                     tr(l, "status.finished"),
                                     path.display()
                                 ));
-                                if ui.button(tr(l, "action.reveal")).clicked() {
+                                if named(
+                                    ui.button(tr(l, "action.reveal")),
+                                    format!("{} {}", tr(l, "action.reveal"), path.display()),
+                                )
+                                .clicked()
+                                {
                                     reveal_file_in_os(path);
                                 }
                             }
@@ -331,7 +388,29 @@ pub fn render_main_view(
                     }
                 });
         });
+    set_landmark(
+        ctx,
+        panel.response.id,
+        egui::accesskit::Role::Main,
+        tr(lang, "a11y.landmark_main"),
+    );
     presets::confirm(ctx, state);
+    render_pending_confirm(ctx, state, worker);
+    if !any_modal_open(state) {
+        if let Some(prev) =
+            ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new(PENDING_MODAL_RETURN_FOCUS_KEY)))
+        {
+            ctx.memory_mut(|m| m.request_focus(prev));
+            if ctx.memory(|m| m.top_modal_layer().is_some()) {
+                ctx.request_repaint();
+            } else {
+                ctx.data_mut(|d| {
+                    d.remove::<egui::Id>(egui::Id::new(PENDING_MODAL_RETURN_FOCUS_KEY))
+                });
+            }
+        }
+    }
+    finish_pending_focus(ctx, state);
 }
 
 /// Shared panel frame for top bar, sidebar, and status bar.
@@ -389,9 +468,7 @@ fn probe_file(input: &str, probe: &mut crate::state::StreamProbe, worker: &Worke
     }
 }
 
-fn named(r: egui::Response, label: impl Into<String>) -> egui::Response {
-    r.ctx
-        .accesskit_node_builder(r.id, |n| n.set_label(label.into()));
+pub(super) fn a11y_focus(r: egui::Response) -> egui::Response {
     if r.gained_focus() {
         r.scroll_to_me(None);
     }
@@ -409,11 +486,467 @@ fn named(r: egui::Response, label: impl Into<String>) -> egui::Response {
     r
 }
 
-fn named_combo(response: egui::Response, label: impl Into<String>, value: &str) {
+pub(super) trait FocusUiExt {
+    fn focus_button(&mut self, text: impl Into<egui::WidgetText>) -> egui::Response;
+    fn focus_add_enabled(&mut self, enabled: bool, widget: impl egui::Widget) -> egui::Response;
+    fn focus_checkbox(
+        &mut self,
+        checked: &mut bool,
+        text: impl Into<egui::WidgetText>,
+    ) -> egui::Response;
+    fn focus_radio_value<Value: PartialEq>(
+        &mut self,
+        current_value: &mut Value,
+        alternative: Value,
+        text: impl Into<egui::WidgetText>,
+    ) -> egui::Response;
+    fn focus_selectable_value<Value: PartialEq>(
+        &mut self,
+        current_value: &mut Value,
+        selected_value: Value,
+        text: impl Into<egui::WidgetText>,
+    ) -> egui::Response;
+    fn focus_slider<Num: egui::emath::Numeric>(
+        &mut self,
+        value: &mut Num,
+        range: std::ops::RangeInclusive<Num>,
+        text: impl Into<egui::WidgetText>,
+    ) -> egui::Response;
+}
+
+impl FocusUiExt for Ui {
+    fn focus_button(&mut self, text: impl Into<egui::WidgetText>) -> egui::Response {
+        a11y_focus(self.button(text))
+    }
+
+    fn focus_add_enabled(&mut self, enabled: bool, widget: impl egui::Widget) -> egui::Response {
+        a11y_focus(self.add_enabled(enabled, widget))
+    }
+
+    fn focus_checkbox(
+        &mut self,
+        checked: &mut bool,
+        text: impl Into<egui::WidgetText>,
+    ) -> egui::Response {
+        a11y_focus(self.checkbox(checked, text))
+    }
+
+    fn focus_radio_value<Value: PartialEq>(
+        &mut self,
+        current_value: &mut Value,
+        alternative: Value,
+        text: impl Into<egui::WidgetText>,
+    ) -> egui::Response {
+        a11y_focus(self.radio_value(current_value, alternative, text))
+    }
+
+    fn focus_selectable_value<Value: PartialEq>(
+        &mut self,
+        current_value: &mut Value,
+        selected_value: Value,
+        text: impl Into<egui::WidgetText>,
+    ) -> egui::Response {
+        a11y_focus(self.selectable_value(current_value, selected_value, text))
+    }
+
+    fn focus_slider<Num: egui::emath::Numeric>(
+        &mut self,
+        value: &mut Num,
+        range: std::ops::RangeInclusive<Num>,
+        text: impl Into<egui::WidgetText>,
+    ) -> egui::Response {
+        a11y_focus(self.add(egui::Slider::new(value, range).text(text)))
+    }
+}
+
+pub(super) fn named(r: egui::Response, label: impl Into<String>) -> egui::Response {
+    r.ctx
+        .accesskit_node_builder(r.id, |n| n.set_label(label.into()));
+    a11y_focus(r)
+}
+
+fn named_combo(response: egui::Response, label: impl Into<String>, value: &str) -> egui::Response {
     response
         .ctx
         .accesskit_node_builder(response.id, |node| node.set_value(value));
-    named(response, label);
+    named(response, label)
+}
+
+pub(super) fn accessible_combo<R>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    label: impl Into<String>,
+    selected_text: &str,
+    width: Option<f32>,
+    labelled_by: Option<egui::Id>,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::Response {
+    let mut combo = egui::ComboBox::from_id_salt(id_salt).selected_text(selected_text);
+    if let Some(w) = width {
+        combo = combo.width(w);
+    }
+    let resp = combo.show_ui(ui, add_contents).response;
+    let resp = if let Some(cap) = labelled_by {
+        resp.labelled_by(cap)
+    } else {
+        resp
+    };
+    named_combo(resp, label, selected_text)
+}
+
+pub(super) fn ak_id(id: egui::Id) -> egui::accesskit::NodeId {
+    id.value().into()
+}
+
+pub(super) fn accesskit_group(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    role: egui::accesskit::Role,
+    heading_text: &str,
+    add_contents: impl FnOnce(&mut Ui, egui::Id),
+) {
+    let scope = ui.scope_builder(egui::UiBuilder::new().id_salt(id_salt), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let heading = ui.strong(heading_text);
+            add_contents(ui, heading.id);
+            heading.id
+        })
+        .inner
+    });
+    let heading_id = scope.inner;
+    ui.ctx().accesskit_node_builder(scope.response.id, |node| {
+        node.set_role(role);
+        node.set_labelled_by(vec![ak_id(heading_id)]);
+    });
+}
+
+pub(super) fn apply_pending_focus(
+    state: &mut AppState,
+    target: FocusTarget,
+    r: &egui::Response,
+) -> bool {
+    if !r.enabled() {
+        return false;
+    }
+    if state
+        .pending_focus
+        .as_ref()
+        .is_some_and(|pf| pf.target == target)
+    {
+        r.request_focus();
+        r.scroll_to_me(None);
+        state.pending_focus = None;
+        return true;
+    }
+    if state
+        .pending_focus
+        .as_ref()
+        .is_some_and(|pf| pf.fallback.as_ref() == Some(&target))
+    {
+        r.ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new(PENDING_FOCUS_FALLBACK_KEY), r.id);
+        });
+    }
+    false
+}
+
+pub(super) fn claim_main_focus(state: &mut AppState, r: &egui::Response) -> bool {
+    apply_pending_focus(state, FocusTarget::MainContent(state.view), r)
+}
+
+fn finish_pending_focus(ctx: &egui::Context, state: &mut AppState) {
+    let fallback_id =
+        ctx.data_mut(|d| d.get_temp::<egui::Id>(egui::Id::new(PENDING_FOCUS_FALLBACK_KEY)));
+    if let Some(pf) = state.pending_focus.as_mut() {
+        if !pf.offered {
+            pf.offered = true;
+            ctx.request_repaint();
+        } else {
+            if let Some(fb_id) = fallback_id {
+                ctx.memory_mut(|m| m.request_focus(fb_id));
+                ctx.request_repaint();
+            }
+            state.pending_focus = None;
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ModalFocusState {
+    return_focus: Option<egui::Id>,
+    initialized: bool,
+    focus_order: Vec<egui::Id>,
+    initial_focus: Option<egui::Id>,
+}
+
+pub(super) struct ModalScope {
+    focus_order: Vec<egui::Id>,
+    initial_focus: Option<egui::Id>,
+}
+
+impl ModalScope {
+    pub(super) fn register(&mut self, r: &egui::Response) {
+        if r.enabled() && !self.focus_order.contains(&r.id) {
+            self.focus_order.push(r.id);
+        }
+    }
+
+    pub(super) fn set_initial(&mut self, r: &egui::Response) {
+        self.register(r);
+        if r.enabled() && self.initial_focus.is_none() {
+            self.initial_focus = Some(r.id);
+        }
+    }
+
+    pub(super) fn button(&mut self, ui: &mut Ui, label: &str) -> egui::Response {
+        let r = named(ui.button(label), label);
+        self.register(&r);
+        r
+    }
+
+    pub(super) fn safe_button(&mut self, ui: &mut Ui, label: &str) -> egui::Response {
+        let r = named(ui.button(label), label);
+        self.set_initial(&r);
+        r
+    }
+}
+
+pub(super) struct AccessibleModalOutcome {
+    pub closed_by_escape_or_backdrop: bool,
+}
+
+pub(super) fn accessible_modal(
+    ctx: &egui::Context,
+    id_salt: &str,
+    title: &str,
+    width: Option<f32>,
+    max_width: Option<f32>,
+    add_contents: impl FnOnce(&mut Ui, &mut ModalScope) -> bool,
+) -> AccessibleModalOutcome {
+    let modal_id = egui::Id::new(id_salt);
+    let state_id = modal_id.with("__a11y_modal_state");
+    let mut mstate = ctx
+        .data(|d| d.get_temp::<ModalFocusState>(state_id))
+        .unwrap_or_default();
+
+    if !mstate.initialized {
+        mstate.return_focus = ctx.memory(|m| m.focused());
+        mstate.initialized = true;
+    }
+
+    // Intercept Tab / Shift+Tab before rendering so egui never tabs to background controls.
+    if !mstate.focus_order.is_empty() {
+        let shift_tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
+        let tab =
+            !shift_tab && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+        if shift_tab || tab {
+            let cur = ctx.memory(|m| m.focused());
+            let len = mstate.focus_order.len();
+            let next_idx = match cur.and_then(|id| mstate.focus_order.iter().position(|&x| x == id))
+            {
+                Some(idx) if shift_tab => (idx + len - 1) % len,
+                Some(idx) => (idx + 1) % len,
+                None if shift_tab => len - 1,
+                None => 0,
+            };
+            ctx.memory_mut(|m| m.request_focus(mstate.focus_order[next_idx]));
+            ctx.request_repaint();
+        }
+    }
+
+    let mut scope = ModalScope {
+        focus_order: Vec::new(),
+        initial_focus: None,
+    };
+    let mut heading_id = modal_id.with("__heading");
+    let mut closed_by_inner = false;
+
+    let modal_resp = egui::Modal::new(modal_id).show(ctx, |ui| {
+        if let Some(w) = width {
+            ui.set_width(w);
+        }
+        if let Some(mw) = max_width {
+            ui.set_max_width(mw);
+        }
+        let heading = ui.heading(title);
+        heading_id = heading.id;
+        closed_by_inner = add_contents(ui, &mut scope);
+    });
+
+    ctx.accesskit_node_builder(modal_resp.response.id, |node| {
+        node.set_role(egui::accesskit::Role::Dialog);
+        node.set_modal();
+        node.set_labelled_by(vec![ak_id(heading_id)]);
+    });
+
+    let closed_by_escape_or_backdrop = modal_resp.should_close();
+    if closed_by_inner || closed_by_escape_or_backdrop {
+        ctx.data_mut(|d| d.remove::<ModalFocusState>(state_id));
+        if let Some(prev) = mstate.return_focus {
+            ctx.memory_mut(|m| m.request_focus(prev));
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new(PENDING_MODAL_RETURN_FOCUS_KEY), prev);
+            });
+            ctx.request_repaint();
+        }
+    } else {
+        let initial = scope
+            .initial_focus
+            .or_else(|| scope.focus_order.first().copied());
+        let cur = ctx.memory(|m| m.focused());
+        let focus_inside = cur.is_some_and(|id| scope.focus_order.contains(&id));
+        if !focus_inside {
+            if let Some(target) = initial {
+                ctx.memory_mut(|m| m.request_focus(target));
+                ctx.request_repaint();
+            }
+        }
+        mstate.focus_order = scope.focus_order;
+        mstate.initial_focus = initial;
+        ctx.data_mut(|d| d.insert_temp(state_id, mstate));
+    }
+
+    AccessibleModalOutcome {
+        closed_by_escape_or_backdrop,
+    }
+}
+
+fn render_pending_confirm(ctx: &egui::Context, state: &mut AppState, worker: &WorkerBridge) {
+    let Some(pending) = state.pending_confirm.as_ref() else {
+        return;
+    };
+    let l = state.settings.lang;
+    let title = match pending {
+        PendingConfirm::RemovePlugin { .. } => tr(l, "modal.remove_plugin_title"),
+        PendingConfirm::OverwriteExport { .. } | PendingConfirm::OverwriteImages { .. } => {
+            tr(l, "modal.overwrite_title")
+        }
+    };
+    let mut confirmed = false;
+    let mut cancelled = false;
+
+    let outcome = accessible_modal(
+        ctx,
+        "pending_confirm",
+        title,
+        None,
+        Some(440.),
+        |ui, scope| {
+            match pending {
+                PendingConfirm::RemovePlugin {
+                    display_name,
+                    plugins_dir,
+                    ..
+                } => {
+                    ui.label(l.text(
+                    &format!(
+                        "确定卸载插件「{display_name}」吗？这将从磁盘永久删除其插件目录（{}）。",
+                        plugins_dir.display()
+                    ),
+                    &format!(
+                        "Remove plugin \"{display_name}\"? Its directory under {} will be permanently deleted from disk.",
+                        plugins_dir.display()
+                    ),
+                ));
+                }
+                PendingConfirm::OverwriteExport { output, .. } => {
+                    ui.label(l.text(
+                        &format!("目标文件已存在，继续将会覆盖原文件：\n{}", output.display()),
+                        &format!(
+                            "The destination file already exists and will be overwritten:\n{}",
+                            output.display()
+                        ),
+                    ));
+                }
+                PendingConfirm::OverwriteImages { conflicts, .. } => {
+                    ui.label(l.text(
+                        &format!(
+                            "共有 {} 个目标文件已存在，继续将会覆盖这些文件：",
+                            conflicts.len()
+                        ),
+                        &format!(
+                            "{} existing target file(s) will be overwritten:",
+                            conflicts.len()
+                        ),
+                    ));
+                    for path in conflicts.iter().take(5) {
+                        ui.label(path.display().to_string());
+                    }
+                    if conflicts.len() > 5 {
+                        let extra = conflicts.len() - 5;
+                        ui.label(l.text(
+                            &format!("另有 {extra} 个文件…"),
+                            &format!("…and {extra} more file(s)"),
+                        ));
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            let confirm_label = match pending {
+                PendingConfirm::RemovePlugin { .. } => tr(l, "modal.remove_plugin_confirm"),
+                PendingConfirm::OverwriteExport { .. } | PendingConfirm::OverwriteImages { .. } => {
+                    tr(l, "modal.overwrite_confirm")
+                }
+            };
+            ui.horizontal_wrapped(|ui| {
+                if scope.safe_button(ui, tr(l, "action.cancel")).clicked() {
+                    cancelled = true;
+                }
+                if scope.button(ui, confirm_label).clicked() {
+                    confirmed = true;
+                }
+            });
+            cancelled || confirmed
+        },
+    );
+
+    if cancelled || outcome.closed_by_escape_or_backdrop {
+        state.pending_confirm = None;
+    } else if confirmed {
+        if let Some(action) = state.pending_confirm.take() {
+            match action {
+                PendingConfirm::RemovePlugin { id, .. } => {
+                    state.remove_plugin(worker, id.clone());
+                    state.request_focus_with_fallback(
+                        FocusTarget::SettingsPluginInstall(id),
+                        FocusTarget::SettingsOpenPluginsDir,
+                    );
+                    ctx.request_repaint();
+                }
+                PendingConfirm::OverwriteExport {
+                    view,
+                    input,
+                    output,
+                    kind,
+                } => {
+                    state.export_for_view(worker, view, input, output, kind);
+                }
+                PendingConfirm::OverwriteImages {
+                    inputs,
+                    protected,
+                    output_dir,
+                    opts,
+                    ..
+                } => {
+                    for (id, _) in &inputs {
+                        if let Some(row) = state.images.inputs.iter_mut().find(|r| r.id == *id) {
+                            row.pending = true;
+                        }
+                    }
+                    state.images.error = None;
+                    state.images.busy = true;
+                    state.images.invalidate_cache();
+                    worker.send(WorkerCommand::ConvertImages {
+                        inputs,
+                        protected,
+                        output_dir,
+                        opts,
+                        policy: state.settings.collision_policy,
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn text_field_inner(
@@ -549,15 +1082,21 @@ pub(super) fn standalone_busy_notice(
                 ),
             ),
         );
-        if state.view != slot.view && ui.button(lang.text("前往页面", "Open view")).clicked() {
+        let open_label = lang.text("前往页面", "Open view");
+        if state.view != slot.view
+            && named(ui.button(open_label), format!("{open_label} {source}")).clicked()
+        {
             state.navigate(slot.view);
         }
-        if ui
-            .add_enabled(
+        let cancel_label = tr(lang, "action.cancel");
+        if named(
+            ui.add_enabled(
                 slot.item.state != TaskState::Cancelling,
-                egui::Button::new(tr(lang, "action.cancel")),
-            )
-            .clicked()
+                egui::Button::new(cancel_label),
+            ),
+            format!("{cancel_label} {source}"),
+        )
+        .clicked()
         {
             state.cancel_standalone(worker);
         }
@@ -634,6 +1173,11 @@ fn destination(ui: &mut Ui, state: &AppState, output: &str) {
                 "目标已存在，将跳过。",
                 "This file exists and will be skipped.",
             ));
+        } else if path.is_file() && state.settings.collision_policy == CollisionPolicy::Overwrite {
+            ui.colored_label(
+                state.settings.theme.palette().status_warning,
+                tr(l, "dest.overwrite_warn"),
+            );
         }
     }
 }
@@ -703,6 +1247,12 @@ fn diagnostic(ui: &mut Ui, l: Lang, detail: &str) {
         l.text(
             "变速无法同步内嵌字幕。恢复 1× 或取消字幕选择。",
             "Reset speed to 1× or deselect embedded subtitles.",
+        )
+        .into()
+    } else if detail.contains("is a bitmap") {
+        l.text(
+            "位图字幕无法转码。请改选文本字幕，或使用无损 MKV 预设。",
+            "Bitmap subtitles cannot be transcoded. Select a text subtitle track or use lossless MKV.",
         )
         .into()
     } else if detail.contains("cannot copy subtitle") {

@@ -1,7 +1,7 @@
 //! UI ownership of queue runs and request-scoped results.
-use crate::state::{AppState, StandaloneJob, StreamProbe, UiTaskItem};
+use crate::state::{AppState, PendingConfirm, StandaloneJob, StreamProbe, UiTaskItem};
 use crate::worker::{Export, UiEvent, WorkerBridge, WorkerCommand};
-use mc_core::{ConversionTask, TaskState};
+use mc_core::{CollisionPolicy, ConversionTask, TaskState};
 use mc_queue::{QueueEvent, SchedulerConfig};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -46,6 +46,7 @@ impl AppState {
         }
         let request = Uuid::new_v4();
         self.settings.plugin_remove_request = Some(request);
+        self.settings.plugin_remove_error = None;
         worker.send(WorkerCommand::RemovePlugin {
             request,
             id,
@@ -68,16 +69,49 @@ impl AppState {
         self.settings.shell_menu_mutate_request = Some(request);
         worker.send(WorkerCommand::UnregisterShellMenu { request });
     }
-    pub fn export(&mut self, worker: &WorkerBridge, input: PathBuf, output: PathBuf, kind: Export) {
+    pub fn request_export(
+        &mut self,
+        worker: &WorkerBridge,
+        input: PathBuf,
+        output: PathBuf,
+        kind: Export,
+    ) {
         if self.exporting.contains_key(&self.view) {
             return;
         }
+        if self.settings.collision_policy == CollisionPolicy::Overwrite && output.is_file() {
+            self.pending_confirm = Some(PendingConfirm::OverwriteExport {
+                view: self.view,
+                input,
+                output,
+                kind,
+            });
+            return;
+        }
+        self.export(worker, input, output, kind);
+    }
+
+    pub fn export(&mut self, worker: &WorkerBridge, input: PathBuf, output: PathBuf, kind: Export) {
+        self.export_for_view(worker, self.view, input, output, kind);
+    }
+
+    pub fn export_for_view(
+        &mut self,
+        worker: &WorkerBridge,
+        view: crate::state::AppView,
+        input: PathBuf,
+        output: PathBuf,
+        kind: Export,
+    ) {
+        if self.exporting.contains_key(&view) {
+            return;
+        }
         let request = Uuid::new_v4();
-        self.exporting.insert(self.view, request);
-        self.exported.remove(&self.view);
-        self.queue.standalone_last.remove(&self.view);
+        self.exporting.insert(view, request);
+        self.exported.remove(&view);
+        self.queue.standalone_last.remove(&view);
         worker.send(WorkerCommand::Export {
-            view: self.view,
+            view,
             request,
             input,
             output,
@@ -438,6 +472,7 @@ impl AppState {
                 }
                 self.settings.plugin_statuses = statuses;
                 self.settings.plugin_request = None;
+                self.settings.plugin_remove_error = None;
                 self.status_message = match result {
                     Ok(path) => format!("{}: {path}", l.text("插件已安装", "Plugin installed")),
                     Err(e) => format!(
@@ -469,14 +504,21 @@ impl AppState {
                     self.settings.plugins_dir = plugins_dir;
                 }
                 self.settings.plugin_statuses = statuses;
-                if let Err(e) = result {
-                    self.status_message = format!(
-                        "{}: {e}",
-                        l.text(
-                            "卸载插件失败，请检查权限",
-                            "Cannot remove plugin. Check permissions"
-                        )
-                    );
+                match result {
+                    Ok(_) => {
+                        self.settings.plugin_remove_error = None;
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "{}: {e}",
+                            l.text(
+                                "卸载插件失败，请检查权限",
+                                "Cannot remove plugin. Check permissions"
+                            )
+                        );
+                        self.settings.plugin_remove_error = Some(msg.clone());
+                        self.status_message = msg;
+                    }
                 }
             }
             ShellMenuQueried {

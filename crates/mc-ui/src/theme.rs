@@ -108,7 +108,7 @@ impl SemanticPalette {
         visuals.error_fg_color = self.status_danger;
         visuals.hyperlink_color = self.accent_primary;
         visuals.selection.bg_fill = self.accent_primary;
-        visuals.selection.stroke = Stroke::new(1.0_f32, self.accent_text);
+        visuals.selection.stroke = Stroke::new(2.0_f32, self.text_primary);
 
         visuals.widgets.noninteractive.bg_fill = self.bg_surface;
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.text_primary);
