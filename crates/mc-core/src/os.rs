@@ -308,7 +308,7 @@ mod unix_proc {
 
 #[cfg(windows)]
 mod win_proc {
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void, CStr};
     use std::io;
 
     const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
@@ -317,26 +317,26 @@ mod win_proc {
     extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
-        fn GetModuleHandleA(module_name: *const u8) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
+        fn GetModuleHandleA(module_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *mut c_void;
     }
 
     type NtProcessFn = unsafe extern "system" fn(*mut c_void) -> i32;
 
     pub fn suspend(pid: u32) -> io::Result<()> {
-        call_nt_process(pid, b"NtSuspendProcess\0")
+        call_nt_process(pid, c"NtSuspendProcess")
     }
 
     pub fn resume(pid: u32) -> io::Result<()> {
-        call_nt_process(pid, b"NtResumeProcess\0")
+        call_nt_process(pid, c"NtResumeProcess")
     }
 
-    fn call_nt_process(pid: u32, proc_name: &[u8]) -> io::Result<()> {
+    fn call_nt_process(pid: u32, proc_name: &CStr) -> io::Result<()> {
         if pid == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid 0"));
         }
         // SAFETY: `ntdll.dll` is always loaded in every Win32 process.
-        let ntdll = unsafe { GetModuleHandleA(b"ntdll.dll\0".as_ptr()) };
+        let ntdll = unsafe { GetModuleHandleA(c"ntdll.dll".as_ptr()) };
         if ntdll.is_null() {
             return Err(io::Error::last_os_error());
         }

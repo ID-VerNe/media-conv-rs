@@ -221,7 +221,7 @@ async fn pause_cancel_and_resume_do_not_restart() {
     })
     .await
     .unwrap();
-    assert_eq!(s.pause_all().await, 1);
+    assert_eq!(s.pause_all().await, 2);
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(s.cancel_task(id).await);
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -324,6 +324,9 @@ async fn pause_lets_current_file_finish_before_resuming_waiting_task() {
         async move { s.run_all().await }
     });
     tokio::time::timeout(Duration::from_secs(10), async {
+        let mut paused_first = false;
+        let mut paused_second = false;
+        let mut resumed_first = false;
         loop {
             if let mc_queue::QueueEvent::StateChanged { task_id, state, .. } =
                 events.recv().await.unwrap()
@@ -331,9 +334,26 @@ async fn pause_lets_current_file_finish_before_resuming_waiting_task() {
                 match state {
                     TaskState::Running => {
                         assert_eq!(task_id, first);
-                        assert_eq!(s.pause_all().await, 1);
+                        if !resumed_first {
+                            assert_eq!(s.pause_all().await, 2);
+                        }
                     }
-                    TaskState::Paused => assert_eq!(task_id, second),
+                    TaskState::Paused => {
+                        if task_id == first {
+                            paused_first = true;
+                        } else if task_id == second {
+                            paused_second = true;
+                        } else {
+                            panic!("unexpected paused task {task_id}");
+                        }
+                        if paused_first && paused_second && !resumed_first {
+                            assert!(!batch.is_finished());
+                            assert_eq!(s.stats().await.paused, 2);
+                            assert!(!dir.join("two.mp4").exists());
+                            resumed_first = true;
+                            assert!(s.resume_task(first).await);
+                        }
+                    }
                     TaskState::Finished => {
                         assert_eq!(task_id, first);
                         break;
