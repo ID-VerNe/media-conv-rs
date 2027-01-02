@@ -1792,7 +1792,7 @@ name = "mc-core"
 version = "0.1.0"
 dependencies = [
  "serde",
- "thiserror 1.0.69",
+ "thiserror 2.0.27",
  "uuid",
 ]
 
@@ -1804,7 +1804,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.27",
  "tokio",
  "uuid",
 ]
@@ -1817,7 +1817,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.27",
  "tokio",
 ]
 
@@ -1829,7 +1829,7 @@ dependencies = [
  "mc-update",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
+ "thiserror 2.0.27",
  "tokio",
  "zip",
 ]
@@ -1841,7 +1841,7 @@ dependencies = [
  "mc-core",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
+ "thiserror 2.0.27",
  "toml 0.8.23",
 ]
 
@@ -1856,7 +1856,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.27",
  "tokio",
  "uuid",
 ]
@@ -1888,7 +1888,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 1.0.69",
+ "thiserror 2.0.27",
  "uuid",
 ]
 
