@@ -181,6 +181,49 @@ fn preview_tracks_text(l: Lang, row: &UiTaskItem, preset: &mc_presets::Preset) -
     )
 }
 
+fn row_needs_confirm(row: &UiTaskItem, preset: &mc_presets::Preset) -> bool {
+    let mut next = row.clone();
+    next.set_preset(preset);
+    let mut kept = indices(&next.edit.streams).collect::<std::collections::HashSet<_>>();
+    let loses_tracks = row
+        .saved_tracks
+        .iter()
+        .flat_map(|s| indices(&s.original))
+        .chain(indices(&row.edit.streams))
+        .any(|i| kept.insert(i));
+    let overrides_custom_scale = row.edit.scale.is_some() && preset.scale.is_some();
+    loses_tracks || overrides_custom_scale
+}
+
+fn apply_preset_now(
+    state: &mut AppState,
+    row: Option<uuid::Uuid>,
+    pid: String,
+    pr: &mc_presets::Preset,
+) {
+    let affected: Vec<UiTaskItem> = state
+        .tasks
+        .iter()
+        .filter(|t| t.can_edit() && (row.is_none() || row == Some(t.id)))
+        .cloned()
+        .collect();
+    state.queue.undo_preset = Some((state.selected_preset_id.clone(), affected));
+    if let Some(id) = row {
+        if let Some(t) = state.tasks.iter_mut().find(|t| t.id == id) {
+            t.set_preset(pr);
+        }
+    } else {
+        state.apply_batch_preset(&pid);
+        state.selected_preset_inspect = Some(pid);
+    }
+    state.queue.preset = None;
+    state.queue.preset_preview = None;
+    state.queue.invalidate_all();
+    if state.view == AppView::Presets {
+        state.navigate(AppView::Convert);
+    }
+}
+
 pub(super) fn confirm(ctx: &egui::Context, state: &mut AppState) {
     let Some((row, pid)) = state.queue.preset.clone() else {
         state.queue.preset_preview = None;
@@ -197,16 +240,21 @@ pub(super) fn confirm(ctx: &egui::Context, state: &mut AppState) {
         .as_ref()
         .is_some_and(|c| c.row == row && c.preset_id == pid && c.lang == l);
     if !cache_hit {
-        let rows = state
+        let rows: Vec<PresetPreviewRow> = state
             .tasks
             .iter()
             .filter(|t| t.can_edit() && (row.is_none() || row == Some(t.id)))
+            .filter(|t| row_needs_confirm(t, &pr))
             .map(|t| PresetPreviewRow {
                 input_label: t.inputs[0].display().to_string(),
                 keep_custom_size: t.edit.scale.is_some(),
                 track_summary: preview_tracks_text(l, t, &pr),
             })
             .collect();
+        if rows.is_empty() {
+            apply_preset_now(state, row, pid, &pr);
+            return;
+        }
         state.queue.preset_preview = Some(PresetConfirmCache {
             row,
             preset_id: pid.clone(),
@@ -315,25 +363,7 @@ pub(super) fn confirm(ctx: &egui::Context, state: &mut AppState) {
         state.queue.preset_preview = None;
     }
     if apply {
-        let affected: Vec<UiTaskItem> = state
-            .tasks
-            .iter()
-            .filter(|t| t.can_edit() && (row.is_none() || row == Some(t.id)))
-            .cloned()
-            .collect();
-        state.queue.undo_preset = Some((state.selected_preset_id.clone(), affected));
-        if let Some(id) = row {
-            if let Some(t) = state.tasks.iter_mut().find(|t| t.id == id) {
-                t.set_preset(&pr);
-            }
-        } else {
-            state.apply_batch_preset(&pid);
-            state.selected_preset_inspect = Some(pid);
-        }
-        state.queue.preset = None;
-        state.queue.preset_preview = None;
-        state.queue.invalidate_all();
-        state.navigate(AppView::Convert);
+        apply_preset_now(state, row, pid, &pr);
     }
 }
 

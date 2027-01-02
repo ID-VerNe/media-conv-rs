@@ -827,7 +827,9 @@ fn queue_scope_preset_dialog_five_tracks_and_undo() {
     ] {
         s.app.navigate(view);
         s.app.queue.preset = Some((row, "tiktok-vertical".into()));
-        s.click("Apply");
+        // Non-destructive preset switch applies immediately without opening a modal.
+        s.frame(vec![]);
+        assert!(s.app.queue.preset.is_none());
         let task = s.app.build_conversion_task(&s.app.tasks[0]).unwrap();
         let scale = task.edit.scale.unwrap();
         assert_eq!(
@@ -972,50 +974,68 @@ async fn five_tracks_mp3_copy_and_restored_mp4_match_preset_preview() {
         subtitle_indices: vec![5, 4],
     };
     let worker = WorkerBridge::spawn(s.ctx.clone());
-    for (pid, preview, button, index) in [
+    for (pid, preview, button, standalone) in [
         (
             "mp3-320k",
-            "Keep: #3 jpn · Exclude: #1, #2 eng, #5 fra, #4 eng",
+            Some("Keep: #3 jpn · Exclude: #1, #2 eng, #5 fra, #4 eng"),
             "Export a copy",
-            1,
+            true,
         ),
-        (
-            "mp4-h264-1080p",
-            "Keep: #1, #3 jpn, #2 eng, #5 fra, #4 eng · Exclude: —",
-            "Start ready (1)",
-            0,
-        ),
+        ("mp4-h264-1080p", None, "Start ready (1)", false),
     ] {
         s.app.navigate(AppView::Convert);
         s.app.queue.preset = Some((Some(id), pid.into()));
         s.frame(vec![]);
-        assert!(
-            s.frame(vec![])
-                .shapes
-                .iter()
-                .any(|shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == preview)),
-            "{preview}"
-        );
-        s.click("Apply");
+        if let Some(preview) = preview {
+            assert!(
+                s.frame(vec![]).shapes.iter().any(
+                    |shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == preview)
+                ),
+                "{preview}"
+            );
+            s.click("Apply");
+        } else {
+            assert!(s.app.queue.preset.is_none());
+            assert_eq!(s.app.tasks[0].preset_id, pid);
+        }
         s.app.open_task_in_quick_edit(id);
-        if index == 0 {
+        if !standalone {
             s.app.quick_edit.scale_w = "96".into();
             s.app.quick_edit.scale_h = "64".into();
             s.click("Apply to original task");
         }
         s.click(button);
         let cmd = s.commands.try_recv().unwrap();
-        assert!(matches!(&cmd, WorkerCommand::RunBatch{tasks,..} if tasks.len()==1));
-        worker.send(cmd);
-        while s.app.queue.run.is_some() {
-            s.app.receive(worker.next_event());
+        if standalone {
+            assert!(matches!(&cmd, WorkerCommand::RunStandalone { .. }));
+        } else {
+            assert!(matches!(&cmd, WorkerCommand::RunBatch { tasks, .. } if tasks.len() == 1));
         }
-        let item = &s.app.tasks[index];
+        worker.send(cmd);
+        if standalone {
+            while s.app.queue.standalone_active.is_some() {
+                s.app.receive(worker.next_event());
+            }
+        } else {
+            while s.app.queue.run.is_some() {
+                s.app.receive(worker.next_event());
+            }
+        }
+        let item = if standalone {
+            assert_eq!(s.app.tasks.len(), 1);
+            s.app
+                .queue
+                .standalone_last
+                .get(&AppView::QuickEdit)
+                .unwrap()
+        } else {
+            &s.app.tasks[0]
+        };
         assert_eq!(item.state, TaskState::Finished, "{:?}", item.error);
         let result = mc_ffmpeg::probe_media("ffprobe", &item.output_path)
             .await
             .unwrap();
-        if index == 1 {
+        if standalone {
             assert_eq!(s.app.tasks[0].state, TaskState::Idle);
             assert_eq!(item.edit.streams.audio_indices, [3]);
             assert!(result.video_streams.is_empty() && result.subtitle_streams.is_empty());
@@ -1074,24 +1094,28 @@ fn editing_targets_one_row_or_a_separate_copy_and_focuses_first_error() {
     s.app.quick_edit.trim_start = "2".into();
     s.click("Export a copy");
     s.click("Export a copy");
-    let WorkerCommand::RunBatch { run, tasks, .. } = s.commands.try_recv().unwrap() else {
+    let WorkerCommand::RunStandalone { run, task, .. } = s.commands.try_recv().unwrap() else {
         panic!()
     };
     assert!(s.commands.try_recv().is_err());
-    assert_eq!(tasks.len(), 1);
-    assert_ne!(tasks[0].id, id);
-    assert_ne!(tasks[0].output_path, s.app.tasks[0].output_path);
-    assert_eq!(tasks[0].edit.streams.audio_indices, [1]);
-    assert_eq!(tasks[0].edit.trim.as_ref().unwrap().start_secs, 2.);
+    assert_eq!(s.app.tasks.len(), 2);
+    assert_ne!(task.id, id);
+    assert_ne!(task.output_path, s.app.tasks[0].output_path);
+    assert_eq!(task.edit.streams.audio_indices, [1]);
+    assert_eq!(task.edit.trim.as_ref().unwrap().start_secs, 2.);
     assert_eq!(s.app.tasks[0].edit.trim.as_ref().unwrap().start_secs, 1.);
     s.app.navigate(AppView::Convert);
-    s.app.cancel(&s.worker, tasks[0].id, true);
-    assert_eq!(s.app.tasks[2].state, TaskState::Cancelling);
-    assert!(matches!(s.commands.try_recv(),Ok(WorkerCommand::CancelTask(job)) if job==tasks[0].id));
-    let mut jobs = tasks;
-    jobs[0].state = TaskState::Cancelled;
-    s.app.receive(UiEvent::BatchEnded(run, jobs));
+    s.app.cancel_standalone(&s.worker);
+    assert_eq!(
+        s.app.queue.standalone_active.as_ref().unwrap().item.state,
+        TaskState::Cancelling
+    );
+    assert!(matches!(s.commands.try_recv(), Ok(WorkerCommand::CancelStandalone(r)) if r == run));
+    let mut job = task;
+    job.state = TaskState::Cancelled;
+    s.app.receive(UiEvent::StandaloneEnded(run, job));
     assert_eq!(s.app.tasks.len(), 2);
+    assert!(s.app.queue.standalone_active.is_none());
     assert!(s.app.queue.run.is_none());
 }
 
@@ -1316,10 +1340,10 @@ fn compression_size_preview_matches_both_encoding_passes() {
         );
     }
     s.click("Run");
-    let WorkerCommand::RunBatch { tasks, caps, .. } = s.commands.try_recv().unwrap() else {
-        panic!("expected a compression task")
+    let WorkerCommand::RunStandalone { task, caps, .. } = s.commands.try_recv().unwrap() else {
+        panic!("expected a standalone compression task")
     };
-    let task = &tasks[0];
+    let task = &task;
     assert!(task.two_pass);
     assert_eq!(task.duration_secs, Some(5.));
     assert_eq!(task.output.crf, None);
@@ -1342,16 +1366,24 @@ fn compression_retries_at_displayed_path_and_honors_completion_before_cancel() {
     s.app.compress.crf = 26;
     s.app.compress.two_pass = true;
     s.click("Run");
-    let WorkerCommand::RunBatch { run, mut tasks, .. } = s.commands.try_recv().unwrap() else {
+    let WorkerCommand::RunStandalone { run, mut task, .. } = s.commands.try_recv().unwrap() else {
         panic!()
     };
-    assert!(!tasks[0].two_pass);
-    assert_eq!(tasks[0].output.crf, Some(26));
-    assert_eq!(tasks[0].output.video_bitrate_kbps, None);
-    tasks[0].state = TaskState::Failed;
-    tasks[0].output_path = "out (1).mp4".into();
-    s.app.receive(UiEvent::BatchEnded(run, tasks));
+    assert!(!task.two_pass);
+    assert_eq!(task.output.crf, Some(26));
+    assert_eq!(task.output.video_bitrate_kbps, None);
+    assert!(s.app.tasks.is_empty());
+    task.state = TaskState::Failed;
+    task.output_path = "out (1).mp4".into();
+    s.app.receive(UiEvent::StandaloneEnded(run, task));
+    assert!(s.app.queue.standalone_active.is_none());
+
+    // Batch queue retry at displayed path and completion-before-cancel.
     s.app.navigate(AppView::Convert);
+    s.app.add_files(vec!["source.mkv".into()]);
+    s.app.tasks[0].state = TaskState::Failed;
+    s.app.tasks[0].output_path = "out (1).mp4".into();
+    s.app.queue.invalidate_all();
     s.click("Retry failed (1)");
     let WorkerCommand::RunBatch {
         run: retry,
@@ -1578,9 +1610,11 @@ fn large_queues_virtualize_rows_and_preset_modal_caches_preview() {
         "expected virtualized Convert queue to render only visible rows, rendered {rendered_rows}"
     );
 
-    // Open preset confirmation modal on the 250-item queue.
-    let pid = s.app.catalog.presets[0].id.clone();
-    s.app.queue.preset = Some((None, pid));
+    // Open destructive preset confirmation modal on the 250-item queue (dropping video tracks).
+    for row in &mut s.app.tasks {
+        row.edit.streams.video_index = Some(0);
+    }
+    s.app.queue.preset = Some((None, "mp3-320k".into()));
     s.frame(vec![]);
     let cache_ptr = s
         .app
@@ -1966,4 +2000,259 @@ fn high_contrast_theme_focus_stroke() {
         assert_eq!(stroke.width, 2.0);
         assert_eq!(stroke.color, p.text_primary);
     }
+}
+
+#[test]
+fn quick_edit_commits_source_change_only_on_commit_and_supports_undo() {
+    let mut s = Screen::new();
+    s.app.add_files(vec!["first.mp4".into()]);
+    let id = s.app.tasks[0].id;
+    s.app.tasks[0].stream_probe = probe();
+    s.app.open_task_in_quick_edit(id);
+    s.app.quick_edit.trim_start = "3".into();
+    s.app.quick_edit.crop = "0:0:1280:720".into();
+    s.app.quick_edit.speed = 1.5;
+    s.app.quick_edit.volume = 0.8;
+    s.app.quick_edit.rotate = mc_core::RotateMode::Cw90;
+    s.frame(vec![]);
+
+    // Typing characters into Input file without losing focus/pressing Enter does NOT reset edits.
+    s.app.quick_edit.input_path = "first.mp".into();
+    s.frame(vec![]);
+    assert_eq!(s.app.quick_edit.trim_start, "3");
+    assert_eq!(s.app.quick_edit.crop, "0:0:1280:720");
+    assert!(!s.app.quick_edit.changed_source);
+
+    // Committing via AccessKit SetValue resets edits and offers Undo.
+    let tree = s.frame(vec![]).platform_output.accesskit_update.unwrap();
+    let input_node = tree
+        .nodes
+        .iter()
+        .find_map(|(nid, n)| (n.label() == Some("Input File")).then_some(*nid))
+        .expect("Input File node");
+    s.frame(vec![egui::Event::AccessKitActionRequest(
+        egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::SetValue,
+            target: input_node,
+            data: Some(egui::accesskit::ActionData::Value("second.mp4".into())),
+        },
+    )]);
+    assert!(s.app.quick_edit.changed_source);
+    assert!(s.app.quick_edit.undo_snapshot.is_some());
+    assert_eq!(s.app.quick_edit.trim_start, "0");
+    assert!(s.app.quick_edit.crop.is_empty());
+    assert_eq!(s.app.quick_edit.origin, None);
+
+    // Clicking Undo restores the full prior Quick Edit session.
+    s.click("Undo");
+    assert!(!s.app.quick_edit.changed_source);
+    assert_eq!(s.app.quick_edit.input_path, "first.mp4");
+    assert_eq!(s.app.quick_edit.trim_start, "3");
+    assert_eq!(s.app.quick_edit.crop, "0:0:1280:720");
+    assert!((s.app.quick_edit.speed - 1.5).abs() < 1e-4);
+    assert!((s.app.quick_edit.volume - 0.8).abs() < 1e-4);
+    assert_eq!(s.app.quick_edit.rotate, mc_core::RotateMode::Cw90);
+    assert_eq!(s.app.quick_edit.origin, Some(id));
+}
+
+#[test]
+fn quick_edit_apply_to_original_is_decoupled_from_copy_destination() {
+    let mut s = Screen::new();
+    s.app.add_files(vec!["clip.mkv".into()]);
+    let id = s.app.tasks[0].id;
+    s.app.tasks[0].stream_probe = probe();
+    s.app.open_task_in_quick_edit(id);
+    s.app.quick_edit.trim_start = "2".into();
+
+    // Clear Copy destination: Apply to original task must still be enabled and show no output error.
+    s.app.quick_edit.output_path.clear();
+    let out = s.frame(vec![]);
+    let has_copy_error = out.shapes.iter().any(|sh| {
+        matches!(
+            &sh.shape,
+            Shape::Text(t) if t.galley.text().contains("filename and extension for the copy")
+        )
+    });
+    assert!(
+        !has_copy_error,
+        "copy destination error should stay hidden until Export a copy"
+    );
+
+    // Clicking Export a copy reveals the copy error and focuses Copy destination.
+    s.click("Export a copy");
+    assert!(s.commands.try_recv().is_err());
+    assert!(s.app.quick_edit.copy_error_shown);
+
+    // Changing Copy destination to .mp3 does not block Apply to original task (MP4 preset).
+    s.app.quick_edit.output_path = "copy.mp3".into();
+    s.click("Apply to original task");
+    assert_eq!(s.app.view, AppView::Convert);
+    assert_eq!(s.app.tasks[0].edit.trim.as_ref().unwrap().start_secs, 2.0);
+}
+
+#[test]
+fn compress_preserves_two_pass_and_shows_readiness_and_software_notice() {
+    let mut s = Screen::new();
+    s.app.settings.hw_accel = mc_core::HwAccelKind::Nvenc;
+    s.app.navigate(AppView::Compress);
+    s.app.compress.input_path = "source.mkv".into();
+    s.app.compress.probe = probe();
+    s.app.compress.duration_secs = 10.0;
+
+    // Empty output shows inline readiness blocker above Run.
+    let out = s.frame(vec![]);
+    assert!(out.shapes.iter().any(|sh| matches!(
+        &sh.shape,
+        Shape::Text(t) if t.galley.text() == "Choose an output file path."
+    )));
+
+    // Enable Two-Pass under TargetBitrate, switch to CRF, switch back: two_pass is preserved.
+    s.app.compress.output_path = "out.mp4".into();
+    s.click("Target Bitrate (kbps)");
+    s.click("Two-Pass Encoding");
+    assert!(s.app.compress.two_pass);
+    s.click("Constant Quality (CRF)");
+    s.frame(vec![]);
+    assert!(
+        s.app.compress.two_pass,
+        "CRF must not wipe two_pass preference"
+    );
+    s.click("Target Bitrate (kbps)");
+    assert!(s.app.compress.two_pass);
+
+    // Software encoding notice appears when hw_accel != Software and WebM / two-pass / CRF forces software.
+    s.app.compress.output_path = "out.webm".into();
+    let out = s.frame(vec![]);
+    assert!(out.shapes.iter().any(|sh| matches!(
+        &sh.shape,
+        Shape::Text(t) if t.galley.text().contains("software encoding")
+    )));
+    s.click("Run");
+    let WorkerCommand::RunStandalone { task, .. } = s.commands.try_recv().unwrap() else {
+        panic!("expected RunStandalone");
+    };
+    assert_eq!(task.output.container, "webm");
+    assert_eq!(task.output.video_codec, mc_core::VideoCodec::Vp9);
+    assert_eq!(task.output.audio_codec, mc_core::AudioCodec::Opus);
+    assert_eq!(task.output.hw_accel, mc_core::HwAccelKind::Software);
+}
+
+#[test]
+fn batch_images_lossless_quality_resize_mode_ico_ceiling_and_overwrite_collision() {
+    let mut s = Screen::new();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("photo.png");
+    std::fs::write(&input, b"png").unwrap();
+
+    s.app.navigate(AppView::Images);
+    s.app.images.output_dir = dir.path().display().to_string();
+    s.app.images.inputs = vec![ImageItem::from(input.clone())];
+    s.app.images.format = mc_media_tools::OutputImageFormat::Png;
+    s.app.settings.collision_policy = mc_core::CollisionPolicy::Overwrite;
+    s.app.images.width = "100".into();
+    s.app.images.height = "100".into();
+    s.app.images.invalidate_cache();
+
+    // PNG shows lossless quality note and Overwrite protected-path collision warning.
+    let out = s.frame(vec![]);
+    assert!(out.shapes.iter().any(|sh| matches!(
+        &sh.shape,
+        Shape::Text(t) if t.galley.text().contains("lossless")
+    )));
+    assert!(out.shapes.iter().any(|sh| matches!(
+        &sh.shape,
+        Shape::Text(t) if t.galley.text().contains("cannot overwrite an input file")
+    )));
+
+    // Resize mode radio button works and PNG passes quality: None.
+    s.click("Crop to fill");
+    assert_eq!(
+        s.app.images.resize_mode,
+        mc_media_tools::ImageResizeMode::CropToFill
+    );
+    s.click("Convert all images");
+    assert!(s.app.pending_confirm.is_some());
+    s.click("Overwrite and Continue");
+    let WorkerCommand::ConvertImages { opts, .. } = s.commands.try_recv().unwrap() else {
+        panic!("expected ConvertImages");
+    };
+    assert_eq!(opts.quality, None);
+    assert_eq!(
+        opts.resize_mode,
+        mc_media_tools::ImageResizeMode::CropToFill
+    );
+
+    // ICO > 256 disables Convert and shows ICO ceiling error.
+    s.app.images.busy = false;
+    s.app.images.format = mc_media_tools::OutputImageFormat::Ico;
+    s.app.images.width = "512".into();
+    s.app.images.invalidate_cache();
+    let ico_out = s.frame(vec![]);
+    assert!(ico_out.shapes.iter().any(|sh| matches!(
+        &sh.shape,
+        Shape::Text(t) if t.galley.text().contains("256×256")
+    )));
+    s.click("Convert all images");
+    assert!(s.commands.try_recv().is_err());
+}
+
+#[test]
+fn standalone_job_runs_independently_of_active_batch_and_shows_busy_notices() {
+    let mut s = Screen::new();
+    s.app.add_files(vec!["batch.mkv".into()]);
+    let batch_run = Uuid::new_v4();
+    s.app.queue.run = Some(batch_run);
+    s.app.tasks[0].state = TaskState::Running;
+    s.app.queue.invalidate_all();
+
+    // Even with an active batch run, Compress can start a standalone job without touching state.tasks.
+    s.app.navigate(AppView::Compress);
+    s.app.compress.input_path = "single.mkv".into();
+    s.app.compress.output_path = "single.mp4".into();
+    s.app.compress.probe = probe();
+    s.app.compress.duration_secs = 5.0;
+    s.click("Run");
+    assert!(matches!(
+        s.commands.try_recv(),
+        Ok(WorkerCommand::RunStandalone { .. })
+    ));
+    assert_eq!(s.app.tasks.len(), 1);
+    assert!(s.app.queue.standalone_active.is_some());
+
+    // Merge view shows inline standalone busy notice while standalone is active.
+    s.app.navigate(AppView::Merge);
+    let merge_out = s.frame(vec![]);
+    assert!(merge_out.shapes.iter().any(|sh| matches!(
+        &sh.shape,
+        Shape::Text(t) if t.galley.text().contains("standalone job from")
+    )));
+
+    // Settings view shows inline concurrency lock notice while batch is running.
+    s.app.navigate(AppView::Settings);
+    let settings_out = s.frame(vec![]);
+    assert!(settings_out.shapes.iter().any(|sh| matches!(
+        &sh.shape,
+        Shape::Text(t) if t.galley.text().contains("Locked while the batch queue is running.")
+    )));
+}
+
+#[test]
+fn settings_output_dir_path_picker_has_accesskit_labelled_by() {
+    let mut s = Screen::new();
+    s.app.navigate(AppView::Settings);
+    let out = s.frame(vec![]);
+    let tree = out.platform_output.accesskit_update.unwrap();
+    let field = tree
+        .nodes
+        .iter()
+        .find_map(|(_, n)| {
+            (n.role() == egui::accesskit::Role::TextInput
+                && n.label() == Some("Default Output Dir"))
+            .then_some(n)
+        })
+        .expect("Default Output Dir text input");
+    assert!(
+        !field.labelled_by().is_empty(),
+        "Settings Default Output Folder text field must be associated with its caption via labelled_by"
+    );
 }

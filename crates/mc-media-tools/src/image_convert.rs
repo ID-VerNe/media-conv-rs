@@ -48,6 +48,22 @@ impl OutputImageFormat {
             _ => None,
         }
     }
+    pub fn supports_quality(self) -> bool {
+        matches!(self, Self::Jpg | Self::Webp | Self::Avif)
+    }
+}
+
+/// Resize behavior when both target `width` and `height` are specified.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageResizeMode {
+    /// Preserve aspect ratio and fit within `width x height`.
+    #[default]
+    Fit,
+    /// Preserve aspect ratio, fill `width x height`, and center-crop overflow.
+    CropToFill,
+    /// Stretch directly to `width x height`.
+    Stretch,
 }
 
 /// Options for converting a single image via FFmpeg.
@@ -56,6 +72,9 @@ pub struct ImageConvertOptions {
     pub format: OutputImageFormat,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Resize behavior when both `width` and `height` are specified.
+    #[serde(default)]
+    pub resize_mode: ImageResizeMode,
     /// Quality hint in `1..=100` (higher is better). Mapped to `-q:v` (JPG),
     /// `-quality` (WebP), or `-crf` (AVIF).
     pub quality: Option<u8>,
@@ -71,6 +90,7 @@ impl Default for ImageConvertOptions {
             format: OutputImageFormat::Png,
             width: None,
             height: None,
+            resize_mode: ImageResizeMode::Fit,
             quality: None,
             crop: None,
             rotate_deg: 0,
@@ -107,21 +127,38 @@ pub fn build_image_convert_args(
             "image scale width and height must be > 0".into(),
         ));
     }
+    if opts.format == OutputImageFormat::Ico
+        && (opts.width.is_some_and(|w| w > 256) || opts.height.is_some_and(|h| h > 256))
+    {
+        return Err(MediaToolError::InvalidArg(
+            "ICO dimensions must be <= 256x256".into(),
+        ));
+    }
 
     let mut vf = Vec::new();
     if let Some((x, y, w, h)) = opts.crop {
         vf.push(format!("crop={w}:{h}:{x}:{y}"));
     }
-    if opts.width.is_some() || opts.height.is_some() {
-        let w = opts
-            .width
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "-1".into());
-        let h = opts
-            .height
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "-1".into());
-        vf.push(format!("scale={w}:{h}:flags=lanczos"));
+    match (opts.width, opts.height) {
+        (Some(w), Some(h)) => match opts.resize_mode {
+            ImageResizeMode::Fit => {
+                vf.push(format!(
+                    "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos"
+                ));
+            }
+            ImageResizeMode::CropToFill => {
+                vf.push(format!(
+                    "scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos"
+                ));
+                vf.push(format!("crop={w}:{h}"));
+            }
+            ImageResizeMode::Stretch => {
+                vf.push(format!("scale={w}:{h}:flags=lanczos"));
+            }
+        },
+        (Some(w), None) => vf.push(format!("scale={w}:-1:flags=lanczos")),
+        (None, Some(h)) => vf.push(format!("scale=-1:{h}:flags=lanczos")),
+        (None, None) => {}
     }
     match opts.rotate_deg {
         0 => {}
@@ -181,13 +218,11 @@ pub fn build_image_convert_args(
         | OutputImageFormat::Ico => {}
     }
 
-    args.extend([
-        "-frames:v".into(),
-        "1".into(),
-        "-update".into(),
-        "1".into(),
-        local_output,
-    ]);
+    args.extend(["-frames:v".into(), "1".into()]);
+    if opts.format != OutputImageFormat::Avif {
+        args.extend(["-update".into(), "1".into()]);
+    }
+    args.push(local_output);
     Ok(args)
 }
 
@@ -273,6 +308,106 @@ mod tests {
         .unwrap();
         let crf_idx = avif.iter().position(|a| a == "-crf").unwrap();
         assert_eq!(avif[crf_idx + 1], "0");
+        assert!(avif.contains(&"-frames:v".to_string()));
+        assert!(!avif.contains(&"-update".to_string()));
+
+        assert!(OutputImageFormat::Jpg.supports_quality());
+        assert!(OutputImageFormat::Webp.supports_quality());
+        assert!(OutputImageFormat::Avif.supports_quality());
+        assert!(!OutputImageFormat::Png.supports_quality());
+        assert!(!OutputImageFormat::Bmp.supports_quality());
+        assert!(!OutputImageFormat::Tiff.supports_quality());
+        assert!(!OutputImageFormat::Ico.supports_quality());
+    }
+
+    #[test]
+    fn image_convert_args_resize_modes_and_ico_limit() {
+        let fit = build_image_convert_args(
+            Path::new("in.png"),
+            Path::new("out.png"),
+            &ImageConvertOptions {
+                format: OutputImageFormat::Png,
+                width: Some(800),
+                height: Some(600),
+                resize_mode: ImageResizeMode::Fit,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let vf_idx = fit.iter().position(|a| a == "-vf").unwrap();
+        assert_eq!(
+            fit[vf_idx + 1],
+            "scale=800:600:force_original_aspect_ratio=decrease:flags=lanczos"
+        );
+        assert!(fit.contains(&"-update".to_string()));
+
+        let crop = build_image_convert_args(
+            Path::new("in.png"),
+            Path::new("out.png"),
+            &ImageConvertOptions {
+                format: OutputImageFormat::Png,
+                width: Some(800),
+                height: Some(600),
+                resize_mode: ImageResizeMode::CropToFill,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let vf_idx = crop.iter().position(|a| a == "-vf").unwrap();
+        assert_eq!(
+            crop[vf_idx + 1],
+            "scale=800:600:force_original_aspect_ratio=increase:flags=lanczos,crop=800:600"
+        );
+
+        let stretch = build_image_convert_args(
+            Path::new("in.png"),
+            Path::new("out.png"),
+            &ImageConvertOptions {
+                format: OutputImageFormat::Png,
+                width: Some(800),
+                height: Some(600),
+                resize_mode: ImageResizeMode::Stretch,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let vf_idx = stretch.iter().position(|a| a == "-vf").unwrap();
+        assert_eq!(stretch[vf_idx + 1], "scale=800:600:flags=lanczos");
+
+        // ICO allows <= 256 and rejects > 256
+        assert!(build_image_convert_args(
+            Path::new("in.png"),
+            Path::new("out.ico"),
+            &ImageConvertOptions {
+                format: OutputImageFormat::Ico,
+                width: Some(256),
+                height: Some(256),
+                ..Default::default()
+            },
+        )
+        .is_ok());
+        assert!(build_image_convert_args(
+            Path::new("in.png"),
+            Path::new("out.ico"),
+            &ImageConvertOptions {
+                format: OutputImageFormat::Ico,
+                width: Some(257),
+                height: Some(128),
+                ..Default::default()
+            },
+        )
+        .is_err());
+        assert!(build_image_convert_args(
+            Path::new("in.png"),
+            Path::new("out.ico"),
+            &ImageConvertOptions {
+                format: OutputImageFormat::Ico,
+                width: None,
+                height: Some(512),
+                ..Default::default()
+            },
+        )
+        .is_err());
     }
 
     #[test]
@@ -284,6 +419,7 @@ mod tests {
                 format: OutputImageFormat::Png,
                 width: Some(800),
                 height: None,
+                resize_mode: ImageResizeMode::Fit,
                 quality: None,
                 crop: Some((10, 20, 400, 300)),
                 rotate_deg: 90,

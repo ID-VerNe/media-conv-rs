@@ -10,8 +10,8 @@ use mc_core::{
 };
 use mc_ffmpeg::HardwareCaps;
 use mc_media_tools::{
-    GifOptions, ImageConvertOptions, MediaTagEdits, MediaTags, OutputImageFormat, TagEdit,
-    WaveformOptions,
+    GifOptions, ImageConvertOptions, ImageResizeMode, MediaTagEdits, MediaTags, OutputImageFormat,
+    TagEdit, WaveformOptions,
 };
 use mc_presets::{Preset, PresetCatalog, PresetCategory};
 use mc_update::{StoragePaths, TransactionalFileSaver};
@@ -213,7 +213,238 @@ impl Default for CompressState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressBlocker {
+    InputMissing,
+    Probing,
+    OutputEmpty,
+    OutputIsDir,
+    OutputMatchesInput,
+    UnsupportedContainer,
+    MissingDuration,
+    TargetSizeOutOfRange,
+    Busy,
+}
+
+impl CompressBlocker {
+    pub fn is_danger(self, state: &CompressState) -> bool {
+        match self {
+            Self::InputMissing => !state.input_path.trim().is_empty(),
+            Self::OutputIsDir | Self::OutputMatchesInput | Self::UnsupportedContainer => true,
+            Self::Probing
+            | Self::OutputEmpty
+            | Self::MissingDuration
+            | Self::TargetSizeOutOfRange
+            | Self::Busy => false,
+        }
+    }
+
+    pub fn message(self, state: &CompressState, lang: Lang) -> String {
+        match self {
+            Self::InputMissing => {
+                if state.input_path.trim().is_empty() {
+                    lang.text("请选择可读取的源文件。", "Choose a readable source file.")
+                        .into()
+                } else {
+                    lang.text(
+                        "找不到源文件或路径不是文件，请重新选择。",
+                        "Source file not found or not a readable file. Choose another file.",
+                    )
+                    .into()
+                }
+            }
+            Self::Probing => lang
+                .text(
+                    "正在探测源文件信息，请稍候…",
+                    "Probing source media information…",
+                )
+                .into(),
+            Self::OutputEmpty => lang
+                .text("请指定输出文件路径。", "Choose an output file path.")
+                .into(),
+            Self::OutputIsDir => lang
+                .text(
+                    "输出路径是文件夹，请指定具体文件名。",
+                    "Output path is a folder. Choose a file path instead.",
+                )
+                .into(),
+            Self::OutputMatchesInput => lang
+                .text(
+                    "输出文件不能与输入文件相同，请更换文件名。",
+                    "Output path matches the input file. Choose a different filename.",
+                )
+                .into(),
+            Self::UnsupportedContainer => lang
+                .text(
+                    "不支持的输出扩展名。请使用 .mp4、.mkv、.webm 或 .mov。",
+                    "Unsupported output extension. Use .mp4, .mkv, .webm, or .mov.",
+                )
+                .into(),
+            Self::MissingDuration => lang
+                .text(
+                    "目标体积模式需要有效的视频时长，请在上方输入时长（秒）。",
+                    "Target size mode requires a positive duration. Enter duration in seconds above.",
+                )
+                .into(),
+            Self::TargetSizeOutOfRange => {
+                let (min, max) = state.size_bounds();
+                format!(
+                    "{}: {:.2}–{:.2} MiB",
+                    lang.text("当前时长支持的目标范围", "Target range for this duration"),
+                    (min * 100.).ceil() / 100.,
+                    (max * 100.).floor() / 100.
+                )
+            }
+            Self::Busy => lang
+                .text(
+                    "已有独立任务正在运行，请等待完成或先取消。",
+                    "Another standalone job is running. Wait for it to finish or cancel it.",
+                )
+                .into(),
+        }
+    }
+}
+
 impl CompressState {
+    pub const SUPPORTED_CONTAINERS: &'static [&'static str] = &["mp4", "mov", "mkv", "webm"];
+
+    pub fn output_container(&self) -> Option<String> {
+        let ext = Path::new(self.output_path.trim())
+            .extension()
+            .and_then(|s| s.to_str())?
+            .to_ascii_lowercase();
+        Self::SUPPORTED_CONTAINERS
+            .contains(&ext.as_str())
+            .then_some(ext)
+    }
+
+    pub fn forces_software_encoding(&self) -> bool {
+        self.mode == CompressMode::Crf
+            || (self.two_pass && self.mode != CompressMode::Crf)
+            || self.output_container().as_deref() == Some("webm")
+    }
+
+    pub fn readiness_blocker(&self, busy: bool) -> Option<CompressBlocker> {
+        let input = self.input_path.trim();
+        if input.is_empty()
+            || (!matches!(self.probe, StreamProbe::Ready(_) | StreamProbe::Loading(_))
+                && !Path::new(input).is_file())
+        {
+            return Some(CompressBlocker::InputMissing);
+        }
+        if matches!(self.probe, StreamProbe::Loading(_)) {
+            return Some(CompressBlocker::Probing);
+        }
+        let output = self.output_path.trim();
+        if output.is_empty() {
+            return Some(CompressBlocker::OutputEmpty);
+        }
+        let out_path = Path::new(output);
+        if out_path.is_dir() {
+            return Some(CompressBlocker::OutputIsDir);
+        }
+        if mc_queue::same_path(Path::new(input), out_path) {
+            return Some(CompressBlocker::OutputMatchesInput);
+        }
+        if self.output_container().is_none() {
+            return Some(CompressBlocker::UnsupportedContainer);
+        }
+        if self.mode == CompressMode::TargetSizeMb {
+            if !self.duration_secs.is_finite() || self.duration_secs <= 0.0 {
+                return Some(CompressBlocker::MissingDuration);
+            }
+            let (min, max) = self.size_bounds();
+            if !(min..=max).contains(&self.target_size_mb) {
+                return Some(CompressBlocker::TargetSizeOutOfRange);
+            }
+        }
+        if busy {
+            return Some(CompressBlocker::Busy);
+        }
+        None
+    }
+
+    pub fn build_output_spec(&self, hw_accel: HwAccelKind) -> Result<OutputSpec, String> {
+        let container = self.output_container().ok_or_else(|| {
+            "unsupported output extension; use .mp4, .mkv, .webm, or .mov".to_string()
+        })?;
+        let (crf, br) = match self.mode {
+            CompressMode::Crf => (Some(self.crf), None),
+            CompressMode::TargetBitrate => (None, Some(self.video_bitrate_kbps)),
+            CompressMode::TargetSizeMb => (None, Some(self.estimated_bitrate_kbps())),
+        };
+        let has_audio = self.audio_rate() > 0;
+        let spec = match container.as_str() {
+            "mp4" | "mov" => OutputSpec {
+                container,
+                video_codec: VideoCodec::H264,
+                audio_codec: if has_audio {
+                    AudioCodec::Aac
+                } else {
+                    AudioCodec::None
+                },
+                crf,
+                video_bitrate_kbps: br,
+                audio_bitrate_kbps: Some(self.audio_bitrate_kbps),
+                sample_rate_hz: Some(48_000),
+                channels: Some(2),
+                fps: None,
+                pixel_format: Some("yuv420p".into()),
+                faststart: true,
+                hw_accel: if crf.is_some() {
+                    HwAccelKind::Software
+                } else {
+                    hw_accel
+                },
+                encoder_preset: Some("medium".into()),
+            },
+            "mkv" => OutputSpec {
+                container,
+                video_codec: VideoCodec::H264,
+                audio_codec: if has_audio {
+                    AudioCodec::Aac
+                } else {
+                    AudioCodec::None
+                },
+                crf,
+                video_bitrate_kbps: br,
+                audio_bitrate_kbps: Some(self.audio_bitrate_kbps),
+                sample_rate_hz: Some(48_000),
+                channels: Some(2),
+                fps: None,
+                pixel_format: Some("yuv420p".into()),
+                faststart: false,
+                hw_accel: if crf.is_some() {
+                    HwAccelKind::Software
+                } else {
+                    hw_accel
+                },
+                encoder_preset: Some("medium".into()),
+            },
+            "webm" => OutputSpec {
+                container,
+                video_codec: VideoCodec::Vp9,
+                audio_codec: if has_audio {
+                    AudioCodec::Opus
+                } else {
+                    AudioCodec::None
+                },
+                crf,
+                video_bitrate_kbps: br,
+                audio_bitrate_kbps: Some(self.audio_bitrate_kbps),
+                sample_rate_hz: Some(48_000),
+                channels: Some(2),
+                fps: None,
+                pixel_format: Some("yuv420p".into()),
+                faststart: false,
+                hw_accel: HwAccelKind::Software,
+                encoder_preset: None,
+            },
+            _ => unreachable!(),
+        };
+        Ok(spec)
+    }
+
     pub fn size_bounds(&self) -> (f64, f64) {
         let mib = |kbps| {
             mc_ffmpeg::estimate_output_size_bytes(self.duration_secs, kbps, self.audio_rate())
@@ -557,6 +788,9 @@ pub struct QuickEditState {
     pub saved_tracks: Option<SavedTracks>,
     pub crop_to_fill: bool,
     pub changed_source: bool,
+    pub committed_input_path: String,
+    pub undo_snapshot: Option<Box<QuickEditState>>,
+    pub copy_error_shown: bool,
     pub input_path: String,
     pub output_path: String,
     pub trim_start: String,
@@ -584,6 +818,9 @@ impl Default for QuickEditState {
             saved_tracks: None,
             crop_to_fill: false,
             changed_source: false,
+            committed_input_path: String::new(),
+            undo_snapshot: None,
+            copy_error_shown: false,
             input_path: String::new(),
             output_path: String::new(),
             trim_start: "0".into(),
@@ -606,15 +843,35 @@ impl Default for QuickEditState {
 }
 
 impl QuickEditState {
-    /// Quick Edit uses H.264/AAC by default. Audio files and WebM need their
-    /// own encoders, including when opened from a queue item with that preset.
-    pub fn prepare_output(&mut self, catalog: &PresetCatalog, hw_accel: HwAccelKind) -> OutputSpec {
-        let container = Path::new(self.output_path.trim())
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("mp4")
-            .to_ascii_lowercase();
-        let output = if let Some(preset) = catalog.presets.iter().find(|p| {
+    pub fn has_edits(&self) -> bool {
+        let trim_start = self.trim_start.trim();
+        self.origin.is_some()
+            || !self.output_path.trim().is_empty()
+            || (!trim_start.is_empty() && trim_start != "0" && trim_start != "0.0")
+            || !self.trim_end.trim().is_empty()
+            || !self.crop.trim().is_empty()
+            || !self.scale_w.trim().is_empty()
+            || !self.scale_h.trim().is_empty()
+            || self.crop_to_fill
+            || self.rotate != RotateMode::None
+            || (self.speed - 1.0).abs() > 1e-3
+            || (self.volume - 1.0).abs() > 1e-3
+            || !self.subtitle_path.trim().is_empty()
+            || self.burn_sub
+            || self.strip_audio
+            || self.strip_metadata
+            || !self.watermark_path.trim().is_empty()
+            || !self.streams.is_empty()
+            || self.saved_tracks.is_some()
+    }
+
+    pub fn output_spec_for_container(
+        container: &str,
+        catalog: &PresetCatalog,
+        hw_accel: HwAccelKind,
+    ) -> OutputSpec {
+        let container = container.to_ascii_lowercase();
+        if let Some(preset) = catalog.presets.iter().find(|p| {
             p.output.container == container
                 && (p.category == PresetCategory::Audio || p.id == "webm-vp9")
         }) {
@@ -635,28 +892,67 @@ impl QuickEditState {
                 hw_accel,
                 encoder_preset: Some("medium".into()),
             }
-        };
+        }
+    }
+
+    pub fn apply_track_limits(&mut self, output: &OutputSpec) {
         switch_tracks(
             &mut self.saved_tracks,
             &mut self.streams,
             &mut self.strip_audio,
-            &output,
+            output,
         );
+    }
+
+    /// Quick Edit uses H.264/AAC by default. Audio files and WebM need their
+    /// own encoders, including when opened from a queue item with that preset.
+    pub fn prepare_output(&mut self, catalog: &PresetCatalog, hw_accel: HwAccelKind) -> OutputSpec {
+        let container = Path::new(self.output_path.trim())
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mp4");
+        let output = Self::output_spec_for_container(container, catalog, hw_accel);
+        self.apply_track_limits(&output);
         output
     }
 
     pub fn change_source(&mut self) {
-        let changed = self.origin.is_some()
-            || !self.output_path.is_empty()
-            || !self.subtitle_path.is_empty()
-            || !self.watermark_path.is_empty()
-            || self.changed_source;
+        let dirty = self.has_edits();
+        let snapshot = if dirty {
+            let mut snap = self.clone();
+            snap.undo_snapshot = None;
+            snap.changed_source = false;
+            snap.copy_error_shown = false;
+            if !self.committed_input_path.is_empty() {
+                snap.input_path = self.committed_input_path.clone();
+            }
+            if matches!(snap.source_info, StreamProbe::Loading(_)) {
+                snap.source_info = StreamProbe::Idle;
+            }
+            Some(Box::new(snap))
+        } else {
+            None
+        };
         let input_path = std::mem::take(&mut self.input_path);
+        let committed_input_path = input_path.trim().to_string();
         *self = Self {
             input_path,
-            changed_source: changed,
+            committed_input_path,
+            changed_source: dirty,
+            undo_snapshot: snapshot,
             ..Self::default()
         };
+    }
+
+    pub fn undo_source_change(&mut self) -> bool {
+        let Some(snap) = self.undo_snapshot.take() else {
+            return false;
+        };
+        *self = *snap;
+        self.changed_source = false;
+        self.undo_snapshot = None;
+        self.committed_input_path = self.input_path.trim().to_string();
+        true
     }
 
     pub fn validate(
@@ -960,9 +1256,11 @@ pub struct ImageToolState {
     pub format: OutputImageFormat,
     pub width: String,
     pub height: String,
+    pub resize_mode: ImageResizeMode,
     pub quality: u8,
     pub rotate_deg: u16,
     pub cached_preview: (usize, Vec<PathBuf>),
+    pub cached_collisions: Vec<bool>,
     pub preview_valid: bool,
     pub preview_refreshed_at: Option<Instant>,
     pub cached_policy: CollisionPolicy,
@@ -1000,9 +1298,11 @@ impl Default for ImageToolState {
             format: OutputImageFormat::Webp,
             width: String::new(),
             height: String::new(),
+            resize_mode: ImageResizeMode::Fit,
             quality: 85,
             rotate_deg: 0,
             cached_preview: (0, Vec::new()),
+            cached_collisions: Vec::new(),
             preview_valid: false,
             preview_refreshed_at: None,
             cached_policy: CollisionPolicy::AutoRename,
@@ -1337,9 +1637,18 @@ pub struct PresetConfirmCache {
     pub rows: Vec<PresetPreviewRow>,
 }
 
+#[derive(Debug, Clone)]
+pub struct StandaloneJob {
+    pub run: Uuid,
+    pub view: AppView,
+    pub item: UiTaskItem,
+}
+
 #[derive(Default)]
 pub struct QueueUi {
     pub run: Option<Uuid>,
+    pub standalone_active: Option<StandaloneJob>,
+    pub standalone_last: HashMap<AppView, UiTaskItem>,
     pub removing: HashSet<Uuid>,
     pub clear_requested: bool,
     pub clearing: bool,
@@ -1351,7 +1660,6 @@ pub struct QueueUi {
     pub preset_preview: Option<PresetConfirmCache>,
     pub undo_preset: Option<(String, Vec<UiTaskItem>)>,
     pub summary: Option<[usize; 4]>,
-    pub last_single: HashMap<AppView, Uuid>,
     pub scroll_to: Option<Uuid>,
     pub first_visible: Option<Uuid>,
     pub cached_preview: (usize, Vec<PathBuf>),
@@ -1562,6 +1870,81 @@ impl AppState {
         self.queue.invalidate_all();
     }
 
+    /// Route external files from CLI startup arguments or single-instance IPC into
+    /// Convert and/or Images queues without dropping mixed selections.
+    pub fn ingest_external_files(&mut self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        let mut images = Vec::new();
+        let mut media = Vec::new();
+        for f in files {
+            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or_default();
+            if mc_core::shell_menu::is_image_ext(ext) {
+                images.push(f);
+            } else {
+                media.push(f);
+            }
+        }
+        let lang = self.settings.lang;
+        let mut notices = Vec::new();
+        let mut added_media = 0usize;
+        let mut added_images = 0usize;
+
+        if !media.is_empty() {
+            if self.queue.clearing {
+                notices.push(
+                    lang.text(
+                        "格式转换队列正在清空，新媒体文件暂未加入。",
+                        "Convert queue is clearing; new media files were not added.",
+                    )
+                    .to_string(),
+                );
+            } else {
+                added_media = media.len();
+                self.add_files(media);
+            }
+        }
+
+        if !images.is_empty() {
+            if self.images.busy {
+                notices.push(
+                    lang.text(
+                        "图片转换正在进行，新图片暂未加入。",
+                        "Batch Images is busy; new image files were not added.",
+                    )
+                    .to_string(),
+                );
+            } else {
+                added_images = images.len();
+                self.images.failed_only = false;
+                self.images
+                    .inputs
+                    .extend(images.into_iter().map(ImageItem::from));
+                self.images.invalidate_cache();
+            }
+        }
+
+        if added_media > 0 && added_images > 0 {
+            self.view = AppView::Convert;
+            notices.push(
+                lang.text(
+                    &format!("另有 {added_images} 张图片已加入「图片转换」队列。"),
+                    &format!("{added_images} image(s) also queued in Images."),
+                )
+                .to_string(),
+            );
+        } else if added_media > 0 {
+            self.view = AppView::Convert;
+        } else if added_images > 0 {
+            self.view = AppView::Images;
+        }
+
+        if !notices.is_empty() {
+            self.status_message = notices.join(" ");
+        }
+    }
+
     pub fn update_ready_directory(&mut self) {
         for row in self.tasks.iter_mut().filter(|t| t.state == TaskState::Idle) {
             row.output_path = Path::new(self.settings.output_dir.trim())
@@ -1681,7 +2064,7 @@ impl AppState {
     pub fn open_task_in_quick_edit(&mut self, id: Uuid) {
         if let Some(t) = self.tasks.iter().find(|t| t.id == id) {
             self.exported.remove(&AppView::QuickEdit);
-            self.queue.last_single.remove(&AppView::QuickEdit);
+            self.queue.standalone_last.remove(&AppView::QuickEdit);
             self.quick_edit = QuickEditState::default();
             self.quick_edit.origin = Some(id);
             self.quick_edit.saved_tracks = t.saved_tracks.clone();
@@ -1691,7 +2074,9 @@ impl AppState {
                 self.quick_edit.source_info = StreamProbe::Ready(info.clone());
             }
             if let Some(first) = t.inputs.first() {
-                self.quick_edit.input_path = first.to_string_lossy().into_owned();
+                let path = first.to_string_lossy().into_owned();
+                self.quick_edit.committed_input_path = path.trim().to_string();
+                self.quick_edit.input_path = path;
             }
             let mut copy = t.output_path.clone();
             let stem = copy.file_stem().unwrap_or_default().to_string_lossy();
@@ -1936,6 +2321,120 @@ mod tests {
     }
 
     #[test]
+    fn compress_container_aware_output_spec_and_readiness_blockers() {
+        let mut c = CompressState::default();
+        assert_eq!(
+            c.readiness_blocker(false),
+            Some(CompressBlocker::InputMissing)
+        );
+
+        let info = mc_ffmpeg::parse_ffprobe_json(
+            Path::new("clip.mkv"),
+            br#"{"format":{"duration":"10"},"streams":[{"index":0,"codec_type":"video","width":1280,"height":720},{"index":1,"codec_type":"audio"}]}"#,
+        )
+        .unwrap();
+        c.input_path = "clip.mkv".into();
+        c.probe = StreamProbe::Loading(Uuid::new_v4());
+        assert_eq!(c.readiness_blocker(false), Some(CompressBlocker::Probing));
+
+        c.probe = StreamProbe::Ready(info);
+        c.duration_secs = 10.0;
+        assert_eq!(
+            c.readiness_blocker(false),
+            Some(CompressBlocker::OutputEmpty)
+        );
+
+        c.output_path = "clip.mkv".into();
+        assert_eq!(
+            c.readiness_blocker(false),
+            Some(CompressBlocker::OutputMatchesInput)
+        );
+
+        c.output_path = "out.avi".into();
+        assert_eq!(
+            c.readiness_blocker(false),
+            Some(CompressBlocker::UnsupportedContainer)
+        );
+        assert!(c.build_output_spec(HwAccelKind::Nvenc).is_err());
+
+        // MP4 / MOV: H264 + AAC + faststart=true + medium preset
+        c.mode = CompressMode::TargetBitrate;
+        c.video_bitrate_kbps = 2500;
+        for ext in ["mp4", "mov"] {
+            c.output_path = format!("out.{ext}");
+            assert_eq!(c.readiness_blocker(false), None);
+            let spec = c.build_output_spec(HwAccelKind::Nvenc).unwrap();
+            assert_eq!(spec.container, ext);
+            assert_eq!(spec.video_codec, VideoCodec::H264);
+            assert_eq!(spec.audio_codec, AudioCodec::Aac);
+            assert!(spec.faststart);
+            assert_eq!(spec.encoder_preset.as_deref(), Some("medium"));
+            assert_eq!(spec.hw_accel, HwAccelKind::Nvenc);
+        }
+
+        // MKV: H264 + AAC + faststart=false
+        c.output_path = "out.mkv".into();
+        let mkv = c.build_output_spec(HwAccelKind::Nvenc).unwrap();
+        assert_eq!(mkv.video_codec, VideoCodec::H264);
+        assert_eq!(mkv.audio_codec, AudioCodec::Aac);
+        assert!(!mkv.faststart);
+
+        // WebM: VP9 + Opus + faststart=false + encoder_preset=None + Software
+        c.output_path = "out.webm".into();
+        assert!(c.forces_software_encoding());
+        let webm = c.build_output_spec(HwAccelKind::Nvenc).unwrap();
+        assert_eq!(webm.video_codec, VideoCodec::Vp9);
+        assert_eq!(webm.audio_codec, AudioCodec::Opus);
+        assert!(!webm.faststart);
+        assert_eq!(webm.encoder_preset, None);
+        assert_eq!(webm.hw_accel, HwAccelKind::Software);
+
+        // Audio-less source preserves AudioCodec::None
+        c.probe = StreamProbe::Ready(
+            mc_ffmpeg::parse_ffprobe_json(
+                Path::new("clip.mkv"),
+                br#"{"format":{"duration":"10"},"streams":[{"index":0,"codec_type":"video","width":1280,"height":720}]}"#,
+            )
+            .unwrap(),
+        );
+        let no_audio = c.build_output_spec(HwAccelKind::Software).unwrap();
+        assert_eq!(no_audio.audio_codec, AudioCodec::None);
+
+        // Busy blocker
+        assert_eq!(c.readiness_blocker(true), Some(CompressBlocker::Busy));
+    }
+
+    #[test]
+    fn ingest_external_files_routes_mixed_media_and_images_respecting_busy_flags() {
+        let mut state = AppState::default();
+        state.navigate(AppView::Settings);
+        state.ingest_external_files(vec![
+            PathBuf::from("movie.mp4"),
+            PathBuf::from("photo.png"),
+            PathBuf::from("clip.mkv"),
+        ]);
+        assert_eq!(state.tasks.len(), 2);
+        assert_eq!(state.images.inputs.len(), 1);
+        assert_eq!(state.view, AppView::Convert);
+
+        // Image-only drop switches to Images view
+        state.navigate(AppView::Settings);
+        state.ingest_external_files(vec![PathBuf::from("pic.webp")]);
+        assert_eq!(state.images.inputs.len(), 2);
+        assert_eq!(state.view, AppView::Images);
+
+        // Respects queue.clearing and images.busy
+        state.queue.clearing = true;
+        state.images.busy = true;
+        state.ingest_external_files(vec![
+            PathBuf::from("ignored.mp4"),
+            PathBuf::from("ignored.jpg"),
+        ]);
+        assert_eq!(state.tasks.len(), 2);
+        assert_eq!(state.images.inputs.len(), 2);
+    }
+
+    #[test]
     fn metadata_state_computes_tri_state_edits_against_baseline() {
         let mut m = MetadataState {
             input_path: "song.mp3".into(),
@@ -2102,5 +2601,26 @@ mod tests {
             }
             other => panic!("expected NeedsReencode, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn quick_edit_has_edits_tracks_strip_metadata_across_source_change() {
+        let mut q = QuickEditState {
+            input_path: "a.mp4".into(),
+            committed_input_path: "a.mp4".into(),
+            ..Default::default()
+        };
+        assert!(!q.has_edits());
+
+        q.strip_metadata = true;
+        assert!(q.has_edits());
+
+        q.input_path = "b.mp4".into();
+        q.change_source();
+        assert!(q.changed_source);
+        assert!(!q.strip_metadata);
+        assert!(q.undo_source_change());
+        assert_eq!(q.input_path, "a.mp4");
+        assert!(q.strip_metadata);
     }
 }
