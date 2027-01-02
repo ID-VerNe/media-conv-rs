@@ -156,6 +156,9 @@ pub struct StreamSelection {
     pub audio_indices: Vec<u32>,
     #[serde(default)]
     pub subtitle_indices: Vec<u32>,
+    /// Optional absolute ffprobe index of a single embedded subtitle stream to burn in.
+    #[serde(default)]
+    pub burn_subtitle_index: Option<u32>,
 }
 
 impl StreamSelection {
@@ -163,6 +166,7 @@ impl StreamSelection {
         self.video_index.is_none()
             && self.audio_indices.is_empty()
             && self.subtitle_indices.is_empty()
+            && self.burn_subtitle_index.is_none()
     }
 }
 

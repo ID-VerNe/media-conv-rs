@@ -324,7 +324,62 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
                 Picker::Open,
             ),
         );
-        ui.focus_checkbox(&mut q.burn_sub, tr(l, "edit.burn_sub"));
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .focus_checkbox(&mut q.burn_sub, tr(l, "edit.burn_sub"))
+                .changed()
+                && q.burn_sub
+            {
+                q.streams.burn_subtitle_index = None;
+            }
+            let offset_label = tr(l, "edit.sub_offset_ms");
+            let offset_caption = ui.label(offset_label);
+            let offset_field = text_field(ui, &mut q.sub_offset_ms, 80.0, offset_label)
+                .labelled_by(offset_caption.id);
+            fields.insert("sub_offset", offset_field);
+
+            let enc_label = tr(l, "edit.sub_encoding");
+            let enc_caption = ui.label(enc_label);
+            let current_enc = if q.sub_encoding.trim().is_empty() {
+                tr(l, "edit.sub_encoding_auto").to_string()
+            } else {
+                q.sub_encoding.clone()
+            };
+            accessible_combo(
+                ui,
+                "quick_edit_sub_encoding",
+                enc_label,
+                &current_enc,
+                Some(120.0),
+                Some(enc_caption.id),
+                |ui| {
+                    for &opt in super::tracks::SUBTITLE_ENCODINGS {
+                        let opt_label = if opt.is_empty() {
+                            tr(l, "edit.sub_encoding_auto")
+                        } else {
+                            opt
+                        };
+                        ui.selectable_value(&mut q.sub_encoding, opt.to_string(), opt_label);
+                    }
+                },
+            );
+        });
+        if q.burn_sub || q.streams.burn_subtitle_index.is_some() {
+            egui::CollapsingHeader::new(tr(l, "edit.sub_style"))
+                .id_salt("quick_edit_sub_style")
+                .default_open(q.sub_style_enabled)
+                .show(ui, |ui| {
+                    ui.focus_checkbox(&mut q.sub_style_enabled, tr(l, "edit.sub_style_enable"));
+                    if q.sub_style_enabled {
+                        super::tracks::render_subtitle_style_editor(
+                            ui,
+                            l,
+                            "quick_edit_sub_style_fields",
+                            &mut q.sub_style,
+                        );
+                    }
+                });
+        }
         fields.insert(
             "watermark",
             path_picker_row(
@@ -335,7 +390,60 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
                 Picker::Open,
             ),
         );
+        egui::CollapsingHeader::new(tr(l, "edit.text_watermark"))
+            .id_salt("quick_edit_text_watermark")
+            .default_open(!q.text_wm_text.trim().is_empty())
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let txt_label = tr(l, "edit.text_wm_text");
+                    let txt_caption = ui.label(txt_label);
+                    text_field(ui, &mut q.text_wm_text, 220.0, txt_label)
+                        .labelled_by(txt_caption.id);
+                });
+                fields.insert(
+                    "text_wm_font",
+                    path_picker_row(
+                        ui,
+                        l,
+                        tr(l, "edit.text_wm_font"),
+                        &mut q.text_wm_font_path,
+                        Picker::Open,
+                    ),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let size_label = tr(l, "edit.text_wm_size");
+                    ui.label(size_label);
+                    super::named(
+                        ui.add(egui::DragValue::new(&mut q.text_wm_font_size).range(8..=200)),
+                        size_label,
+                    );
+                    let color_label = tr(l, "edit.text_wm_color");
+                    ui.label(color_label);
+                    text_field(ui, &mut q.text_wm_color, 85.0, color_label);
+                    let x_label = tr(l, "edit.text_wm_x");
+                    ui.label(x_label);
+                    super::named(
+                        ui.add(egui::DragValue::new(&mut q.text_wm_x).range(0..=7680)),
+                        x_label,
+                    );
+                    let y_label = tr(l, "edit.text_wm_y");
+                    ui.label(y_label);
+                    super::named(
+                        ui.add(egui::DragValue::new(&mut q.text_wm_y).range(0..=4320)),
+                        y_label,
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.focus_slider(
+                        &mut q.text_wm_opacity,
+                        0.0..=1.0,
+                        tr(l, "edit.text_wm_opacity"),
+                    );
+                    ui.focus_checkbox(&mut q.text_wm_shadow, tr(l, "edit.text_wm_shadow"));
+                });
+            });
     }
+    let prev_burn_idx = q.streams.burn_subtitle_index;
     TrackPicker {
         input: &input,
         probe: &mut q.source_info,
@@ -346,8 +454,12 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
         speed: Some(q.speed),
         default_collapsed: true,
         strip_metadata: &mut q.strip_metadata,
+        external_subtitle: None,
     }
     .show(ui, l, worker);
+    if q.streams.burn_subtitle_index != prev_burn_idx && q.streams.burn_subtitle_index.is_some() {
+        q.burn_sub = false;
+    }
     let checked = q.validate(video, l);
     let mut thumb = None;
     ui.horizontal_wrapped(|ui| {
@@ -454,9 +566,10 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
         if key == "output" {
             state.quick_edit.copy_error_shown = true;
         }
-        let field = &fields[key];
-        field.request_focus();
-        field.scroll_to_me(Some(egui::Align::Center));
+        if let Some(field) = fields.get(key) {
+            field.request_focus();
+            field.scroll_to_me(Some(egui::Align::Center));
+        }
         return;
     }
     let Ok((edit, _)) = checked else { return };

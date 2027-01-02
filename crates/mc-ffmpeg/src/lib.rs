@@ -18,6 +18,7 @@ mod record;
 mod remux;
 mod runner;
 mod streams;
+mod subtitles;
 mod thumb;
 mod two_pass;
 
@@ -29,7 +30,8 @@ pub use error::{classify_ffmpeg_error, FfmpegError};
 pub use filters::{
     build_audio_filters, build_audio_filters_before_loudnorm, build_audio_filters_ext,
     build_drawtext_filter, build_loudnorm_pass1_filter, build_video_filters,
-    derive_audio_fx_options, parse_loudnorm_json, AudioFxOptions, DrawTextSpec, LoudnormMeasured,
+    build_video_filters_with_info, derive_audio_fx_options, format_force_style,
+    parse_loudnorm_json, AudioFxOptions, DrawTextSpec, LoudnormMeasured,
 };
 pub use hw_caps::{
     load_or_probe_hw_caps, probe_and_cache_hw_caps, probe_ffmpeg_version, probe_hardware_caps,
@@ -47,9 +49,10 @@ pub use runner::{
 };
 pub use streams::{
     build_extract_audio_args, build_extract_subtitle_args, build_stream_map_args,
-    check_subtitle_compatibility, extract_audio_stream, extract_subtitle_stream, probe_task_input,
-    validate_stream_selection, SubtitleIncompatibility,
+    check_subtitle_compatibility, extract_audio_stream, extract_subtitle_stream,
+    is_bitmap_subtitle_codec, probe_task_input, validate_stream_selection, SubtitleIncompatibility,
 };
+pub use subtitles::{shift_ass_bytes, shift_srt_vtt_bytes, shift_subtitle_file};
 pub use thumb::{build_thumbnail_args, extract_thumbnail_frame};
 pub use two_pass::{
     build_two_pass_args, estimate_output_size_bytes, null_sink, run_ffmpeg_two_pass,

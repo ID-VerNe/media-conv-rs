@@ -77,7 +77,8 @@ fn print_usage() {
              [--rotate 90|180|270|hflip|vflip] [--speed <f>] [--volume <f>]\n    \
              [--gain-db <f>] [--fade-in <s>] [--fade-out <s>]\n    \
              [--loudnorm] [--target-lufs <f>] [--true-peak <f>] [--lra <f>]\n    \
-             [--sub <file>] [--burn-sub] [--crf <n>] [--bitrate <kbps>]\n    \
+             [--sub <file>] [--burn-sub] [--sub-offset-ms <ms>] [--sub-encoding <enc>] [--sub-style <k=v,...>]\n    \
+             [--text-watermark <text|k=v,...>] [--crf <n>] [--bitrate <kbps>]\n    \
              [--video-stream <idx>] [--audio-streams <i,j>|--no-audio] [--subtitle-streams <i,j>]\n    \
              [--strip-metadata] [--overwrite|--skip]\n  \
            compress <input> <output> --target-mb <MiB> [--audio-kbps 128] [--two-pass] [--preset <id>] [--overwrite|--skip]\n  \
