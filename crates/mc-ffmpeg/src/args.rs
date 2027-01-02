@@ -1,11 +1,12 @@
 //! Safe FFmpeg CLI argument assembly (never invokes a shell).
 
 use crate::filters::{
-    build_audio_filters, build_audio_filters_ext, build_video_filters, AudioFxOptions,
+    build_audio_filters, build_audio_filters_ext, build_video_filters_with_info,
+    split_video_filters_with_info, AudioFxOptions,
 };
 use crate::hw_caps::{select_hwaccel_decode, HardwareCaps};
 use crate::remux::can_lossless_remux_for_selection;
-use crate::streams::{build_stream_map_args, copy_embedded_subtitles};
+use crate::streams::{build_stream_map_args, copy_embedded_subtitles, is_bitmap_subtitle_codec};
 use mc_core::os::{ffmpeg_local_path_lossy, is_safe_ffmpeg_token};
 use mc_core::{AudioCodec, ConversionTask, HwAccelKind, MediaInfo, VideoCodec};
 use std::path::Path;
@@ -57,16 +58,18 @@ fn push_stream_maps(
     } else {
         &[]
     };
-    args.extend(build_stream_map_args(
-        None,
-        audio,
-        &streams.subtitle_indices,
-    ));
+    let soft_embedded_subs: Vec<u32> = streams
+        .subtitle_indices
+        .iter()
+        .copied()
+        .filter(|&idx| streams.burn_subtitle_index != Some(idx))
+        .collect();
+    args.extend(build_stream_map_args(None, audio, &soft_embedded_subs));
     if let Some(sub_idx) = soft_sub_idx {
         push_kv(args, "-map", format!("{sub_idx}:s?"));
     }
 
-    if !streams.subtitle_indices.is_empty() || soft_sub_idx.is_some() {
+    if !soft_embedded_subs.is_empty() || soft_sub_idx.is_some() {
         let text_codec = match task.output.container.to_ascii_lowercase().as_str() {
             "mp4" | "mov" | "m4v" => "mov_text",
             "webm" => "webvtt",
@@ -74,18 +77,28 @@ fn push_stream_maps(
         };
         // Lossless presets preserve embedded subtitles (including ASS styles
         // and bitmap tracks). External text files still use the muxer's codec.
-        let copy_embedded = copy_embedded_subtitles(task) && !streams.subtitle_indices.is_empty();
+        let copy_embedded = copy_embedded_subtitles(task) && !soft_embedded_subs.is_empty();
         if copy_embedded && soft_sub_idx.is_none() {
             push_kv(args, "-c:s", "copy");
         } else {
             push_kv(args, "-c:s", text_codec);
             if copy_embedded {
-                for n in 0..streams.subtitle_indices.len() {
+                for n in 0..soft_embedded_subs.len() {
                     push_kv(args, &format!("-c:s:{n}"), "copy");
                 }
             }
         }
     }
+}
+
+fn bitmap_burn_subtitle_index(
+    task: &ConversionTask,
+    media_info: Option<&MediaInfo>,
+) -> Option<u32> {
+    let abs_idx = task.edit.streams.burn_subtitle_index?;
+    let info = media_info?;
+    let stream = info.subtitle_streams.iter().find(|s| s.index == abs_idx)?;
+    is_bitmap_subtitle_codec(&stream.codec_name).then_some(abs_idx)
 }
 
 /// Build safe FFmpeg CLI arguments (never invokes a shell).
@@ -218,6 +231,13 @@ pub fn build_ffmpeg_args_with_exec_options(
     });
     let soft_sub_input_idx = match &task.edit.subtitle {
         Some(sub) if !sub.burn_in => {
+            if let Some(offset_ms) = sub.offset_ms.filter(|&ms| ms != 0) {
+                push_kv(
+                    &mut args,
+                    "-itsoffset",
+                    format!("{:.3}", offset_ms as f64 / 1000.0),
+                );
+            }
             push_kv(&mut args, "-protocol_whitelist", "file");
             push_kv(&mut args, "-i", ffmpeg_local_path_lossy(&sub.path));
             Some(next_input_idx)
@@ -337,12 +357,12 @@ pub fn build_ffmpeg_args_with_exec_options(
             if applied_scale_per_clip {
                 post_task.edit.scale = None;
             }
-            let mut vf = build_video_filters(&post_task);
+            let mut vf = build_video_filters_with_info(&post_task, media_info);
             if is_vaapi {
                 vf.push("format=nv12,hwupload".to_string());
             }
             if let (Some(wm), Some(wm_idx)) = (&task.edit.watermark, watermark_input_idx) {
-                let mut pre_vf = build_video_filters(&post_task);
+                let mut pre_vf = build_video_filters_with_info(&post_task, media_info);
                 let base_label = if pre_vf.is_empty() {
                     "[vcat]".to_string()
                 } else {
@@ -417,7 +437,12 @@ pub fn build_ffmpeg_args_with_exec_options(
     }
 
     // Video codec selection & filters
-    let mut vf = build_video_filters(task);
+    let bitmap_burn_sub = bitmap_burn_subtitle_index(task, media_info);
+    let uses_filter_complex = !use_concat_filter
+        && effective_vcodec != VideoCodec::None
+        && effective_vcodec != VideoCodec::Copy
+        && (bitmap_burn_sub.is_some() || watermark_input_idx.is_some());
+
     if effective_vcodec == VideoCodec::None {
         args.push("-vn".to_string());
     } else if effective_vcodec == VideoCodec::Copy {
@@ -427,42 +452,64 @@ pub fn build_ffmpeg_args_with_exec_options(
         }
     } else {
         if !use_concat_filter {
-            if let (Some(wm), Some(wm_idx)) = (&task.edit.watermark, watermark_input_idx) {
+            let (pre_vf, mut post_vf) = split_video_filters_with_info(task, media_info);
+            if is_vaapi {
+                post_vf.push("format=nv12,hwupload".to_string());
+            }
+            if uses_filter_complex {
                 let mut graph_parts = Vec::new();
                 let source = task
                     .edit
                     .streams
                     .video_index
                     .map_or_else(|| "[0:v]".to_string(), |index| format!("[0:{index}]"));
-                let base_label = if vf.is_empty() {
+                let mut current = if pre_vf.is_empty() {
                     source
                 } else {
-                    graph_parts.push(format!("{source}{}[base]", vf.join(",")));
+                    graph_parts.push(format!("{source}{}[base]", pre_vf.join(",")));
                     "[base]".to_string()
                 };
-                let wm_label = if wm.opacity < 0.999 {
-                    let op = wm.opacity.clamp(0.0, 1.0);
+                let has_wm = task.edit.watermark.is_some() && watermark_input_idx.is_some();
+                let has_post = !post_vf.is_empty();
+
+                if let Some(sub_idx) = bitmap_burn_sub {
+                    let out_label = if !has_wm && !has_post {
+                        "[vout]"
+                    } else {
+                        "[vsub]"
+                    };
+                    graph_parts.push(format!("[0:{sub_idx}]{current}scale2ref[sub][vsubbase]"));
                     graph_parts.push(format!(
-                        "[{wm_idx}:v]format=rgba,colorchannelmixer=aa={op:.2}[wm]"
+                        "[vsubbase][sub]overlay=0:0:eof_action=pass{out_label}"
                     ));
-                    "[wm]".to_string()
-                } else {
-                    format!("[{wm_idx}:v]")
-                };
-                let vaapi_suffix = if is_vaapi {
-                    ",format=nv12,hwupload"
-                } else {
-                    ""
-                };
-                graph_parts.push(format!(
-                    "{base_label}{wm_label}overlay={}:{}:format=auto{vaapi_suffix}[vout]",
-                    wm.x, wm.y
-                ));
+                    current = out_label.to_string();
+                }
+
+                if let (Some(wm), Some(wm_idx)) = (&task.edit.watermark, watermark_input_idx) {
+                    let out_label = if !has_post { "[vout]" } else { "[vwm]" };
+                    let wm_label = if wm.opacity < 0.999 {
+                        let op = wm.opacity.clamp(0.0, 1.0);
+                        graph_parts.push(format!(
+                            "[{wm_idx}:v]format=rgba,colorchannelmixer=aa={op:.2}[wm]"
+                        ));
+                        "[wm]".to_string()
+                    } else {
+                        format!("[{wm_idx}:v]")
+                    };
+                    graph_parts.push(format!(
+                        "{current}{wm_label}overlay={}:{}:format=auto{out_label}",
+                        wm.x, wm.y
+                    ));
+                    current = out_label.to_string();
+                }
+
+                if has_post {
+                    graph_parts.push(format!("{current}{}[vout]", post_vf.join(",")));
+                }
                 push_kv(&mut args, "-filter_complex", graph_parts.join(";"));
             } else {
-                if is_vaapi {
-                    vf.push("format=nv12,hwupload".to_string());
-                }
+                let mut vf = pre_vf;
+                vf.extend(post_vf);
                 if !vf.is_empty() {
                     push_kv(&mut args, "-vf", vf.join(","));
                 }
@@ -512,12 +559,7 @@ pub fn build_ffmpeg_args_with_exec_options(
     }
 
     if !use_concat_filter {
-        push_stream_maps(
-            &mut args,
-            task,
-            watermark_input_idx.is_some() && effective_vcodec != VideoCodec::None,
-            soft_sub_input_idx,
-        );
+        push_stream_maps(&mut args, task, uses_filter_complex, soft_sub_input_idx);
     }
 
     // Audio codec selection
@@ -582,8 +624,10 @@ pub fn build_ffmpeg_args_with_exec_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filters::build_video_filters;
     use mc_core::{
-        EditSpec, OutputSpec, RotateMode, StreamSelection, SubtitleSpec, TrimSpec, WatermarkSpec,
+        CropSpec, EditSpec, OutputSpec, RotateMode, ScaleSpec, StreamSelection, SubtitleSpec,
+        TextWatermarkSpec, TrimSpec, WatermarkSpec,
     };
     use std::path::PathBuf;
 
@@ -646,10 +690,12 @@ mod tests {
             video_index: Some(2),
             audio_indices: vec![3, 1],
             subtitle_indices: vec![5, 4],
+            burn_subtitle_index: None,
         };
         task.edit.subtitle = Some(SubtitleSpec {
             path: "extra.srt".into(),
             burn_in: false,
+            ..Default::default()
         });
         task.edit.watermark = Some(WatermarkSpec {
             image_path: "logo.png".into(),
@@ -703,6 +749,7 @@ mod tests {
         task.edit.subtitle = Some(SubtitleSpec {
             path: PathBuf::from(r"C:\subs\my [sub].srt"),
             burn_in: true,
+            ..Default::default()
         });
         let vf = build_video_filters(&task);
         assert!(vf[0].starts_with("subtitles='C\\:/subs/my \\[sub\\].srt'"));
@@ -710,6 +757,7 @@ mod tests {
         task.edit.subtitle = Some(SubtitleSpec {
             path: PathBuf::from(r"C:\subs\style.ass"),
             burn_in: true,
+            ..Default::default()
         });
         let vf_ass = build_video_filters(&task);
         assert!(vf_ass[0].starts_with("ass='C\\:/subs/style.ass'"));
@@ -717,6 +765,7 @@ mod tests {
         task.edit.subtitle = Some(SubtitleSpec {
             path: PathBuf::from("sub.srt"),
             burn_in: false,
+            ..Default::default()
         });
         let soft_args = build_ffmpeg_args(&task, &HardwareCaps::default(), false, None);
         assert!(soft_args.windows(2).any(|w| w == ["-c:s", "mov_text"]));
@@ -920,5 +969,167 @@ mod tests {
         assert!(!va_args.iter().any(|a| a == "-preset"));
         assert!(!va_args.iter().any(|a| a == "-pix_fmt"));
         assert!(!va_args.iter().any(|a| a == "-threads"));
+    }
+
+    #[test]
+    fn bitmap_burn_in_chains_crop_scale_watermark_and_text_watermark_to_vout() {
+        let mut task = ConversionTask::new(
+            PathBuf::from("bluray.mkv"),
+            PathBuf::from("out.mp4"),
+            sample_output(VideoCodec::Copy, AudioCodec::Aac, "mp4"),
+        );
+        task.edit.streams = StreamSelection {
+            video_index: Some(0),
+            audio_indices: vec![1],
+            subtitle_indices: vec![2, 3],
+            burn_subtitle_index: Some(2),
+        };
+        task.edit.crop = Some(CropSpec {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        });
+        task.edit.scale = Some(ScaleSpec {
+            width: Some(1280),
+            height: Some(720),
+            keep_aspect: true,
+        });
+        task.edit.watermark = Some(WatermarkSpec {
+            image_path: PathBuf::from("logo.png"),
+            x: 10,
+            y: 20,
+            opacity: 0.75,
+        });
+        task.edit.text_watermark = Some(TextWatermarkSpec {
+            text: "Preview".into(),
+            font_path: None,
+            font_size: 24,
+            color: "#FFFFFF".into(),
+            x: 30,
+            y: 40,
+            opacity: 1.0,
+            shadow: false,
+        });
+
+        let info = crate::parse_ffprobe_json(
+            Path::new("bluray.mkv"),
+            br#"{
+                "streams":[
+                    {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080},
+                    {"index":1,"codec_type":"audio","codec_name":"aac"},
+                    {"index":2,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle"},
+                    {"index":3,"codec_type":"subtitle","codec_name":"subrip"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let args = build_ffmpeg_args_with_options(
+            &task,
+            &HardwareCaps::default(),
+            false,
+            None,
+            Some(&info),
+            None,
+        );
+        // VideoCodec::Copy must be forced to re-encode (libx264).
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        // Burned-in subtitle #2 is excluded from -map, while soft-mux #3 is preserved.
+        assert_eq!(maps(&args), ["[vout]", "0:1", "0:3"]);
+
+        let fc = args
+            .windows(2)
+            .find(|w| w[0] == "-filter_complex")
+            .map(|w| w[1].as_str())
+            .expect("expected -filter_complex");
+        assert!(fc.contains("[0:0]crop=1280:720:0:0"), "got {fc}");
+        assert!(
+            fc.contains("[0:2][base]scale2ref[sub][vsubbase]"),
+            "got {fc}"
+        );
+        assert!(
+            fc.contains("[vsubbase][sub]overlay=0:0:eof_action=pass[vsub]"),
+            "got {fc}"
+        );
+        assert!(
+            fc.contains("[vsub][wm]overlay=10:20:format=auto[vwm]"),
+            "got {fc}"
+        );
+        assert!(
+            fc.ends_with("[vout]"),
+            "expected [vout] terminator, got {fc}"
+        );
+        assert!(fc.contains("drawtext=text='Preview'"), "got {fc}");
+    }
+
+    #[test]
+    fn embedded_text_burn_in_omits_stream_from_map_and_soft_external_uses_itsoffset() {
+        let mut task = ConversionTask::new(
+            PathBuf::from("movie.mkv"),
+            PathBuf::from("out.mp4"),
+            sample_output(VideoCodec::H264, AudioCodec::Aac, "mp4"),
+        );
+        task.edit.streams.burn_subtitle_index = Some(3);
+        task.edit.subtitle = Some(SubtitleSpec {
+            path: PathBuf::from("commentary.srt"),
+            burn_in: false,
+            offset_ms: Some(-750),
+            ..Default::default()
+        });
+        let info = crate::parse_ffprobe_json(
+            Path::new("movie.mkv"),
+            br#"{
+                "streams":[
+                    {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080},
+                    {"index":1,"codec_type":"audio","codec_name":"aac"},
+                    {"index":2,"codec_type":"subtitle","codec_name":"subrip"},
+                    {"index":3,"codec_type":"subtitle","codec_name":"ass"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let args = build_ffmpeg_args_with_options(
+            &task,
+            &HardwareCaps::default(),
+            false,
+            None,
+            Some(&info),
+            None,
+        );
+        // -itsoffset must appear before -i for the external soft subtitle.
+        let itsoffset_pos = args.iter().position(|a| a == "-itsoffset").unwrap();
+        assert_eq!(args[itsoffset_pos + 1], "-0.750");
+        let sub_i_pos = args
+            .windows(2)
+            .position(|w| w == ["-i", "file:commentary.srt"])
+            .unwrap();
+        assert!(itsoffset_pos < sub_i_pos);
+
+        // Embedded ASS #3 is burned via -vf subtitles='movie.mkv':si=1 and omitted from -map.
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-vf", "subtitles='movie.mkv':si=1"]));
+        assert_eq!(maps(&args), ["0:V:0?", "0:a:0?", "1:s?"]);
+    }
+
+    #[test]
+    fn backward_compatible_serde_defaults_for_edit_subtitle_and_streams() {
+        let legacy_json = r#"{
+            "streams": { "video_index": 0, "audio_indices": [1], "subtitle_indices": [2] },
+            "subtitle": { "path": "sub.srt", "burn_in": true }
+        }"#;
+        let edit: EditSpec = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(edit.streams.burn_subtitle_index, None);
+        assert!(!edit.streams.is_empty());
+        let sub = edit.subtitle.as_ref().unwrap();
+        assert_eq!(sub.path, PathBuf::from("sub.srt"));
+        assert!(sub.burn_in);
+        assert_eq!(sub.offset_ms, None);
+        assert_eq!(sub.char_encoding, None);
+        assert_eq!(sub.style, None);
+        assert_eq!(edit.text_watermark, None);
+        assert_eq!(edit.embedded_subtitle_style, None);
     }
 }

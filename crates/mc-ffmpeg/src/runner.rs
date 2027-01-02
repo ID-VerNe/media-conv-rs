@@ -5,6 +5,7 @@ use crate::args::{build_ffmpeg_args_with_exec_options, merge_uses_concat_filter}
 use crate::error::{FfmpegError, StderrTail, STDERR_TAIL_LINES};
 use crate::hw_caps::HardwareCaps;
 use crate::progress::ProgressParser;
+use crate::subtitles::shift_subtitle_file;
 use mc_core::os::{ffmpeg_local_path, is_safe_ffmpeg_token};
 use mc_core::{ConversionTask, MediaInfo, ProcessPriority, ProgressUpdate};
 use std::io::Write as _;
@@ -111,8 +112,19 @@ pub(crate) fn validate_task_args(task: &ConversionTask) -> Result<(), FfmpegErro
     if let Some(wm) = &task.edit.watermark {
         ffmpeg_local_path(&wm.image_path).map_err(|msg| FfmpegError::InvalidStreams(msg.into()))?;
     }
+    if let Err(err) = task.edit.validate_subtitle_burn_in(task.output.video_codec) {
+        return Err(FfmpegError::InvalidStreams(err.to_string()));
+    }
     if let Some(sub) = &task.edit.subtitle {
         ffmpeg_local_path(&sub.path).map_err(|msg| FfmpegError::InvalidStreams(msg.into()))?;
+    }
+    if let Some(font) = task
+        .edit
+        .text_watermark
+        .as_ref()
+        .and_then(|wm| wm.font_path.as_deref())
+    {
+        ffmpeg_local_path(font).map_err(|msg| FfmpegError::InvalidStreams(msg.into()))?;
     }
     Ok(())
 }
@@ -466,8 +478,26 @@ where
             None
         };
 
+    let shifted_sub_file: Option<tempfile::TempPath> = match &task.edit.subtitle {
+        Some(sub) if sub.burn_in => match sub.offset_ms.filter(|&ms| ms != 0) {
+            Some(offset_ms) => Some(shift_subtitle_file(&sub.path, offset_ms)?),
+            None => None,
+        },
+        _ => None,
+    };
+
+    let effective_task = if let Some(ref shifted) = shifted_sub_file {
+        let mut cloned = task.clone();
+        if let Some(sub) = &mut cloned.edit.subtitle {
+            sub.path = shifted.to_path_buf();
+        }
+        std::borrow::Cow::Owned(cloned)
+    } else {
+        std::borrow::Cow::Borrowed(task)
+    };
+
     let args = build_ffmpeg_args_with_exec_options(
-        task,
+        &effective_task,
         caps,
         force_software,
         concat_file.as_deref(),
@@ -475,7 +505,7 @@ where
         None,
         options.cpu_threads,
     );
-    let duration = effective_duration_secs(task);
+    let duration = effective_duration_secs(&effective_task);
 
     let res = run_ffmpeg_args_cancellable(
         ffmpeg,
@@ -491,6 +521,7 @@ where
     .await
     .map(|_| ());
 
+    drop(shifted_sub_file);
     drop(concat_file);
     res
 }

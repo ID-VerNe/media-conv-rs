@@ -807,6 +807,7 @@ fn queue_scope_preset_dialog_five_tracks_and_undo() {
         video_index: Some(1),
         audio_indices: vec![3, 2],
         subtitle_indices: vec![5, 4],
+        burn_subtitle_index: None,
     };
     s.app.tasks[0].edit.streams = tracks.clone();
     s.app.queue.preset = Some((None, "mp3-320k".into()));
@@ -856,6 +857,7 @@ fn restricted_track_changes_are_previewed_in_export_order() {
         video_index: Some(0),
         audio_indices: vec![3, 2],
         subtitle_indices: vec![5, 4],
+        burn_subtitle_index: None,
     };
     s.app.tasks[0].edit.streams = original.clone();
     s.app.apply_batch_preset("mp3-320k");
@@ -972,6 +974,7 @@ async fn five_tracks_mp3_copy_and_restored_mp4_match_preset_preview() {
         video_index: Some(1),
         audio_indices: vec![3, 2],
         subtitle_indices: vec![5, 4],
+        burn_subtitle_index: None,
     };
     let worker = WorkerBridge::spawn(s.ctx.clone());
     for (pid, preview, button, standalone) in [
