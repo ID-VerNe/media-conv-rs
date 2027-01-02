@@ -2,7 +2,8 @@
 
 use crate::filters::{
     build_audio_filters, build_audio_filters_before_loudnorm, build_audio_filters_ext,
-    build_loudnorm_pass1_filter, build_video_filters_with_info, derive_audio_fx_options,
+    build_loudnorm_pass1_filter, build_video_filters_with_info, codec_supports_10bit,
+    derive_audio_fx_options, select_source_video, should_tone_map_to_sdr,
     split_video_filters_with_info, AudioFxOptions,
 };
 use crate::hw_caps::{select_hwaccel_decode, HardwareCaps};
@@ -11,8 +12,39 @@ use crate::runner::effective_duration_secs;
 use crate::streams::{build_stream_map_args, copy_embedded_subtitles, is_bitmap_subtitle_codec};
 use crate::two_pass::null_sink;
 use mc_core::os::{ffmpeg_local_path_lossy, is_safe_ffmpeg_token};
-use mc_core::{AudioCodec, ConversionTask, HwAccelKind, MediaInfo, VideoCodec};
+use mc_core::{
+    AudioCodec, ColorMode, ConversionTask, FrameRateMode, HwAccelKind, MediaInfo, VideoCodec,
+    VideoStreamInfo,
+};
 use std::path::Path;
+
+fn is_hw_encoder(enc: &str) -> bool {
+    enc.ends_with("_nvenc") || enc.ends_with("_qsv") || enc.ends_with("_amf")
+}
+
+fn is_10bit_pix_fmt(pix: &str) -> bool {
+    let lower = pix.to_ascii_lowercase();
+    lower.contains("p010")
+        || lower.contains("p10")
+        || lower.contains("10le")
+        || lower.contains("10be")
+        || lower.contains("p12")
+        || lower.contains("12le")
+        || lower.contains("12be")
+        || lower.contains("p16")
+        || lower.contains("16le")
+        || lower.contains("16be")
+}
+
+fn safe_color_tag(val: Option<&str>, fallback: &str) -> String {
+    val.filter(|s| {
+        is_safe_ffmpeg_token(s)
+            && !s.eq_ignore_ascii_case("unknown")
+            && !s.eq_ignore_ascii_case("reserved")
+    })
+    .unwrap_or(fallback)
+    .to_string()
+}
 
 /// Returns `true` when a multi-clip merge task is re-encoding (rather than
 /// pure stream-copy) and should use a normalized `concat` filtergraph instead
@@ -138,7 +170,8 @@ pub fn build_ffmpeg_args_with_options(
         args.push("-xerror".into());
     }
     let wants_copy = task.output.video_codec == VideoCodec::Copy;
-    let effective_vcodec = if wants_copy && task.edit.requires_video_reencode() {
+    let tone_map = should_tone_map_to_sdr(task, media_info);
+    let effective_vcodec = if wants_copy && (task.edit.requires_video_reencode() || tone_map) {
         VideoCodec::H264
     } else {
         task.output.video_codec
@@ -154,8 +187,43 @@ pub fn build_ffmpeg_args_with_options(
         caps.pick_encoder(effective_vcodec, pref)
     };
 
-    if let Some(hw) = select_hwaccel_decode(enc, pref, task, &[]) {
+    let vf = build_video_filters_with_info(task, media_info);
+    let vf_refs: Vec<&str> = vf.iter().map(String::as_str).collect();
+    if let Some(hw) = select_hwaccel_decode(enc, pref, task, &vf_refs) {
         push_kv(&mut args, "-hwaccel", hw);
+    }
+
+    let source_video = select_source_video(task, media_info);
+    let hdr_passthrough = match task.output.color_mode {
+        ColorMode::Hdr10Passthrough => true,
+        ColorMode::ToneMapSdr => false,
+        ColorMode::AutoPreserve => source_video.is_some_and(VideoStreamInfo::is_hdr) && !tone_map,
+    };
+    let mut resolved_pix_fmt = if tone_map {
+        Some("yuv420p".to_string())
+    } else if hdr_passthrough {
+        match task
+            .output
+            .pixel_format
+            .as_deref()
+            .filter(|p| is_safe_ffmpeg_token(p) && is_10bit_pix_fmt(p))
+        {
+            Some(p) => Some(p.to_string()),
+            None => Some("yuv420p10le".to_string()),
+        }
+    } else if source_video.is_some_and(VideoStreamInfo::is_10bit_or_higher)
+        && task.output.pixel_format.is_none()
+        && codec_supports_10bit(effective_vcodec)
+    {
+        Some("yuv420p10le".to_string())
+    } else {
+        task.output
+            .pixel_format
+            .clone()
+            .filter(|p| is_safe_ffmpeg_token(p))
+    };
+    if resolved_pix_fmt.as_deref() == Some("yuv420p10le") && is_hw_encoder(enc) {
+        resolved_pix_fmt = Some("p010le".to_string());
     }
 
     let use_concat_filter = concat_list_path.is_none() && merge_uses_concat_filter(task);
@@ -268,12 +336,7 @@ pub fn build_ffmpeg_args_with_options(
         let applied_scale_per_clip = target_dims.is_some() && task.edit.scale.is_some();
 
         if has_video {
-            let pix = task
-                .output
-                .pixel_format
-                .as_deref()
-                .filter(|p| is_safe_ffmpeg_token(p))
-                .unwrap_or("yuv420p");
+            let pix = resolved_pix_fmt.as_deref().unwrap_or("yuv420p");
             let mut v_norm = if let Some((w, h)) = target_dims {
                 format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1")
             } else {
@@ -495,10 +558,35 @@ pub fn build_ffmpeg_args_with_options(
             };
             push_kv(&mut args, qflag, crf.to_string());
         }
-        if let Some(pix) = &task.output.pixel_format {
-            if is_safe_ffmpeg_token(pix) {
-                push_kv(&mut args, "-pix_fmt", pix.clone());
-            }
+        if let Some(pix) = &resolved_pix_fmt {
+            push_kv(&mut args, "-pix_fmt", pix.clone());
+        }
+        if hdr_passthrough {
+            let primaries = safe_color_tag(
+                source_video.and_then(|v| v.color_primaries.as_deref()),
+                "bt2020",
+            );
+            let trc = safe_color_tag(
+                source_video.and_then(|v| v.color_transfer.as_deref()),
+                "smpte2084",
+            );
+            let space = safe_color_tag(
+                source_video.and_then(|v| v.color_space.as_deref()),
+                "bt2020nc",
+            );
+            push_kv(&mut args, "-color_primaries", primaries);
+            push_kv(&mut args, "-color_trc", trc);
+            push_kv(&mut args, "-colorspace", space);
+        } else if tone_map {
+            push_kv(&mut args, "-color_primaries", "bt709");
+            push_kv(&mut args, "-color_trc", "bt709");
+            push_kv(&mut args, "-colorspace", "bt709");
+        }
+        match task.output.frame_rate_mode {
+            FrameRateMode::Auto => {}
+            FrameRateMode::Cfr => push_kv(&mut args, "-fps_mode", "cfr"),
+            FrameRateMode::Vfr => push_kv(&mut args, "-fps_mode", "vfr"),
+            FrameRateMode::Pfr => push_kv(&mut args, "-fps_mode", "passthrough"),
         }
         if let Some(fps) = task.output.fps {
             push_kv(&mut args, "-r", format!("{fps}"));
@@ -668,8 +756,8 @@ mod tests {
     use super::*;
     use crate::filters::build_video_filters;
     use mc_core::{
-        CropSpec, EditSpec, OutputSpec, RotateMode, ScaleSpec, StreamSelection, SubtitleSpec,
-        TextWatermarkSpec, TrimSpec, WatermarkSpec,
+        CropSpec, DeinterlaceMode, EditSpec, OutputSpec, RotateMode, ScaleSpec, StreamSelection,
+        SubtitleSpec, TextWatermarkSpec, TrimSpec, WatermarkSpec,
     };
     use std::path::PathBuf;
 
@@ -688,6 +776,8 @@ mod tests {
             faststart: true,
             hw_accel: HwAccelKind::Software,
             encoder_preset: None,
+            color_mode: ColorMode::AutoPreserve,
+            frame_rate_mode: FrameRateMode::Auto,
         }
     }
 
@@ -902,6 +992,8 @@ mod tests {
                 faststart: true,
                 hw_accel: HwAccelKind::Software,
                 encoder_preset: Some("medium".into()),
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
             },
         );
         task.inputs = vec![PathBuf::from("clip1.mp4"), PathBuf::from("clip2.mov")];
@@ -920,6 +1012,11 @@ mod tests {
                 fps: Some(30.0),
                 bitrate_kbps: None,
                 pix_fmt: Some("yuv420p".into()),
+                color_space: None,
+                color_primaries: None,
+                color_transfer: None,
+                bits_per_raw_sample: None,
+                field_order: None,
             }],
             audio_streams: vec![mc_core::AudioStreamInfo {
                 index: 1,
@@ -955,6 +1052,166 @@ mod tests {
             .expect("expected -filter_complex for transcode merge");
         assert!(fc.contains("concat=n=2:v=1:a=1"), "got {fc}");
         assert!(fc.contains("scale=1920:1080"), "got {fc}");
+    }
+
+    fn sample_hdr_media_info(transfer: &str) -> MediaInfo {
+        MediaInfo {
+            path: PathBuf::from("hdr.mkv"),
+            format_name: "matroska".into(),
+            duration_secs: Some(10.0),
+            size_bytes: None,
+            bitrate_kbps: None,
+            video_streams: vec![VideoStreamInfo {
+                index: 0,
+                codec_name: "hevc".into(),
+                width: 3840,
+                height: 2160,
+                fps: Some(23.976),
+                pix_fmt: Some("yuv420p10le".into()),
+                bitrate_kbps: Some(20_000),
+                color_space: Some("bt2020nc".into()),
+                color_primaries: Some("bt2020".into()),
+                color_transfer: Some(transfer.into()),
+                bits_per_raw_sample: Some(10),
+                field_order: Some("progressive".into()),
+            }],
+            audio_streams: vec![],
+            subtitle_streams: vec![],
+        }
+    }
+
+    #[test]
+    fn hdr_passthrough_emits_10bit_pix_fmt_and_colorimetry_tags_and_maps_hw_p010le() {
+        let mut out = sample_output(VideoCodec::Hevc, AudioCodec::Aac, "mp4");
+        out.color_mode = ColorMode::Hdr10Passthrough;
+        out.pixel_format = Some("yuv420p10le".into());
+        out.hw_accel = HwAccelKind::Auto;
+        let task = ConversionTask::new("hdr.mkv".into(), "out.mp4".into(), out);
+
+        // Software encoder keeps yuv420p10le and emits BT.2020 PQ tags.
+        let sw_args = build_ffmpeg_args_with_options(
+            &task,
+            &HardwareCaps::default(),
+            true,
+            None,
+            Some(&sample_hdr_media_info("smpte2084")),
+            None,
+        );
+        assert!(sw_args.windows(2).any(|w| w == ["-c:v", "libx265"]));
+        assert!(sw_args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p10le"]));
+        assert!(sw_args
+            .windows(2)
+            .any(|w| w == ["-color_primaries", "bt2020"]));
+        assert!(sw_args.windows(2).any(|w| w == ["-color_trc", "smpte2084"]));
+        assert!(sw_args.windows(2).any(|w| w == ["-colorspace", "bt2020nc"]));
+
+        // Hardware encoder maps yuv420p10le -> p010le and preserves HLG transfer tag.
+        let hw_caps = HardwareCaps {
+            h264: vec![],
+            hevc: vec!["hevc_nvenc".into()],
+            av1: vec![],
+        };
+        let hw_args = build_ffmpeg_args_with_options(
+            &task,
+            &hw_caps,
+            false,
+            None,
+            Some(&sample_hdr_media_info("arib-std-b67")),
+            None,
+        );
+        assert!(hw_args.windows(2).any(|w| w == ["-c:v", "hevc_nvenc"]));
+        assert!(hw_args.windows(2).any(|w| w == ["-pix_fmt", "p010le"]));
+        assert!(hw_args
+            .windows(2)
+            .any(|w| w == ["-color_trc", "arib-std-b67"]));
+    }
+
+    #[test]
+    fn auto_preserve_keeps_hdr_for_hevc_and_tonemaps_for_8bit_h264() {
+        let hdr_info = sample_hdr_media_info("smpte2084");
+
+        // HEVC with pixel_format: None + AutoPreserve keeps 10-bit HDR.
+        let hevc_task = ConversionTask::new(
+            "hdr.mkv".into(),
+            "out.mp4".into(),
+            sample_output(VideoCodec::Hevc, AudioCodec::Aac, "mp4"),
+        );
+        let hevc_args = build_ffmpeg_args_with_options(
+            &hevc_task,
+            &HardwareCaps::default(),
+            false,
+            None,
+            Some(&hdr_info),
+            None,
+        );
+        assert!(hevc_args
+            .windows(2)
+            .any(|w| w == ["-pix_fmt", "yuv420p10le"]));
+        assert!(hevc_args
+            .windows(2)
+            .any(|w| w == ["-color_primaries", "bt2020"]));
+
+        // H.264 8-bit preset with AutoPreserve inserts HDR-to-SDR tone mapping and disables hwaccel decode.
+        let mut h264_out = sample_output(VideoCodec::H264, AudioCodec::Aac, "mp4");
+        h264_out.pixel_format = Some("yuv420p".into());
+        h264_out.hw_accel = HwAccelKind::Auto;
+        let h264_task = ConversionTask::new("hdr.mkv".into(), "sdr.mp4".into(), h264_out);
+        let hw_caps = HardwareCaps {
+            h264: vec!["h264_nvenc".into()],
+            hevc: vec![],
+            av1: vec![],
+        };
+        let sdr_args = build_ffmpeg_args_with_options(
+            &h264_task,
+            &hw_caps,
+            false,
+            None,
+            Some(&hdr_info),
+            None,
+        );
+        assert!(!sdr_args.iter().any(|a| a == "-hwaccel"));
+        assert!(sdr_args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        assert!(sdr_args
+            .windows(2)
+            .any(|w| w == ["-color_primaries", "bt709"]));
+        assert!(sdr_args
+            .windows(2)
+            .any(|w| w[0] == "-vf" && w[1].contains("tonemap=tonemap=hable")));
+    }
+
+    #[test]
+    fn frame_rate_modes_emit_fps_mode_alongside_r() {
+        for (mode, expected) in [
+            (FrameRateMode::Cfr, "cfr"),
+            (FrameRateMode::Vfr, "vfr"),
+            (FrameRateMode::Pfr, "passthrough"),
+        ] {
+            let mut out = sample_output(VideoCodec::H264, AudioCodec::Aac, "mp4");
+            out.frame_rate_mode = mode;
+            out.fps = Some(30.0);
+            let task = ConversionTask::new("in.mp4".into(), "out.mp4".into(), out);
+            let args = build_ffmpeg_args(&task, &HardwareCaps::default(), false, None);
+            assert!(
+                args.windows(2).any(|w| w == ["-fps_mode", expected]),
+                "missing -fps_mode {expected} in {args:?}"
+            );
+            assert!(args.windows(2).any(|w| w == ["-r", "30"]));
+        }
+
+        // ToneMapSdr and Deinterlace both force video re-encoding when VideoCodec::Copy is set.
+        let mut copy_task = ConversionTask::new(
+            "in.mp4".into(),
+            "out.mp4".into(),
+            sample_output(VideoCodec::Copy, AudioCodec::Copy, "mp4"),
+        );
+        copy_task.output.color_mode = ColorMode::ToneMapSdr;
+        let args = build_ffmpeg_args(&copy_task, &HardwareCaps::default(), false, None);
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+
+        copy_task.output.color_mode = ColorMode::AutoPreserve;
+        copy_task.edit.deinterlace = DeinterlaceMode::Bwdif;
+        let args_deint = build_ffmpeg_args(&copy_task, &HardwareCaps::default(), false, None);
+        assert!(args_deint.windows(2).any(|w| w == ["-c:v", "libx264"]));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Source-time editing, with separate actions for queue edits and copies.
 use super::{
     accent_button, accessible_combo, card_frame, claim_main_focus, path_picker_row,
-    path_picker_row_with_commit, text_field, tracks::TrackPicker, FocusUiExt, Picker,
+    path_picker_row_with_commit, text_field, tracks::TrackPicker, video_probe_badges,
+    video_processing_controls, FocusUiExt, Picker,
 };
 use crate::i18n::tr;
 use crate::state::{AppState, AppView, QuickEditState, StreamProbe};
@@ -84,14 +85,19 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
                 .duration_secs
                 .map(|s| format!("{s:.3} s"))
                 .unwrap_or_default();
-            if let Some(v) = info
+            let selected_video = info
                 .video_streams
                 .iter()
-                .find(|v| q.streams.video_index.is_none_or(|idx| idx == v.index))
-            {
+                .find(|v| q.streams.video_index.is_none_or(|idx| idx == v.index));
+            if let Some(v) = selected_video {
                 text += &format!(" · {}×{}", v.width, v.height);
             }
-            ui.label(text);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(text);
+                if let Some(v) = selected_video {
+                    video_probe_badges(ui, l, v, p);
+                }
+            });
         }
         _ => {}
     }
@@ -246,6 +252,15 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
                 "Custom dimensions will override the original preset size.",
             ));
         }
+        video_processing_controls(
+            ui,
+            l,
+            "quick_edit",
+            &mut q.color_mode,
+            &mut q.deinterlace,
+            &mut q.denoise,
+            &mut q.frame_rate_mode,
+        );
     }
     fields.insert(
         "speed",
@@ -480,6 +495,8 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
         }
     });
     let crop = q.crop_to_fill;
+    let color_mode = q.color_mode;
+    let frame_rate_mode = q.frame_rate_mode;
     let saved = q.saved_tracks.clone();
     if let Some((path, ts)) = thumb {
         state.request_export(worker, input, path, Export::Thumbnail(ts));
@@ -579,6 +596,8 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
         let row = &mut state.tasks[i];
         row.edit = edit;
         row.crop_to_fill = crop;
+        row.color_mode = color_mode;
+        row.frame_rate_mode = frame_rate_mode;
         row.saved_tracks = saved;
         // Preserve any already-probed queue streams unless Quick Edit has fresh Ready probe data.
         if matches!(&state.quick_edit.source_info, StreamProbe::Ready(_)) {
@@ -609,6 +628,8 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
             pr.apply_to(&mut task);
             task.output.hw_accel = state.settings.hw_accel;
         }
+        task.output.color_mode = color_mode;
+        task.output.frame_rate_mode = frame_rate_mode;
         state.start_single(worker, task);
     }
 }

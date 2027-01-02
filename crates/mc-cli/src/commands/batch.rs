@@ -54,6 +54,10 @@ struct PartialOutputSpec {
     hw_accel: Option<HwAccelKind>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     encoder_preset: Option<Option<String>>,
+    #[serde(default)]
+    color_mode: Option<mc_core::ColorMode>,
+    #[serde(default)]
+    frame_rate_mode: Option<mc_core::FrameRateMode>,
 }
 
 impl PartialOutputSpec {
@@ -96,6 +100,12 @@ impl PartialOutputSpec {
         }
         if let Some(ref v) = self.encoder_preset {
             out.encoder_preset = v.clone();
+        }
+        if let Some(v) = self.color_mode {
+            out.color_mode = v;
+        }
+        if let Some(v) = self.frame_rate_mode {
+            out.frame_rate_mode = v;
         }
     }
 }
@@ -410,6 +420,8 @@ fn resolve_manifest_entry(
         faststart: true,
         hw_accel: HwAccelKind::Auto,
         encoder_preset: Some("medium".into()),
+        color_mode: mc_core::ColorMode::AutoPreserve,
+        frame_rate_mode: mc_core::FrameRateMode::Auto,
     };
 
     let mut task = ConversionTask {
@@ -535,6 +547,8 @@ mod tests {
                 faststart: true,
                 hw_accel: hw,
                 encoder_preset: None,
+                color_mode: mc_core::ColorMode::AutoPreserve,
+                frame_rate_mode: mc_core::FrameRateMode::Auto,
             },
         );
         t.state = state;

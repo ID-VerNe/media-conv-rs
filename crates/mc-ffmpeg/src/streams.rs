@@ -458,6 +458,8 @@ mod tests {
             faststart: false,
             hw_accel: mc_core::HwAccelKind::Software,
             encoder_preset: None,
+            color_mode: mc_core::ColorMode::AutoPreserve,
+            frame_rate_mode: mc_core::FrameRateMode::Auto,
         };
         assert_eq!(check_subtitle_compatibility("subrip", &out, None), None);
         assert_eq!(

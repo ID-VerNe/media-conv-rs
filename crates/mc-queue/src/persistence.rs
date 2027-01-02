@@ -65,7 +65,9 @@ pub(crate) async fn load_queue_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc_core::{AudioCodec, AudioEffectSpec, HwAccelKind, OutputSpec, VideoCodec};
+    use mc_core::{
+        AudioCodec, AudioEffectSpec, ColorMode, FrameRateMode, HwAccelKind, OutputSpec, VideoCodec,
+    };
     use std::path::PathBuf;
 
     #[tokio::test]
@@ -90,6 +92,8 @@ mod tests {
                 faststart: true,
                 hw_accel: HwAccelKind::Software,
                 encoder_preset: None,
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
             },
         );
         // Save without audio_fx and verify key is omitted (backward compatible).

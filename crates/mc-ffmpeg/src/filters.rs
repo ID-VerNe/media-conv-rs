@@ -3,11 +3,16 @@
 use crate::error::FfmpegError;
 use crate::streams::is_bitmap_subtitle_codec;
 use mc_core::{
-    AudioCodec, AudioEffectSpec, ConversionTask, MediaInfo, RotateMode, SubtitleSpec,
-    SubtitleStyleSpec, TextWatermarkSpec,
+    AudioCodec, AudioEffectSpec, ColorMode, ConversionTask, DeinterlaceMode, DenoiseMode,
+    MediaInfo, RotateMode, SubtitleSpec, SubtitleStyleSpec, TextWatermarkSpec, VideoCodec,
+    VideoStreamInfo,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
 
 /// EBU R128 pass-1 measurement values parsed from FFmpeg's `loudnorm=print_format=json` output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -287,6 +292,58 @@ fn escape_filter_expr(expr: &str) -> String {
     out
 }
 
+pub(crate) fn select_source_video<'a>(
+    task: &ConversionTask,
+    media_info: Option<&'a MediaInfo>,
+) -> Option<&'a VideoStreamInfo> {
+    media_info.and_then(|info| {
+        if let Some(idx) = task.edit.streams.video_index {
+            info.video_streams.iter().find(|v| v.index == idx)
+        } else {
+            info.primary_video()
+        }
+    })
+}
+
+pub(crate) fn codec_supports_10bit(codec: VideoCodec) -> bool {
+    matches!(
+        codec,
+        VideoCodec::Hevc | VideoCodec::Av1 | VideoCodec::Vp9 | VideoCodec::ProRes
+    )
+}
+
+pub(crate) fn is_explicit_8bit_pix_fmt(pix_fmt: Option<&str>) -> bool {
+    matches!(
+        pix_fmt,
+        Some("yuv420p" | "yuv422p" | "yuv444p" | "nv12" | "yuvj420p")
+    )
+}
+
+/// Returns `true` when HDR-to-SDR tone mapping should be applied to the video stream.
+pub(crate) fn should_tone_map_to_sdr(
+    task: &ConversionTask,
+    media_info: Option<&MediaInfo>,
+) -> bool {
+    match task.output.color_mode {
+        ColorMode::ToneMapSdr => true,
+        ColorMode::Hdr10Passthrough => false,
+        ColorMode::AutoPreserve => {
+            let source_is_hdr =
+                select_source_video(task, media_info).is_some_and(VideoStreamInfo::is_hdr);
+            if !source_is_hdr {
+                return false;
+            }
+            let effective_codec = if task.output.video_codec == VideoCodec::Copy {
+                VideoCodec::H264
+            } else {
+                task.output.video_codec
+            };
+            is_explicit_8bit_pix_fmt(task.output.pixel_format.as_deref())
+                || !codec_supports_10bit(effective_codec)
+        }
+    }
+}
+
 /// Serialize a `SubtitleStyleSpec` into an escaped FFmpeg/libass `force_style`
 /// value string (without the surrounding `force_style='...'` wrapper).
 pub fn format_force_style(style: &SubtitleStyleSpec) -> String {
@@ -410,14 +467,20 @@ fn build_embedded_text_subtitle_filter(
     Some(filter)
 }
 
-/// Split video filters into pre-overlay transforms (rotate, crop, scale, speed)
-/// and post-overlay filters (text subtitle burn-in, `drawtext` watermark) so
-/// `-filter_complex` can composite bitmap subtitles and image watermarks cleanly.
+/// Split video filters into pre-overlay transforms (deinterlace, rotate, crop,
+/// scale, denoise, speed, HDR-to-SDR tone mapping) and post-overlay filters
+/// (text subtitle burn-in, `drawtext` watermark) so `-filter_complex` can
+/// composite bitmap subtitles and image watermarks cleanly.
 pub(crate) fn split_video_filters_with_info(
     task: &ConversionTask,
     media_info: Option<&MediaInfo>,
 ) -> (Vec<String>, Vec<String>) {
     let mut pre = Vec::new();
+    match task.edit.deinterlace {
+        DeinterlaceMode::Off => {}
+        DeinterlaceMode::Bwdif => pre.push("bwdif=mode=send_frame:parity=auto:deint=all".into()),
+        DeinterlaceMode::Yadif => pre.push("yadif=mode=send_frame:parity=auto:deint=all".into()),
+    }
     match task.edit.rotate {
         RotateMode::None => {}
         RotateMode::Cw90 => pre.push("transpose=1".into()),
@@ -465,10 +528,24 @@ pub(crate) fn split_video_filters_with_info(
             pre.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
         }
     }
+    match task.edit.denoise {
+        DenoiseMode::Off => {}
+        DenoiseMode::Hqdn3dLight => pre.push("hqdn3d=2:1.5:3:2.25".into()),
+        DenoiseMode::Hqdn3dMedium => pre.push("hqdn3d=4:3:6:4.5".into()),
+        DenoiseMode::NlmeansLight => pre.push("nlmeans=s=1.5:p=7:r=15".into()),
+    }
     if let Some(speed) = task.edit.speed {
         if (speed - 1.0).abs() > 1e-4 && (0.25..=4.0).contains(&speed) {
             pre.push(format!("setpts={}*PTS", 1.0 / speed));
         }
+    }
+    if should_tone_map_to_sdr(task, media_info) {
+        pre.push("zscale=t=linear:npl=100".into());
+        pre.push("format=gbrpf32le".into());
+        pre.push("zscale=p=bt709".into());
+        pre.push("tonemap=tonemap=hable:desat=0".into());
+        pre.push("zscale=t=bt709:m=bt709:r=tv".into());
+        pre.push("format=yuv420p".into());
     }
 
     let mut post = Vec::new();
@@ -498,6 +575,63 @@ pub fn build_video_filters_with_info(
 
 pub fn build_video_filters(task: &ConversionTask) -> Vec<String> {
     build_video_filters_with_info(task, None)
+}
+
+/// Parse compiled FFmpeg filter names from `ffmpeg -hide_banner -filters` output.
+pub fn parse_available_filters(stdout: &str) -> Option<HashSet<String>> {
+    let mut filters = HashSet::new();
+    let mut saw_separator = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed == "------" || trimmed.starts_with("T.. =") || trimmed.starts_with("..C =") {
+            if trimmed == "------" {
+                saw_separator = true;
+            }
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(flags) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if flags.len() == 3
+            && flags
+                .chars()
+                .all(|c| matches!(c, 'T' | 'S' | 'C' | '.' | 'L'))
+            && !name.starts_with('=')
+        {
+            filters.insert(name.to_string());
+        }
+    }
+    if filters.is_empty() && !saw_separator {
+        None
+    } else {
+        Some(filters)
+    }
+}
+
+/// Probe whether a specific FFmpeg filter (such as `zscale` from `libzimg`) is compiled in.
+/// Returns `None` if `ffmpeg` cannot be executed or output is unrecognized.
+pub async fn probe_filter_available(
+    ffmpeg: &str,
+    filter_name: &str,
+    timeout: Duration,
+) -> Option<bool> {
+    let fut = Command::new(ffmpeg)
+        .kill_on_drop(true)
+        .args(["-hide_banner", "-filters"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_available_filters(&stdout).map(|set| set.contains(filter_name))
+        }
+        _ => None,
+    }
 }
 
 pub fn build_audio_filters(task: &ConversionTask) -> Vec<String> {
@@ -589,7 +723,10 @@ pub fn build_audio_filters_ext(task: &ConversionTask, fx: &AudioFxOptions) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc_core::{AudioCodec, CropSpec, EditSpec, HwAccelKind, OutputSpec, ScaleSpec, VideoCodec};
+    use mc_core::{
+        AudioCodec, ColorMode, CropSpec, DeinterlaceMode, DenoiseMode, EditSpec, FrameRateMode,
+        HwAccelKind, OutputSpec, ScaleSpec, VideoCodec,
+    };
 
     fn sample_task() -> ConversionTask {
         ConversionTask::new(
@@ -609,6 +746,8 @@ mod tests {
                 faststart: true,
                 hw_accel: HwAccelKind::Software,
                 encoder_preset: None,
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
             },
         )
     }
@@ -858,6 +997,97 @@ mod tests {
         );
         assert!(dt.contains("fontcolor=white"));
         assert!(!dt.contains("text=pwned"));
+    }
+
+    #[test]
+    fn filter_ordering_places_deinterlace_before_crop_scale_then_denoise_then_tonemap() {
+        let mut task = sample_task();
+        task.output.color_mode = ColorMode::ToneMapSdr;
+        task.edit = EditSpec {
+            deinterlace: DeinterlaceMode::Bwdif,
+            crop: Some(CropSpec {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }),
+            scale: Some(ScaleSpec {
+                width: Some(1280),
+                height: None,
+                keep_aspect: true,
+            }),
+            denoise: DenoiseMode::Hqdn3dMedium,
+            ..Default::default()
+        };
+
+        let vf = build_video_filters(&task);
+        let deint_idx = vf
+            .iter()
+            .position(|f| f.starts_with("bwdif="))
+            .expect("expected bwdif filter");
+        let crop_idx = vf
+            .iter()
+            .position(|f| f.starts_with("crop="))
+            .expect("expected crop filter");
+        let scale_idx = vf
+            .iter()
+            .position(|f| f.starts_with("scale="))
+            .expect("expected scale filter");
+        let denoise_idx = vf
+            .iter()
+            .position(|f| f.starts_with("hqdn3d="))
+            .expect("expected hqdn3d filter");
+        let zscale_idx = vf
+            .iter()
+            .position(|f| f.starts_with("zscale=t=linear"))
+            .expect("expected zscale linear filter");
+        let tonemap_idx = vf
+            .iter()
+            .position(|f| f.contains("tonemap=hable"))
+            .expect("expected hable tonemap filter");
+        let format_idx = vf
+            .iter()
+            .position(|f| f == "format=yuv420p")
+            .expect("expected final 8-bit format filter");
+
+        assert!(deint_idx < crop_idx);
+        assert!(crop_idx < scale_idx);
+        assert!(scale_idx < denoise_idx);
+        assert!(denoise_idx < zscale_idx);
+        assert!(zscale_idx < tonemap_idx);
+        assert!(tonemap_idx < format_idx);
+
+        task.edit.deinterlace = DeinterlaceMode::Yadif;
+        task.edit.denoise = DenoiseMode::NlmeansLight;
+        let vf_yadif = build_video_filters(&task);
+        assert!(vf_yadif[0].starts_with("yadif="));
+        assert!(vf_yadif.iter().any(|f| f.starts_with("nlmeans=")));
+    }
+
+    #[test]
+    fn parse_available_filters_detects_zscale_and_tonemap() {
+        let sample = "\
+Filters:
+  T.. = Timeline support
+  .S. = Slice threading
+  ..C = Command support
+ ------
+ TS. bwdif             V->V       Deinterlace the input image.
+ .S. zscale            V->V       Apply resizing, colorspace and bit depth conversion.
+ ... tonemap           V->V       Conversion to/from different dynamic ranges.
+";
+        let set = parse_available_filters(sample).expect("should parse filter table");
+        assert!(set.contains("bwdif"));
+        assert!(set.contains("zscale"));
+        assert!(set.contains("tonemap"));
+        assert!(!set.contains("nonexistent"));
+
+        let without_zscale = "Filters:\n ------\n ... tonemap V->V tone map\n";
+        let set_no_z = parse_available_filters(without_zscale).expect("separator present");
+        assert!(!set_no_z.contains("zscale"));
+        assert!(set_no_z.contains("tonemap"));
+
+        assert!(parse_available_filters("").is_none());
     }
 
     #[test]

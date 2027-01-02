@@ -1340,6 +1340,152 @@ pub(super) fn status_badge(
     }
 }
 
+pub(super) fn video_probe_badges(
+    ui: &mut Ui,
+    lang: Lang,
+    video: &mc_core::VideoStreamInfo,
+    palette: &SemanticPalette,
+) {
+    if let Some(hdr) = video.hdr_label() {
+        ui.colored_label(palette.status_info, format!("[{hdr}]"));
+    }
+    if let Some(bits) = video.bit_depth() {
+        let color = if bits >= 10 {
+            palette.status_info
+        } else {
+            palette.text_secondary
+        };
+        ui.colored_label(color, format!("[{bits}-bit]"));
+    }
+    if video.is_interlaced() {
+        ui.colored_label(
+            palette.status_warning,
+            format!("[{}]", tr(lang, "video.badge_interlaced")),
+        );
+    }
+}
+
+pub(super) fn video_processing_controls(
+    ui: &mut Ui,
+    lang: Lang,
+    id_prefix: impl std::hash::Hash + Copy,
+    color_mode: &mut mc_core::ColorMode,
+    deinterlace: &mut mc_core::DeinterlaceMode,
+    denoise: &mut mc_core::DenoiseMode,
+    frame_rate_mode: &mut mc_core::FrameRateMode,
+) {
+    use mc_core::{ColorMode, DeinterlaceMode, DenoiseMode, FrameRateMode};
+
+    let color_label = |m| match m {
+        ColorMode::AutoPreserve => tr(lang, "video.color_auto"),
+        ColorMode::Hdr10Passthrough => tr(lang, "video.color_hdr10"),
+        ColorMode::ToneMapSdr => tr(lang, "video.color_tonemap"),
+    };
+    let deint_label = |m| match m {
+        DeinterlaceMode::Off => tr(lang, "video.deinterlace_off"),
+        DeinterlaceMode::Bwdif => tr(lang, "video.deinterlace_bwdif"),
+        DeinterlaceMode::Yadif => tr(lang, "video.deinterlace_yadif"),
+    };
+    let denoise_label = |m| match m {
+        DenoiseMode::Off => tr(lang, "video.denoise_off"),
+        DenoiseMode::Hqdn3dLight => tr(lang, "video.denoise_hqdn3d_light"),
+        DenoiseMode::Hqdn3dMedium => tr(lang, "video.denoise_hqdn3d_medium"),
+        DenoiseMode::NlmeansLight => tr(lang, "video.denoise_nlmeans_light"),
+    };
+    let fps_label = |m| match m {
+        FrameRateMode::Auto => tr(lang, "video.fps_auto"),
+        FrameRateMode::Cfr => tr(lang, "video.fps_cfr"),
+        FrameRateMode::Vfr => tr(lang, "video.fps_vfr"),
+        FrameRateMode::Pfr => tr(lang, "video.fps_pfr"),
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        let lbl = tr(lang, "video.color_mode");
+        let cap = ui.label(lbl);
+        accessible_combo(
+            ui,
+            (id_prefix, "color_mode"),
+            lbl,
+            color_label(*color_mode),
+            Some(124.0),
+            Some(cap.id),
+            |ui| {
+                for opt in [
+                    ColorMode::AutoPreserve,
+                    ColorMode::Hdr10Passthrough,
+                    ColorMode::ToneMapSdr,
+                ] {
+                    ui.selectable_value(color_mode, opt, color_label(opt));
+                }
+            },
+        );
+
+        let lbl = tr(lang, "video.fps_mode");
+        let cap = ui.label(lbl);
+        accessible_combo(
+            ui,
+            (id_prefix, "fps_mode"),
+            lbl,
+            fps_label(*frame_rate_mode),
+            Some(124.0),
+            Some(cap.id),
+            |ui| {
+                for opt in [
+                    FrameRateMode::Auto,
+                    FrameRateMode::Cfr,
+                    FrameRateMode::Vfr,
+                    FrameRateMode::Pfr,
+                ] {
+                    ui.selectable_value(frame_rate_mode, opt, fps_label(opt));
+                }
+            },
+        );
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        let lbl = tr(lang, "video.deinterlace");
+        let cap = ui.label(lbl);
+        accessible_combo(
+            ui,
+            (id_prefix, "deinterlace"),
+            lbl,
+            deint_label(*deinterlace),
+            Some(124.0),
+            Some(cap.id),
+            |ui| {
+                for opt in [
+                    DeinterlaceMode::Off,
+                    DeinterlaceMode::Bwdif,
+                    DeinterlaceMode::Yadif,
+                ] {
+                    ui.selectable_value(deinterlace, opt, deint_label(opt));
+                }
+            },
+        );
+
+        let lbl = tr(lang, "video.denoise");
+        let cap = ui.label(lbl);
+        accessible_combo(
+            ui,
+            (id_prefix, "denoise"),
+            lbl,
+            denoise_label(*denoise),
+            Some(132.0),
+            Some(cap.id),
+            |ui| {
+                for opt in [
+                    DenoiseMode::Off,
+                    DenoiseMode::Hqdn3dLight,
+                    DenoiseMode::Hqdn3dMedium,
+                    DenoiseMode::NlmeansLight,
+                ] {
+                    ui.selectable_value(denoise, opt, denoise_label(opt));
+                }
+            },
+        );
+    });
+}
+
 pub(super) fn open_folder_in_os(dir: &std::path::Path) {
     let _ = mc_core::os::open_folder(dir);
 }

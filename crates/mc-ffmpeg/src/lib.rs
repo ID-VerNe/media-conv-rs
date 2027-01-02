@@ -31,7 +31,8 @@ pub use filters::{
     build_audio_filters, build_audio_filters_before_loudnorm, build_audio_filters_ext,
     build_drawtext_filter, build_loudnorm_pass1_filter, build_video_filters,
     build_video_filters_with_info, derive_audio_fx_options, format_force_style,
-    parse_loudnorm_json, AudioFxOptions, DrawTextSpec, LoudnormMeasured,
+    parse_available_filters, parse_loudnorm_json, probe_filter_available, AudioFxOptions,
+    DrawTextSpec, LoudnormMeasured,
 };
 pub use hw_caps::{
     load_or_probe_hw_caps, probe_and_cache_hw_caps, probe_ffmpeg_version, probe_hardware_caps,

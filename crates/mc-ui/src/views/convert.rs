@@ -3,7 +3,7 @@ use super::{
     accent_button, accessible_combo, accessible_modal, any_modal_open, apply_pending_focus,
     card_frame, claim_main_focus, diagnostic, named, open_folder_in_os, policy_label,
     preview_output_paths, reveal_file_in_os, skipped, task_status_badge, tracks::TrackPicker,
-    FocusUiExt,
+    video_probe_badges, video_processing_controls, FocusUiExt,
 };
 use crate::{
     i18n::tr,
@@ -664,10 +664,35 @@ pub(super) fn render(
                         if t.state == Skipped {
                             ui.label(skipped(l));
                         }
+                        if let StreamProbe::Ready(info) = &t.stream_probe {
+                            if let Some(v) = info.video_streams.iter().find(|v| {
+                                t.edit.streams.video_index.is_none_or(|idx| idx == v.index)
+                            }) {
+                                if v.hdr_label().is_some()
+                                    || v.bit_depth().is_some()
+                                    || v.is_interlaced()
+                                {
+                                    ui.horizontal_wrapped(|ui| {
+                                        video_probe_badges(ui, l, v, p);
+                                    });
+                                }
+                            }
+                        }
                         if t.can_edit() {
                             if let (Some(input), Ok(pr)) =
                                 (t.inputs.first(), catalog.get(&t.preset_id))
                             {
+                                if pr.output.video_codec != mc_core::VideoCodec::None {
+                                    video_processing_controls(
+                                        ui,
+                                        l,
+                                        t.id,
+                                        &mut t.color_mode,
+                                        &mut t.edit.deinterlace,
+                                        &mut t.edit.denoise,
+                                        &mut t.frame_rate_mode,
+                                    );
+                                }
                                 if let Some(s) =
                                     t.edit.scale.as_ref().or(pr.scale.as_ref()).filter(|_| {
                                         pr.output.video_codec != mc_core::VideoCodec::None

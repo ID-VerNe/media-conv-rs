@@ -142,6 +142,8 @@ impl AppState {
             standalone: Some(task.clone()),
             saved_tracks: None,
             crop_to_fill: task.crop_to_fill,
+            color_mode: task.output.color_mode,
+            frame_rate_mode: task.output.frame_rate_mode,
             verifying: false,
         };
         self.queue.standalone_last.insert(view, item.clone());

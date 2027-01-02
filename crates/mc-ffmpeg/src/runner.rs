@@ -5,7 +5,9 @@ use crate::args::{
     build_ffmpeg_args_with_options, build_loudnorm_pass1_args, merge_uses_concat_filter,
 };
 use crate::error::{FfmpegError, StderrTail, STDERR_TAIL_LINES};
-use crate::filters::{derive_audio_fx_options, parse_loudnorm_json, AudioFxOptions};
+use crate::filters::{
+    derive_audio_fx_options, parse_loudnorm_json, probe_filter_available, AudioFxOptions,
+};
 use crate::hw_caps::HardwareCaps;
 use crate::progress::ProgressParser;
 use crate::subtitles::shift_subtitle_file;
@@ -489,6 +491,19 @@ where
         media_info,
         audio_fx.as_ref(),
     );
+    let uses_zscale = args
+        .windows(2)
+        .any(|w| (w[0] == "-vf" || w[0] == "-filter_complex") && w[1].contains("zscale"));
+    if uses_zscale
+        && probe_filter_available(ffmpeg, "zscale", Duration::from_secs(3)).await == Some(false)
+    {
+        return Err(FfmpegError::InvalidStreams(
+            "HDR-to-SDR tone mapping requires the FFmpeg 'zscale' filter (libzimg), \
+             which is not available in this FFmpeg build. Switch Color Mode to \
+             Auto/Preserve or HDR10 Passthrough, or install an FFmpeg build with libzimg."
+                .into(),
+        ));
+    }
 
     let res = run_ffmpeg_args_cancellable(
         ffmpeg,
@@ -530,7 +545,7 @@ async fn terminate_child(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc_core::{AudioCodec, HwAccelKind, OutputSpec, VideoCodec};
+    use mc_core::{AudioCodec, ColorMode, FrameRateMode, HwAccelKind, OutputSpec, VideoCodec};
 
     fn sample_merge_task(inputs: Vec<PathBuf>) -> ConversionTask {
         let mut task = ConversionTask::new(
@@ -550,6 +565,8 @@ mod tests {
                 faststart: true,
                 hw_accel: HwAccelKind::Software,
                 encoder_preset: None,
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
             },
         );
         task.inputs = inputs;

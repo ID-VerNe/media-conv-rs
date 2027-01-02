@@ -377,6 +377,18 @@ impl MergeCheck {
                     fps: None,
                     pix_fmt: s["pix_fmt"].as_str().map(str::to_string),
                     bitrate_kbps: None,
+                    color_space: s["color_space"].as_str().map(str::to_string),
+                    color_primaries: s["color_primaries"].as_str().map(str::to_string),
+                    color_transfer: s["color_transfer"].as_str().map(str::to_string),
+                    bits_per_raw_sample: s["bits_per_raw_sample"]
+                        .as_str()
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .or_else(|| {
+                            s["bits_per_raw_sample"]
+                                .as_u64()
+                                .and_then(|v| u8::try_from(v).ok())
+                        }),
+                    field_order: s["field_order"].as_str().map(str::to_string),
                 });
             }
         }
@@ -464,7 +476,7 @@ impl MergeCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc_core::{HwAccelKind, OutputSpec};
+    use mc_core::{ColorMode, FrameRateMode, HwAccelKind, OutputSpec};
     use std::path::PathBuf;
 
     #[tokio::test]
@@ -486,6 +498,8 @@ mod tests {
                 faststart: true,
                 hw_accel: HwAccelKind::Software,
                 encoder_preset: None,
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
             },
         );
         task.inputs
@@ -581,6 +595,8 @@ EOF
                 faststart: true,
                 hw_accel: HwAccelKind::Software,
                 encoder_preset: None,
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
             },
         );
         task.inputs = (1..=4)
@@ -670,6 +686,8 @@ echo '{"format":{"format_name":"mp4","duration":"4.0"},"streams":[{"index":0,"co
                 faststart: true,
                 hw_accel: HwAccelKind::Software,
                 encoder_preset: None,
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
             },
         );
         task.inputs = vec![dir.path().join("c1.mp4"), dir.path().join("c2.mp4")];

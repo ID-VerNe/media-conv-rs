@@ -190,7 +190,7 @@ pub async fn cmd_convert(args: &[String]) -> Result<()> {
         return Ok(());
     };
     task.output_path = out.path().into();
-    run_ffmpeg_with_info(
+    if let Err(err) = run_ffmpeg_with_info(
         "ffmpeg",
         &task,
         &caps,
@@ -198,7 +198,25 @@ pub async fn cmd_convert(args: &[String]) -> Result<()> {
         media_info.as_ref(),
         print_progress,
     )
-    .await?;
+    .await
+    {
+        if task.output.hw_accel != mc_core::HwAccelKind::Software
+            && err.encoding_state() == mc_core::EncodingState::EncoderInitFailed
+        {
+            eprintln!("hardware encoder failed ({err}); retrying with software encoder...");
+            run_ffmpeg_with_info(
+                "ffmpeg",
+                &task,
+                &caps,
+                true,
+                media_info.as_ref(),
+                print_progress,
+            )
+            .await?;
+        } else {
+            return Err(err.into());
+        }
+    }
     if let Some(path) = out.commit()? {
         eprintln!("\ndone -> {}", path.display());
     } else {
