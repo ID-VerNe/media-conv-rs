@@ -293,6 +293,8 @@ mod tests {
                 faststart: true,
                 hw_accel: HwAccelKind::Auto,
                 encoder_preset: None,
+                color_mode: mc_core::ColorMode::AutoPreserve,
+                frame_rate_mode: mc_core::FrameRateMode::Auto,
             },
         )
     }

@@ -263,6 +263,11 @@ mod tests {
                 fps: Some(30.0),
                 pix_fmt: Some("yuv420p".into()),
                 bitrate_kbps: Some(1200),
+                color_space: None,
+                color_primaries: None,
+                color_transfer: None,
+                bits_per_raw_sample: None,
+                field_order: None,
             }],
             audio_streams: vec![AudioStreamInfo {
                 index: 1,
@@ -330,6 +335,11 @@ mod tests {
                 fps: Some(30.0),
                 bitrate_kbps: None,
                 pix_fmt: Some("yuv420p".into()),
+                color_space: None,
+                color_primaries: None,
+                color_transfer: None,
+                bits_per_raw_sample: None,
+                field_order: None,
             }],
             audio_streams: vec![
                 AudioStreamInfo {

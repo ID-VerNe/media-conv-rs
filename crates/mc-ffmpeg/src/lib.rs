@@ -28,7 +28,8 @@ pub use audio_ops::{
 pub use error::{classify_ffmpeg_error, FfmpegError};
 pub use filters::{
     build_audio_filters, build_audio_filters_ext, build_drawtext_filter, build_video_filters,
-    AudioFxOptions, DrawTextSpec,
+    build_video_filters_with_info, parse_available_filters, probe_filter_available, AudioFxOptions,
+    DrawTextSpec,
 };
 pub use hw_caps::{
     load_or_probe_hw_caps, probe_and_cache_hw_caps, probe_ffmpeg_version, probe_hardware_caps,

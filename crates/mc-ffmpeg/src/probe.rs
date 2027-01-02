@@ -67,6 +67,11 @@ pub fn parse_ffprobe_json(path: &Path, bytes: &[u8]) -> Result<MediaInfo, Ffmpeg
         r_frame_rate: Option<String>,
         pix_fmt: Option<String>,
         bit_rate: Option<String>,
+        color_space: Option<String>,
+        color_primaries: Option<String>,
+        color_transfer: Option<String>,
+        bits_per_raw_sample: Option<serde_json::Value>,
+        field_order: Option<String>,
         sample_rate: Option<String>,
         channels: Option<u8>,
         channel_layout: Option<String>,
@@ -91,6 +96,11 @@ pub fn parse_ffprobe_json(path: &Path, bytes: &[u8]) -> Result<MediaInfo, Ffmpeg
                 fps: s.r_frame_rate.as_deref().and_then(parse_rational_fps),
                 pix_fmt: s.pix_fmt,
                 bitrate_kbps: br_kbps,
+                color_space: non_empty(s.color_space),
+                color_primaries: non_empty(s.color_primaries),
+                color_transfer: non_empty(s.color_transfer),
+                bits_per_raw_sample: parse_bits_per_raw_sample(s.bits_per_raw_sample.as_ref()),
+                field_order: non_empty(s.field_order),
             }),
             Some("audio") => audio_streams.push(AudioStreamInfo {
                 index: s.index,
@@ -135,6 +145,19 @@ pub fn parse_ffprobe_json(path: &Path, bytes: &[u8]) -> Result<MediaInfo, Ffmpeg
 fn parse_kbps(raw: Option<&str>) -> Option<u32> {
     raw.and_then(|b| b.parse::<u64>().ok())
         .map(|b| (b / 1000) as u32)
+}
+
+fn non_empty(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn parse_bits_per_raw_sample(val: Option<&serde_json::Value>) -> Option<u8> {
+    let parsed = match val? {
+        serde_json::Value::String(s) => s.trim().parse::<u8>().ok(),
+        serde_json::Value::Number(n) => n.as_u64().and_then(|v| u8::try_from(v).ok()),
+        _ => None,
+    };
+    parsed.filter(|&b| b > 0)
 }
 
 fn parse_rational_fps(raw: &str) -> Option<f64> {
@@ -206,5 +229,66 @@ mod tests {
         assert_eq!(info.audio_streams[0].sample_rate_hz, Some(48_000));
         assert_eq!(info.audio_streams[0].bitrate_kbps, Some(192));
         assert_eq!(info.audio_streams[1].channel_layout, None);
+    }
+
+    #[test]
+    fn parses_hdr_colorimetry_bit_depth_and_field_order() {
+        let json = br#"{
+            "format": {
+                "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+                "duration": "30.0"
+            },
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 3840,
+                    "height": 2160,
+                    "r_frame_rate": "24000/1001",
+                    "pix_fmt": "yuv420p10le",
+                    "color_space": "bt2020nc",
+                    "color_primaries": "bt2020",
+                    "color_transfer": "smpte2084",
+                    "bits_per_raw_sample": "10",
+                    "field_order": "progressive"
+                },
+                {
+                    "index": 1,
+                    "codec_type": "video",
+                    "codec_name": "mpeg2video",
+                    "width": 1920,
+                    "height": 1080,
+                    "r_frame_rate": "30000/1001",
+                    "pix_fmt": "yuv420p",
+                    "color_space": "bt709",
+                    "color_primaries": "bt709",
+                    "color_transfer": "bt709",
+                    "bits_per_raw_sample": 8,
+                    "field_order": "tt"
+                }
+            ]
+        }"#;
+        let info = parse_ffprobe_json(Path::new("hdr.mp4"), json).unwrap();
+        let hdr = &info.video_streams[0];
+        assert_eq!(hdr.color_space.as_deref(), Some("bt2020nc"));
+        assert_eq!(hdr.color_primaries.as_deref(), Some("bt2020"));
+        assert_eq!(hdr.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(hdr.bits_per_raw_sample, Some(10));
+        assert_eq!(hdr.field_order.as_deref(), Some("progressive"));
+        assert!(hdr.is_hdr());
+        assert_eq!(hdr.hdr_label(), Some("HDR10"));
+        assert!(hdr.is_10bit_or_higher());
+        assert!(!hdr.is_interlaced());
+
+        let interlaced = &info.video_streams[1];
+        assert_eq!(interlaced.color_space.as_deref(), Some("bt709"));
+        assert_eq!(interlaced.color_primaries.as_deref(), Some("bt709"));
+        assert_eq!(interlaced.color_transfer.as_deref(), Some("bt709"));
+        assert_eq!(interlaced.bits_per_raw_sample, Some(8));
+        assert_eq!(interlaced.field_order.as_deref(), Some("tt"));
+        assert!(!interlaced.is_hdr());
+        assert!(!interlaced.is_10bit_or_higher());
+        assert!(interlaced.is_interlaced());
     }
 }

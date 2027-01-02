@@ -19,6 +19,34 @@ pub enum HwAccelKind {
     Software,
 }
 
+/// HDR / SDR color handling mode for video transcoding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorMode {
+    /// Preserve 10-bit HDR when the target codec/preset supports it; otherwise tone-map HDR to SDR.
+    #[default]
+    AutoPreserve,
+    /// Force 10-bit HDR10 / HLG passthrough with BT.2020 colorimetry tags.
+    Hdr10Passthrough,
+    /// Force HDR-to-SDR Hable tone mapping to 8-bit BT.709 `yuv420p`.
+    ToneMapSdr,
+}
+
+/// Frame-rate timing policy mapped to FFmpeg `-fps_mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameRateMode {
+    /// Leave FFmpeg's default frame-rate handling unchanged.
+    #[default]
+    Auto,
+    /// Constant Frame Rate (`-fps_mode cfr`).
+    Cfr,
+    /// Variable Frame Rate (`-fps_mode vfr`).
+    Vfr,
+    /// Peak / Passthrough Frame Rate (`-fps_mode passthrough`).
+    Pfr,
+}
+
 /// Detected video codec family for fallback selection and lossless-copy checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +100,12 @@ pub struct OutputSpec {
     pub hw_accel: HwAccelKind,
     /// Preset speed hint (e.g. `fast`, `medium`, `slow`).
     pub encoder_preset: Option<String>,
+    /// HDR / SDR color pipeline mode.
+    #[serde(default)]
+    pub color_mode: ColorMode,
+    /// Output frame-rate timing mode (Auto / CFR / VFR / PFR).
+    #[serde(default)]
+    pub frame_rate_mode: FrameRateMode,
 }
 
 impl OutputSpec {
@@ -115,6 +149,80 @@ pub struct VideoStreamInfo {
     pub fps: Option<f64>,
     pub pix_fmt: Option<String>,
     pub bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub color_space: Option<String>,
+    #[serde(default)]
+    pub color_primaries: Option<String>,
+    #[serde(default)]
+    pub color_transfer: Option<String>,
+    #[serde(default)]
+    pub bits_per_raw_sample: Option<u8>,
+    #[serde(default)]
+    pub field_order: Option<String>,
+}
+
+impl VideoStreamInfo {
+    /// Returns `true` when the probed transfer characteristics indicate HDR10 (PQ) or HLG.
+    pub fn is_hdr(&self) -> bool {
+        matches!(
+            self.color_transfer
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("smpte2084" | "arib-std-b67")
+        )
+    }
+
+    /// Returns a short display badge label (`"HDR10"` or `"HLG"`) if the stream is HDR.
+    pub fn hdr_label(&self) -> Option<&'static str> {
+        match self
+            .color_transfer
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("smpte2084") => Some("HDR10"),
+            Some("arib-std-b67") => Some("HLG"),
+            _ => None,
+        }
+    }
+
+    /// Returns the bit depth from `bits_per_raw_sample` or inferred from `pix_fmt`.
+    pub fn bit_depth(&self) -> Option<u8> {
+        if let Some(bits) = self.bits_per_raw_sample.filter(|&b| b > 0) {
+            return Some(bits);
+        }
+        let fmt = self.pix_fmt.as_deref()?.to_ascii_lowercase();
+        if fmt.contains("p16") || fmt.contains("16le") || fmt.contains("16be") {
+            Some(16)
+        } else if fmt.contains("p12") || fmt.contains("12le") || fmt.contains("12be") {
+            Some(12)
+        } else if fmt.contains("p010")
+            || fmt.contains("p10")
+            || fmt.contains("10le")
+            || fmt.contains("10be")
+        {
+            Some(10)
+        } else {
+            Some(8)
+        }
+    }
+
+    /// Returns `true` when the stream is 10-bit or higher.
+    pub fn is_10bit_or_higher(&self) -> bool {
+        self.bit_depth().is_some_and(|b| b >= 10)
+    }
+
+    /// Returns `true` when `field_order` indicates interlaced video (`tt`, `bb`, `tb`, `bt`).
+    pub fn is_interlaced(&self) -> bool {
+        matches!(
+            self.field_order
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("tt" | "bb" | "tb" | "bt")
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,5 +346,40 @@ mod tests {
             audio_bitrate_kbps: 128,
         };
         assert_eq!(est.video_bitrate_kbps, 1_200);
+    }
+
+    #[test]
+    fn video_stream_hdr_bit_depth_and_interlaced_helpers() {
+        let hdr = VideoStreamInfo {
+            index: 0,
+            codec_name: "hevc".into(),
+            width: 3840,
+            height: 2160,
+            fps: Some(24.0),
+            pix_fmt: Some("yuv420p10le".into()),
+            bitrate_kbps: Some(20_000),
+            color_space: Some("bt2020nc".into()),
+            color_primaries: Some("bt2020".into()),
+            color_transfer: Some("smpte2084".into()),
+            bits_per_raw_sample: Some(10),
+            field_order: Some("progressive".into()),
+        };
+        assert!(hdr.is_hdr());
+        assert_eq!(hdr.hdr_label(), Some("HDR10"));
+        assert!(hdr.is_10bit_or_higher());
+        assert!(!hdr.is_interlaced());
+
+        let hlg_interlaced = VideoStreamInfo {
+            color_transfer: Some("arib-std-b67".into()),
+            field_order: Some("tt".into()),
+            pix_fmt: Some("nv12".into()),
+            bits_per_raw_sample: None,
+            ..hdr
+        };
+        assert!(hlg_interlaced.is_hdr());
+        assert_eq!(hlg_interlaced.hdr_label(), Some("HLG"));
+        assert!(!hlg_interlaced.is_10bit_or_higher());
+        assert_eq!(hlg_interlaced.bit_depth(), Some(8));
+        assert!(hlg_interlaced.is_interlaced());
     }
 }

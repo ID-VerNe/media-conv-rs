@@ -50,6 +50,27 @@ pub enum RotateMode {
     VFlip,
 }
 
+/// Video deinterlacing filter mode (applied before crop/scale).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeinterlaceMode {
+    #[default]
+    Off,
+    Bwdif,
+    Yadif,
+}
+
+/// Video denoising filter mode (applied after scale).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenoiseMode {
+    #[default]
+    Off,
+    Hqdn3dLight,
+    Hqdn3dMedium,
+    NlmeansLight,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrimSpec {
     pub start_secs: f64,
@@ -160,6 +181,10 @@ pub struct EditSpec {
     pub scale: Option<ScaleSpec>,
     #[serde(default)]
     pub rotate: RotateMode,
+    #[serde(default)]
+    pub deinterlace: DeinterlaceMode,
+    #[serde(default)]
+    pub denoise: DenoiseMode,
     /// Playback speed factor (0.25..=4.0).
     pub speed: Option<f64>,
     /// Linear volume multiplier (0.0..=5.0).
@@ -177,8 +202,10 @@ impl EditSpec {
         self.crop.is_some()
             || self.scale.is_some()
             || self.rotate != RotateMode::None
+            || self.deinterlace != DeinterlaceMode::Off
+            || self.denoise != DenoiseMode::Off
             || is_speed_changed(self.speed)
-            || self.subtitle.as_ref().map(|s| s.burn_in).unwrap_or(false)
+            || self.subtitle.as_ref().is_some_and(|s| s.burn_in)
             || self.watermark.is_some()
     }
 
@@ -298,6 +325,30 @@ mod tests {
         assert!(!edit.requires_video_reencode());
         edit.subtitle.as_mut().unwrap().burn_in = true;
         assert!(edit.requires_video_reencode());
+    }
+
+    #[test]
+    fn deinterlace_and_denoise_require_video_reencode() {
+        let mut edit = EditSpec::default();
+        assert!(!edit.requires_video_reencode());
+
+        edit.deinterlace = DeinterlaceMode::Bwdif;
+        assert!(edit.requires_video_reencode());
+
+        edit.deinterlace = DeinterlaceMode::Yadif;
+        assert!(edit.requires_video_reencode());
+
+        edit.deinterlace = DeinterlaceMode::Off;
+        assert!(!edit.requires_video_reencode());
+
+        for mode in [
+            DenoiseMode::Hqdn3dLight,
+            DenoiseMode::Hqdn3dMedium,
+            DenoiseMode::NlmeansLight,
+        ] {
+            edit.denoise = mode;
+            assert!(edit.requires_video_reencode());
+        }
     }
 
     #[test]

@@ -4,9 +4,10 @@ use crate::i18n::Lang;
 use crate::theme::ThemeMode;
 use crate::worker::{Export, Published};
 use mc_core::{
-    AudioCodec, CollisionPolicy, ConversionTask, CropSpec, EditSpec, HwAccelKind, MediaInfo,
-    OutputSpec, PostQueueAction, RotateMode, ScaleSpec, StreamSelection, SubtitleSpec, TaskSource,
-    TaskState, TrimSpec, VideoCodec, WatermarkSpec,
+    AudioCodec, CollisionPolicy, ColorMode, ConversionTask, CropSpec, DeinterlaceMode, DenoiseMode,
+    EditSpec, FrameRateMode, HwAccelKind, MediaInfo, OutputSpec, PostQueueAction, RotateMode,
+    ScaleSpec, StreamSelection, SubtitleSpec, TaskSource, TaskState, TrimSpec, VideoCodec,
+    WatermarkSpec,
 };
 use mc_ffmpeg::HardwareCaps;
 use mc_media_tools::{
@@ -148,6 +149,8 @@ pub struct UiTaskItem {
     pub standalone: Option<ConversionTask>,
     pub saved_tracks: Option<SavedTracks>,
     pub crop_to_fill: bool,
+    pub color_mode: ColorMode,
+    pub frame_rate_mode: FrameRateMode,
     pub verifying: bool,
 }
 
@@ -166,6 +169,8 @@ impl UiTaskItem {
         }
         self.preset_id = preset.id.clone();
         self.output_path.set_extension(&preset.output.container);
+        self.color_mode = preset.output.color_mode;
+        self.frame_rate_mode = preset.output.frame_rate_mode;
         switch_tracks(
             &mut self.saved_tracks,
             &mut self.edit.streams,
@@ -390,6 +395,8 @@ impl CompressState {
                 channels: Some(2),
                 fps: None,
                 pixel_format: Some("yuv420p".into()),
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
                 faststart: true,
                 hw_accel: if crf.is_some() {
                     HwAccelKind::Software
@@ -413,6 +420,8 @@ impl CompressState {
                 channels: Some(2),
                 fps: None,
                 pixel_format: Some("yuv420p".into()),
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
                 faststart: false,
                 hw_accel: if crf.is_some() {
                     HwAccelKind::Software
@@ -436,6 +445,8 @@ impl CompressState {
                 channels: Some(2),
                 fps: None,
                 pixel_format: Some("yuv420p".into()),
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
                 faststart: false,
                 hw_accel: HwAccelKind::Software,
                 encoder_preset: None,
@@ -666,6 +677,8 @@ impl MergeState {
                 channels: None,
                 fps: None,
                 pixel_format: None,
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
                 faststart,
                 hw_accel: HwAccelKind::Software,
                 encoder_preset: None,
@@ -682,6 +695,8 @@ impl MergeState {
                     channels: Some(2),
                     fps: None,
                     pixel_format: Some("yuv420p".into()),
+                    color_mode: ColorMode::AutoPreserve,
+                    frame_rate_mode: FrameRateMode::Auto,
                     faststart: false,
                     hw_accel: HwAccelKind::Auto,
                     encoder_preset: None,
@@ -697,6 +712,8 @@ impl MergeState {
                     channels: Some(2),
                     fps: None,
                     pixel_format: None,
+                    color_mode: ColorMode::AutoPreserve,
+                    frame_rate_mode: FrameRateMode::Auto,
                     faststart: false,
                     hw_accel: HwAccelKind::Software,
                     encoder_preset: None,
@@ -712,6 +729,8 @@ impl MergeState {
                     channels: Some(2),
                     fps: None,
                     pixel_format: None,
+                    color_mode: ColorMode::AutoPreserve,
+                    frame_rate_mode: FrameRateMode::Auto,
                     faststart: false,
                     hw_accel: HwAccelKind::Software,
                     encoder_preset: None,
@@ -727,6 +746,8 @@ impl MergeState {
                     channels: Some(2),
                     fps: None,
                     pixel_format: None,
+                    color_mode: ColorMode::AutoPreserve,
+                    frame_rate_mode: FrameRateMode::Auto,
                     faststart: false,
                     hw_accel: HwAccelKind::Software,
                     encoder_preset: None,
@@ -742,6 +763,8 @@ impl MergeState {
                     channels: Some(2),
                     fps: None,
                     pixel_format: None,
+                    color_mode: ColorMode::AutoPreserve,
+                    frame_rate_mode: FrameRateMode::Auto,
                     faststart: true,
                     hw_accel: HwAccelKind::Software,
                     encoder_preset: None,
@@ -757,6 +780,8 @@ impl MergeState {
                     channels: Some(2),
                     fps: None,
                     pixel_format: None,
+                    color_mode: ColorMode::AutoPreserve,
+                    frame_rate_mode: FrameRateMode::Auto,
                     faststart: false,
                     hw_accel: HwAccelKind::Software,
                     encoder_preset: None,
@@ -772,6 +797,8 @@ impl MergeState {
                     channels: Some(2),
                     fps: None,
                     pixel_format: Some("yuv420p".into()),
+                    color_mode: ColorMode::AutoPreserve,
+                    frame_rate_mode: FrameRateMode::Auto,
                     faststart,
                     hw_accel: HwAccelKind::Auto,
                     encoder_preset: Some("medium".into()),
@@ -799,6 +826,10 @@ pub struct QuickEditState {
     pub scale_w: String,
     pub scale_h: String,
     pub rotate: RotateMode,
+    pub deinterlace: DeinterlaceMode,
+    pub denoise: DenoiseMode,
+    pub color_mode: ColorMode,
+    pub frame_rate_mode: FrameRateMode,
     pub speed: f64,
     pub volume: f64,
     pub subtitle_path: String,
@@ -829,6 +860,10 @@ impl Default for QuickEditState {
             scale_w: String::new(),
             scale_h: String::new(),
             rotate: RotateMode::None,
+            deinterlace: DeinterlaceMode::Off,
+            denoise: DenoiseMode::Off,
+            color_mode: ColorMode::AutoPreserve,
+            frame_rate_mode: FrameRateMode::Auto,
             speed: 1.0,
             volume: 1.0,
             subtitle_path: String::new(),
@@ -854,6 +889,10 @@ impl QuickEditState {
             || !self.scale_h.trim().is_empty()
             || self.crop_to_fill
             || self.rotate != RotateMode::None
+            || self.deinterlace != DeinterlaceMode::Off
+            || self.denoise != DenoiseMode::Off
+            || self.color_mode != ColorMode::AutoPreserve
+            || self.frame_rate_mode != FrameRateMode::Auto
             || (self.speed - 1.0).abs() > 1e-3
             || (self.volume - 1.0).abs() > 1e-3
             || !self.subtitle_path.trim().is_empty()
@@ -888,6 +927,8 @@ impl QuickEditState {
                 channels: Some(2),
                 fps: None,
                 pixel_format: Some("yuv420p".into()),
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
                 faststart: true,
                 hw_accel,
                 encoder_preset: Some("medium".into()),
@@ -1145,6 +1186,16 @@ impl QuickEditState {
                 crop,
                 scale,
                 rotate: if video { self.rotate } else { RotateMode::None },
+                deinterlace: if video {
+                    self.deinterlace
+                } else {
+                    DeinterlaceMode::Off
+                },
+                denoise: if video {
+                    self.denoise
+                } else {
+                    DenoiseMode::Off
+                },
                 speed: if (self.speed - 1.0).abs() > 1e-3 {
                     Some(self.speed)
                 } else {
@@ -1836,11 +1887,16 @@ impl AppState {
             self.queue.failed_only = false;
         }
         let out_dir = PathBuf::from(self.settings.output_dir.trim());
-        let ext = self
-            .catalog
-            .get(&self.selected_preset_id)
+        let selected_preset = self.catalog.get(&self.selected_preset_id).ok();
+        let ext = selected_preset
             .map(|p| p.output.container.clone())
-            .unwrap_or_else(|_| "mp4".into());
+            .unwrap_or_else(|| "mp4".into());
+        let color_mode = selected_preset
+            .map(|p| p.output.color_mode)
+            .unwrap_or_default();
+        let frame_rate_mode = selected_preset
+            .map(|p| p.output.frame_rate_mode)
+            .unwrap_or_default();
 
         for path in paths {
             let stem = path
@@ -1864,6 +1920,8 @@ impl AppState {
                 standalone: None,
                 saved_tracks: None,
                 crop_to_fill: false,
+                color_mode,
+                frame_rate_mode,
                 verifying: false,
             });
         }
@@ -1976,12 +2034,16 @@ impl AppState {
         task.edit = item.edit.clone();
         preset.apply_to(&mut task);
         task.output.hw_accel = self.settings.hw_accel;
+        task.output.color_mode = item.color_mode;
+        task.output.frame_rate_mode = item.frame_rate_mode;
         task.crop_to_fill = item.crop_to_fill;
         if task.output.video_codec == VideoCodec::None {
             task.edit.subtitle = None;
             task.edit.watermark = None;
             task.edit.scale = None;
             task.edit.crop = None;
+            task.edit.deinterlace = DeinterlaceMode::Off;
+            task.edit.denoise = DenoiseMode::Off;
         }
         task.source = item.source;
         Some(task)
@@ -2116,6 +2178,10 @@ impl AppState {
                 self.quick_edit.burn_sub = s.burn_in;
             }
             self.quick_edit.rotate = t.edit.rotate;
+            self.quick_edit.deinterlace = t.edit.deinterlace;
+            self.quick_edit.denoise = t.edit.denoise;
+            self.quick_edit.color_mode = t.color_mode;
+            self.quick_edit.frame_rate_mode = t.frame_rate_mode;
             self.quick_edit.speed = t.edit.speed.unwrap_or(1.0);
             self.quick_edit.volume = t.edit.volume.unwrap_or(1.0);
             self.quick_edit.strip_audio = t.edit.strip_audio;
@@ -2584,6 +2650,11 @@ mod tests {
                 fps: Some(30.0),
                 bitrate_kbps: None,
                 pix_fmt: Some("yuv420p".into()),
+                color_space: None,
+                color_primaries: None,
+                color_transfer: None,
+                bits_per_raw_sample: None,
+                field_order: None,
             }],
             audio_streams: vec![],
             subtitle_streams: vec![],

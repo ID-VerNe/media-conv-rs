@@ -13,13 +13,14 @@ pub use config::{
     PostQueueAction, ThemeMode, ToolPaths,
 };
 pub use edit::{
-    AudioEffectSpec, AudioMixSpec, CompressionSpec, CropSpec, EditSpec, RotateMode, ScaleSpec,
-    SilenceRemoveSpec, SubtitleSpec, SubtitleStyleSpec, TextWatermarkSpec, TrimSpec, WatermarkSpec,
+    AudioEffectSpec, AudioMixSpec, CompressionSpec, CropSpec, DeinterlaceMode, DenoiseMode,
+    EditSpec, RotateMode, ScaleSpec, SilenceRemoveSpec, SubtitleSpec, SubtitleStyleSpec,
+    TextWatermarkSpec, TrimSpec, WatermarkSpec,
 };
 pub use media::{
-    AudioCodec, AudioStreamInfo, HwAccelKind, ImageConvertSpec, ImageFormat, MediaInfo,
-    OutputEstimate, OutputSpec, ProgressUpdate, StreamSelection, SubtitleStreamInfo, VideoCodec,
-    VideoStreamInfo,
+    AudioCodec, AudioStreamInfo, ColorMode, FrameRateMode, HwAccelKind, ImageConvertSpec,
+    ImageFormat, MediaInfo, OutputEstimate, OutputSpec, ProgressUpdate, StreamSelection,
+    SubtitleStreamInfo, VideoCodec, VideoStreamInfo,
 };
 pub use task::{ConversionTask, CoreError, EncodingState, OperationType, TaskSource, TaskState};
 pub use uuid::Uuid;

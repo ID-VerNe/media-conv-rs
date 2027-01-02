@@ -1,7 +1,7 @@
 //! Timeout-isolated hardware encoder probing, versioned capability cache,
 //! and `-hwaccel` decode selector.
 
-use mc_core::{ConversionTask, HwAccelKind, VideoCodec};
+use mc_core::{ColorMode, ConversionTask, DeinterlaceMode, DenoiseMode, HwAccelKind, VideoCodec};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
@@ -313,21 +313,20 @@ async fn probe_single_encoder(ffmpeg: &str, encoder: &str, timeout: Duration) ->
 }
 
 /// Returns `true` when the task's filtergraph requires CPU-accessible frames
-/// (`subtitles`, `overlay`, `drawtext`), meaning `-hwaccel` decode should be disabled
-/// to avoid pixel-format mismatches.
+/// (`subtitles`, `overlay`, `drawtext`, deinterlace, denoise, or HDR-to-SDR tone mapping),
+/// meaning `-hwaccel` decode should be disabled to avoid pixel-format mismatches.
 pub fn task_requires_cpu_filters(task: &ConversionTask) -> bool {
-    let has_burn_in = task
-        .edit
-        .subtitle
-        .as_ref()
-        .map(|s| s.burn_in)
-        .unwrap_or(false);
+    let has_burn_in = task.edit.subtitle.as_ref().is_some_and(|s| s.burn_in);
     let has_watermark = task.edit.watermark.is_some();
-    has_burn_in || has_watermark
+    let has_deinterlace = task.edit.deinterlace != DeinterlaceMode::Off;
+    let has_denoise = task.edit.denoise != DenoiseMode::Off;
+    let has_tonemap = task.output.color_mode == ColorMode::ToneMapSdr;
+    has_burn_in || has_watermark || has_deinterlace || has_denoise || has_tonemap
 }
 
 /// Choose an FFmpeg `-hwaccel` decoder flag based on preference, selected encoder,
-/// and whether CPU-only filters (`subtitles`, `overlay`, `drawtext`) are active.
+/// and whether CPU-only filters (`subtitles`, `overlay`, `drawtext`, deinterlace,
+/// denoise, or tone mapping) are active.
 pub fn select_hwaccel_decode(
     encoder: &str,
     pref: HwAccelKind,
@@ -346,6 +345,12 @@ pub fn select_hwaccel_decode(
             || lower.contains("ass=")
             || lower.contains("overlay")
             || lower.contains("drawtext")
+            || lower.contains("bwdif")
+            || lower.contains("yadif")
+            || lower.contains("hqdn3d")
+            || lower.contains("nlmeans")
+            || lower.contains("zscale")
+            || lower.contains("tonemap")
     }) {
         return None;
     }
@@ -372,7 +377,7 @@ pub fn select_hwaccel_decode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc_core::{AudioCodec, OutputSpec, SubtitleSpec, WatermarkSpec};
+    use mc_core::{AudioCodec, FrameRateMode, OutputSpec, SubtitleSpec, WatermarkSpec};
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -394,6 +399,8 @@ mod tests {
                 faststart: true,
                 hw_accel: HwAccelKind::Software,
                 encoder_preset: None,
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
             },
         )
     }
@@ -475,6 +482,36 @@ mod tests {
         });
         assert_eq!(
             select_hwaccel_decode("h264_nvenc", HwAccelKind::Auto, &task, &[]),
+            None
+        );
+
+        task.edit.watermark = None;
+        task.edit.deinterlace = DeinterlaceMode::Bwdif;
+        assert!(task_requires_cpu_filters(&task));
+        assert_eq!(
+            select_hwaccel_decode("hevc_nvenc", HwAccelKind::Auto, &task, &[]),
+            None
+        );
+
+        task.edit.deinterlace = DeinterlaceMode::Off;
+        task.edit.denoise = DenoiseMode::Hqdn3dLight;
+        assert!(task_requires_cpu_filters(&task));
+        assert_eq!(
+            select_hwaccel_decode("hevc_qsv", HwAccelKind::Auto, &task, &[]),
+            None
+        );
+
+        task.edit.denoise = DenoiseMode::Off;
+        task.output.color_mode = ColorMode::ToneMapSdr;
+        assert!(task_requires_cpu_filters(&task));
+        assert_eq!(
+            select_hwaccel_decode("hevc_amf", HwAccelKind::Auto, &task, &[]),
+            None
+        );
+
+        task.output.color_mode = ColorMode::AutoPreserve;
+        assert_eq!(
+            select_hwaccel_decode("hevc_nvenc", HwAccelKind::Auto, &task, &["tonemap=hable"]),
             None
         );
     }

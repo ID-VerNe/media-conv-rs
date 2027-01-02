@@ -50,6 +50,8 @@ mod tests {
                 faststart: true,
                 hw_accel: HwAccelKind::Software,
                 encoder_preset: Some("medium".into()),
+                color_mode: mc_core::ColorMode::AutoPreserve,
+                frame_rate_mode: mc_core::FrameRateMode::Auto,
             },
         )
     }

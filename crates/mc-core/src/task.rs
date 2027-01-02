@@ -215,6 +215,8 @@ mod tests {
                 faststart: true,
                 hw_accel: HwAccelKind::Auto,
                 encoder_preset: Some("medium".into()),
+                color_mode: crate::media::ColorMode::AutoPreserve,
+                frame_rate_mode: crate::media::FrameRateMode::Auto,
             },
         );
         assert!(task.transition(TaskState::Finished).is_err());

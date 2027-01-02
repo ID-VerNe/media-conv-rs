@@ -105,13 +105,19 @@ impl PresetCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc_core::{AudioCodec, HwAccelKind, OutputSpec, ScaleSpec, VideoCodec};
+    use mc_core::{
+        AudioCodec, ColorMode, FrameRateMode, HwAccelKind, OutputSpec, ScaleSpec, VideoCodec,
+    };
 
     #[test]
     fn builtin_catalog_roundtrips_toml_and_json() {
         let catalog = PresetCatalog::builtin();
         for id in [
             "mp4-h264-1080p",
+            "mp4-hevc-4k",
+            "mp4-hevc-4k-10bit",
+            "mkv-av1",
+            "mkv-av1-10bit",
             "lossless-mp4",
             "youtube-1080p",
             "tiktok-vertical",
@@ -124,6 +130,18 @@ mod tests {
         ] {
             assert!(catalog.get(id).is_ok(), "missing builtin preset {id}");
         }
+        let hevc10 = catalog.get("mp4-hevc-4k-10bit").unwrap();
+        assert_eq!(hevc10.output.pixel_format.as_deref(), Some("yuv420p10le"));
+        assert_eq!(hevc10.output.color_mode, ColorMode::Hdr10Passthrough);
+        let av1_10 = catalog.get("mkv-av1-10bit").unwrap();
+        assert_eq!(av1_10.output.pixel_format.as_deref(), Some("yuv420p10le"));
+        assert_eq!(av1_10.output.color_mode, ColorMode::Hdr10Passthrough);
+        let hevc_auto = catalog.get("mp4-hevc-4k").unwrap();
+        assert_eq!(hevc_auto.output.pixel_format, None);
+        assert_eq!(hevc_auto.output.color_mode, ColorMode::AutoPreserve);
+        let av1_auto = catalog.get("mkv-av1").unwrap();
+        assert_eq!(av1_auto.output.pixel_format, None);
+        assert_eq!(av1_auto.output.color_mode, ColorMode::AutoPreserve);
 
         let toml_str = toml::to_string_pretty(&catalog).unwrap();
         let from_toml: PresetCatalog = toml::from_str(&toml_str).unwrap();
@@ -165,6 +183,8 @@ mod tests {
                 faststart: true,
                 hw_accel: HwAccelKind::Auto,
                 encoder_preset: Some("fast".into()),
+                color_mode: ColorMode::AutoPreserve,
+                frame_rate_mode: FrameRateMode::Auto,
             },
             scale: Some(ScaleSpec {
                 width: Some(1280),
@@ -196,5 +216,53 @@ mod tests {
         assert!(catalog.list_by_category(PresetCategory::Web).len() >= 3);
         assert!(catalog.list_by_category(PresetCategory::Audio).len() >= 7);
         assert!(catalog.list_by_category(PresetCategory::Lossless).len() >= 4);
+    }
+
+    #[test]
+    fn legacy_json_deserializes_new_hdr_filter_and_fps_fields_with_defaults() {
+        use mc_core::{DeinterlaceMode, DenoiseMode, EditSpec, VideoStreamInfo};
+
+        let legacy_output = r#"{
+            "container": "mp4",
+            "video_codec": "hevc",
+            "audio_codec": "aac",
+            "crf": 24,
+            "video_bitrate_kbps": null,
+            "audio_bitrate_kbps": 192,
+            "sample_rate_hz": 48000,
+            "channels": 2,
+            "fps": null,
+            "pixel_format": "yuv420p",
+            "encoder_preset": "medium"
+        }"#;
+        let out: OutputSpec = serde_json::from_str(legacy_output).unwrap();
+        assert_eq!(out.color_mode, ColorMode::AutoPreserve);
+        assert_eq!(out.frame_rate_mode, FrameRateMode::Auto);
+        assert!(out.faststart);
+
+        let legacy_video = r#"{
+            "index": 0,
+            "codec_name": "hevc",
+            "width": 3840,
+            "height": 2160,
+            "fps": 23.976,
+            "pix_fmt": "yuv420p10le",
+            "bitrate_kbps": 15000
+        }"#;
+        let v: VideoStreamInfo = serde_json::from_str(legacy_video).unwrap();
+        assert_eq!(v.color_space, None);
+        assert_eq!(v.color_primaries, None);
+        assert_eq!(v.color_transfer, None);
+        assert_eq!(v.bits_per_raw_sample, None);
+        assert_eq!(v.field_order, None);
+        assert!(!v.is_hdr());
+        assert!(v.is_10bit_or_higher());
+        assert_eq!(v.bit_depth(), Some(10));
+        assert!(!v.is_interlaced());
+
+        let legacy_edit: EditSpec = serde_json::from_str(r#"{"strip_audio":false}"#).unwrap();
+        assert_eq!(legacy_edit.deinterlace, DeinterlaceMode::Off);
+        assert_eq!(legacy_edit.denoise, DenoiseMode::Off);
+        assert!(!legacy_edit.requires_video_reencode());
     }
 }

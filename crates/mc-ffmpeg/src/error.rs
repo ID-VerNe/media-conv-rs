@@ -60,14 +60,24 @@ pub fn classify_ffmpeg_error(stderr: &str) -> EncodingState {
     if lower.contains("timed out") || lower.contains("timeout") {
         return EncodingState::Timeout;
     }
+    if lower.contains("no such filter: 'zscale'") || lower.contains("no such filter: 'tonemap'") {
+        return EncodingState::UnsupportedFormat;
+    }
     if lower.contains("cannot load nvcuda")
         || lower.contains("initializeencoder failed")
         || lower.contains("no nvenc capable devices")
         || lower.contains("mfxinit")
         || lower.contains("error while opening encoder")
         || lower.contains("failed to initialise")
+        || lower.contains("failed to initialize")
         || lower.contains("unknown encoder")
         || lower.contains("could not dynamically load cuda")
+        || lower.contains("10 bit encode not supported")
+        || (lower.contains("p010le")
+            && (lower.contains("not supported")
+                || lower.contains("incompatible")
+                || lower.contains("unsupported")
+                || lower.contains("does not support")))
         || lower.contains("amf") && lower.contains("failed")
         || lower.contains("qsv") && lower.contains("failed")
         || lower.contains("hwaccel") && lower.contains("failed")
