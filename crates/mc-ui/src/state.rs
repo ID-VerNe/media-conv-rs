@@ -6,8 +6,8 @@ use crate::worker::{Export, Published};
 use mc_core::{
     AudioCodec, CollisionPolicy, ColorMode, ConversionTask, CropSpec, DeinterlaceMode, DenoiseMode,
     EditSpec, FrameRateMode, HwAccelKind, MediaInfo, OutputSpec, PostQueueAction, RotateMode,
-    ScaleSpec, StreamSelection, SubtitleSpec, TaskSource, TaskState, TrimSpec, VideoCodec,
-    WatermarkSpec,
+    ScaleSpec, StreamSelection, SubtitleSpec, SubtitleStyleSpec, TaskSource, TaskState,
+    TextWatermarkSpec, TrimSpec, VideoCodec, WatermarkSpec,
 };
 use mc_ffmpeg::HardwareCaps;
 use mc_media_tools::{
@@ -77,6 +77,7 @@ pub fn adapt_tracks(streams: &mut StreamSelection, strip_audio: &mut bool, outpu
     if output.video_codec == VideoCodec::None {
         streams.video_index = None;
         streams.subtitle_indices.clear();
+        streams.burn_subtitle_index = None;
         *strip_audio = false;
     }
     if output.audio_codec == AudioCodec::None || *strip_audio {
@@ -834,9 +835,21 @@ pub struct QuickEditState {
     pub volume: f64,
     pub subtitle_path: String,
     pub burn_sub: bool,
+    pub sub_offset_ms: String,
+    pub sub_encoding: String,
+    pub sub_style_enabled: bool,
+    pub sub_style: SubtitleStyleSpec,
     pub strip_audio: bool,
     pub strip_metadata: bool,
     pub watermark_path: String,
+    pub text_wm_text: String,
+    pub text_wm_font_path: String,
+    pub text_wm_font_size: u16,
+    pub text_wm_color: String,
+    pub text_wm_x: u32,
+    pub text_wm_y: u32,
+    pub text_wm_opacity: f32,
+    pub text_wm_shadow: bool,
     pub thumb_timestamp: String,
     pub streams: StreamSelection,
 }
@@ -868,9 +881,21 @@ impl Default for QuickEditState {
             volume: 1.0,
             subtitle_path: String::new(),
             burn_sub: false,
+            sub_offset_ms: String::new(),
+            sub_encoding: String::new(),
+            sub_style_enabled: false,
+            sub_style: SubtitleStyleSpec::default(),
             strip_audio: false,
             strip_metadata: false,
             watermark_path: String::new(),
+            text_wm_text: String::new(),
+            text_wm_font_path: String::new(),
+            text_wm_font_size: 24,
+            text_wm_color: "#FFFFFF".into(),
+            text_wm_x: 16,
+            text_wm_y: 16,
+            text_wm_opacity: 1.0,
+            text_wm_shadow: false,
             thumb_timestamp: "1.0".into(),
             streams: StreamSelection::default(),
         }
@@ -897,9 +922,13 @@ impl QuickEditState {
             || (self.volume - 1.0).abs() > 1e-3
             || !self.subtitle_path.trim().is_empty()
             || self.burn_sub
+            || !self.sub_offset_ms.trim().is_empty()
+            || !self.sub_encoding.trim().is_empty()
+            || self.sub_style_enabled
             || self.strip_audio
             || self.strip_metadata
             || !self.watermark_path.trim().is_empty()
+            || !self.text_wm_text.trim().is_empty()
             || !self.streams.is_empty()
             || self.saved_tracks.is_some()
     }
@@ -1140,6 +1169,20 @@ impl QuickEditState {
                 ),
             ));
         }
+        let sub_offset_ms = if video && !self.sub_offset_ms.trim().is_empty() {
+            let ms = self.sub_offset_ms.trim().parse::<i64>().map_err(|_| {
+                (
+                    "sub_offset",
+                    l.text(
+                        "请输入整数毫秒偏移（正数延迟、负数提前）。",
+                        "Enter an integer millisecond offset (positive delays, negative advances).",
+                    ),
+                )
+            })?;
+            Some(ms)
+        } else {
+            None
+        };
         let subtitle = if video && !self.subtitle_path.trim().is_empty() {
             if !Path::new(self.subtitle_path.trim()).is_file() {
                 return Err((
@@ -1150,10 +1193,36 @@ impl QuickEditState {
                     ),
                 ));
             }
+            if self.burn_sub && self.streams.burn_subtitle_index.is_some() {
+                return Err((
+                    "subtitle",
+                    l.text(
+                        "每次只能烧录一条字幕轨，请取消内嵌烧录或外挂烧录之一。",
+                        "Only one subtitle track can be burned in at a time.",
+                    ),
+                ));
+            }
+            let char_encoding = {
+                let enc = self.sub_encoding.trim();
+                (!enc.is_empty()).then(|| enc.to_string())
+            };
+            let style = (self.burn_sub && self.sub_style_enabled).then(|| self.sub_style.clone());
             Some(SubtitleSpec {
                 path: PathBuf::from(self.subtitle_path.trim()),
                 burn_in: self.burn_sub,
+                offset_ms: sub_offset_ms,
+                char_encoding,
+                style,
             })
+        } else {
+            None
+        };
+        let embedded_subtitle_style = if video
+            && self.streams.burn_subtitle_index.is_some()
+            && self.sub_style_enabled
+            && subtitle.as_ref().is_none_or(|s| !s.burn_in)
+        {
+            Some(self.sub_style.clone())
         } else {
             None
         };
@@ -1173,6 +1242,40 @@ impl QuickEditState {
                 x: 16,
                 y: 16,
                 opacity: 0.9,
+            })
+        } else {
+            None
+        };
+
+        let text_watermark = if video && !self.text_wm_text.trim().is_empty() {
+            let font_path = if self.text_wm_font_path.trim().is_empty() {
+                None
+            } else {
+                let p = PathBuf::from(self.text_wm_font_path.trim());
+                if !p.is_file() {
+                    return Err((
+                        "text_wm_font",
+                        l.text(
+                            "找不到字体文件，请重新选择或留空。",
+                            "Font file missing. Choose another file or leave blank.",
+                        ),
+                    ));
+                }
+                Some(p)
+            };
+            Some(TextWatermarkSpec {
+                text: self.text_wm_text.trim().to_string(),
+                font_path,
+                font_size: self.text_wm_font_size.max(1),
+                color: if self.text_wm_color.trim().is_empty() {
+                    "#FFFFFF".into()
+                } else {
+                    self.text_wm_color.trim().to_string()
+                },
+                x: self.text_wm_x,
+                y: self.text_wm_y,
+                opacity: self.text_wm_opacity.clamp(0.0, 1.0),
+                shadow: self.text_wm_shadow,
             })
         } else {
             None
@@ -1207,7 +1310,9 @@ impl QuickEditState {
                     None
                 },
                 subtitle,
+                embedded_subtitle_style,
                 watermark,
+                text_watermark,
                 strip_audio: self.strip_audio,
                 strip_metadata: self.strip_metadata,
             },
@@ -2176,6 +2281,36 @@ impl AppState {
             if let Some(s) = &t.edit.subtitle {
                 self.quick_edit.subtitle_path = s.path.display().to_string();
                 self.quick_edit.burn_sub = s.burn_in;
+                self.quick_edit.sub_offset_ms = s
+                    .offset_ms
+                    .filter(|&ms| ms != 0)
+                    .map(|ms| ms.to_string())
+                    .unwrap_or_default();
+                self.quick_edit.sub_encoding = s.char_encoding.clone().unwrap_or_default();
+                if let Some(style) = &s.style {
+                    self.quick_edit.sub_style_enabled = true;
+                    self.quick_edit.sub_style = style.clone();
+                }
+            }
+            if !self.quick_edit.sub_style_enabled {
+                if let Some(style) = &t.edit.embedded_subtitle_style {
+                    self.quick_edit.sub_style_enabled = true;
+                    self.quick_edit.sub_style = style.clone();
+                }
+            }
+            if let Some(tw) = &t.edit.text_watermark {
+                self.quick_edit.text_wm_text = tw.text.clone();
+                self.quick_edit.text_wm_font_path = tw
+                    .font_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                self.quick_edit.text_wm_font_size = tw.font_size;
+                self.quick_edit.text_wm_color = tw.color.clone();
+                self.quick_edit.text_wm_x = tw.x;
+                self.quick_edit.text_wm_y = tw.y;
+                self.quick_edit.text_wm_opacity = tw.opacity;
+                self.quick_edit.text_wm_shadow = tw.shadow;
             }
             self.quick_edit.rotate = t.edit.rotate;
             self.quick_edit.deinterlace = t.edit.deinterlace;
@@ -2290,6 +2425,7 @@ mod tests {
             video_index: Some(1),
             audio_indices: vec![3, 2],
             subtitle_indices: vec![4],
+            burn_subtitle_index: None,
         };
         state.tasks[0].edit.streams = streams.clone();
         let task = state.build_conversion_task(&state.tasks[0]).unwrap();
@@ -2320,6 +2456,7 @@ mod tests {
                 video_index: Some(1),
                 audio_indices: vec![3, 2],
                 subtitle_indices: vec![4],
+                burn_subtitle_index: None,
             },
             ..Default::default()
         };
@@ -2693,5 +2830,107 @@ mod tests {
         assert!(q.undo_source_change());
         assert_eq!(q.input_path, "a.mp4");
         assert!(q.strip_metadata);
+    }
+
+    #[test]
+    fn quick_edit_validates_and_roundtrips_subtitle_style_offset_encoding_and_text_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub_path = dir.path().join("cap.srt");
+        std::fs::write(&sub_path, "1\n00:00:01,000 --> 00:00:02,000\nHi\n").unwrap();
+
+        let info = MediaInfo {
+            path: PathBuf::from("movie.mkv"),
+            format_name: "matroska".into(),
+            duration_secs: Some(60.0),
+            size_bytes: None,
+            bitrate_kbps: None,
+            video_streams: vec![mc_core::VideoStreamInfo {
+                index: 0,
+                codec_name: "h264".into(),
+                width: 1920,
+                height: 1080,
+                fps: Some(24.0),
+                bitrate_kbps: None,
+                pix_fmt: Some("yuv420p".into()),
+                color_space: None,
+                color_primaries: None,
+                color_transfer: None,
+                bits_per_raw_sample: None,
+                field_order: None,
+            }],
+            audio_streams: vec![],
+            subtitle_streams: vec![mc_core::SubtitleStreamInfo {
+                index: 2,
+                codec_name: "subrip".into(),
+                language: Some("eng".into()),
+            }],
+        };
+
+        let mut q = QuickEditState {
+            input_path: "movie.mkv".into(),
+            committed_input_path: "movie.mkv".into(),
+            source_info: StreamProbe::Ready(info.clone()),
+            subtitle_path: sub_path.to_string_lossy().into_owned(),
+            burn_sub: true,
+            sub_offset_ms: "-250".into(),
+            sub_encoding: "Windows-1252".into(),
+            sub_style_enabled: true,
+            sub_style: SubtitleStyleSpec {
+                font_name: "Noto Sans".into(),
+                font_size: 26,
+                border_style: Some(4),
+                ..SubtitleStyleSpec::default()
+            },
+            text_wm_text: "DRAFT".into(),
+            text_wm_font_size: 32,
+            text_wm_color: "#FFFF00".into(),
+            text_wm_x: 20,
+            text_wm_y: 40,
+            text_wm_opacity: 0.75,
+            text_wm_shadow: true,
+            ..Default::default()
+        };
+
+        let (edit, _) = q.validate(true, Lang::EnUs).expect("valid quick edit");
+        let sub = edit.subtitle.as_ref().expect("subtitle spec");
+        assert!(sub.burn_in);
+        assert_eq!(sub.offset_ms, Some(-250));
+        assert_eq!(sub.char_encoding.as_deref(), Some("Windows-1252"));
+        let style = sub.style.as_ref().expect("style");
+        assert_eq!(style.font_name, "Noto Sans");
+        assert_eq!(style.font_size, 26);
+        assert_eq!(style.border_style, Some(4));
+
+        let wm = edit.text_watermark.as_ref().expect("text watermark");
+        assert_eq!(wm.text, "DRAFT");
+        assert_eq!(wm.font_size, 32);
+        assert_eq!(wm.color, "#FFFF00");
+        assert_eq!((wm.x, wm.y), (20, 40));
+        assert!(wm.shadow);
+
+        // Invalid offset fails with "sub_offset" field key.
+        q.sub_offset_ms = "abc".into();
+        let err = q.validate(true, Lang::EnUs).unwrap_err();
+        assert_eq!(err.0, "sub_offset");
+
+        // Conflicting dual burn-in fails with "subtitle" field key.
+        q.sub_offset_ms = "0".into();
+        q.streams.burn_subtitle_index = Some(2);
+        let err = q.validate(true, Lang::EnUs).unwrap_err();
+        assert_eq!(err.0, "subtitle");
+
+        // Round-trip through AppState::open_task_in_quick_edit.
+        let mut app = AppState::default();
+        app.add_files(vec!["movie.mkv".into()]);
+        app.tasks[0].edit = edit.clone();
+        let task_id = app.tasks[0].id;
+        app.open_task_in_quick_edit(task_id);
+        assert_eq!(app.quick_edit.sub_offset_ms, "-250");
+        assert_eq!(app.quick_edit.sub_encoding, "Windows-1252");
+        assert!(app.quick_edit.sub_style_enabled);
+        assert_eq!(app.quick_edit.sub_style.font_name, "Noto Sans");
+        assert_eq!(app.quick_edit.text_wm_text, "DRAFT");
+        assert_eq!(app.quick_edit.text_wm_font_size, 32);
+        assert!(app.quick_edit.text_wm_shadow);
     }
 }

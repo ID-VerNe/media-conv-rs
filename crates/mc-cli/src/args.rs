@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use mc_core::{
     CollisionPolicy, ConversionTask, CropSpec, HwAccelKind, OutputSpec, RotateMode, ScaleSpec,
-    StreamSelection, SubtitleSpec, TrimSpec,
+    StreamSelection, SubtitleSpec, SubtitleStyleSpec, TextWatermarkSpec, TrimSpec, VideoCodec,
 };
 use mc_media_tools::{GifOptions, MediaTagEdits, TagEdit, WaveformOptions};
 use mc_presets::PresetCategory;
@@ -180,11 +180,169 @@ pub fn parse_single_stream(args: &[String], flag: &str) -> Result<Option<u32>> {
     Ok(indices.first().copied())
 }
 
+fn parse_bool_flag_val(raw: &str, name: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => bail!("invalid {name} boolean `{other}` (expected true|false|1|0)"),
+    }
+}
+
+/// Parse `--sub-style key=value,...` into a `SubtitleStyleSpec`.
+pub fn parse_subtitle_style(raw: &str) -> Result<SubtitleStyleSpec> {
+    let mut style = SubtitleStyleSpec::default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("--sub-style cannot be empty");
+    }
+    for entry in trimmed.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (k, v) = entry
+            .split_once('=')
+            .with_context(|| format!("invalid --sub-style entry `{entry}` (expected key=value)"))?;
+        let val = v.trim();
+        match k.trim().to_ascii_lowercase().as_str() {
+            "font" | "font_name" | "fontname" => {
+                if val.is_empty() {
+                    bail!("--sub-style font cannot be empty");
+                }
+                style.font_name = val.to_string();
+            }
+            "size" | "font_size" | "fontsize" => {
+                let sz: u16 = val.parse().context("invalid --sub-style font size")?;
+                if sz == 0 {
+                    bail!("--sub-style size must be > 0");
+                }
+                style.font_size = sz;
+            }
+            "color" | "primary_colour" | "primary_color" | "primarycolour" => {
+                style.primary_colour = val.to_string();
+            }
+            "outline_colour" | "outline_color" | "outlinecolour" => {
+                style.outline_colour = val.to_string();
+            }
+            "back_colour" | "back_color" | "backcolour" | "bg" => {
+                style.back_colour = if val.is_empty() || val.eq_ignore_ascii_case("none") {
+                    None
+                } else {
+                    Some(val.to_string())
+                };
+            }
+            "border_style" | "borderstyle" => {
+                let bs: u8 = val.parse().context("invalid --sub-style border_style")?;
+                style.border_style = Some(bs);
+            }
+            "bold" => style.bold = parse_bool_flag_val(val, "bold")?,
+            "italic" => style.italic = parse_bool_flag_val(val, "italic")?,
+            "underline" => style.underline = parse_bool_flag_val(val, "underline")?,
+            "outline" => {
+                let o: f32 = val.parse().context("invalid --sub-style outline")?;
+                if !o.is_finite() || o < 0.0 {
+                    bail!("--sub-style outline must be >= 0");
+                }
+                style.outline = o;
+            }
+            "shadow" => {
+                let sh: f32 = val.parse().context("invalid --sub-style shadow")?;
+                if !sh.is_finite() || sh < 0.0 {
+                    bail!("--sub-style shadow must be >= 0");
+                }
+                style.shadow = sh;
+            }
+            "alignment" | "align" => {
+                let a: u8 = val.parse().context("invalid --sub-style alignment")?;
+                if !(1..=9).contains(&a) {
+                    bail!("--sub-style alignment must be between 1 and 9");
+                }
+                style.alignment = a;
+            }
+            "margin_v" | "marginv" => {
+                style.margin_v = val.parse().context("invalid --sub-style margin_v")?;
+            }
+            other => bail!("unknown --sub-style key `{other}`"),
+        }
+    }
+    Ok(style)
+}
+
+/// Parse `--text-watermark <text>` or `--text-watermark text=...,size=...,color=...,x=...,y=...,opacity=...,shadow=...,font=...`.
+pub fn parse_text_watermark(raw: &str) -> Result<TextWatermarkSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("--text-watermark cannot be empty");
+    }
+    let mut wm = TextWatermarkSpec {
+        text: String::new(),
+        font_path: None,
+        font_size: 24,
+        color: "#FFFFFF".into(),
+        x: 16,
+        y: 16,
+        opacity: 1.0,
+        shadow: false,
+    };
+    let is_kv = trimmed
+        .split(',')
+        .next()
+        .is_some_and(|first| first.trim().to_ascii_lowercase().starts_with("text="));
+    if !is_kv {
+        wm.text = trimmed.to_string();
+        return Ok(wm);
+    }
+    for entry in trimmed.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (k, v) = entry.split_once('=').with_context(|| {
+            format!("invalid --text-watermark entry `{entry}` (expected key=value)")
+        })?;
+        let val = v.trim();
+        match k.trim().to_ascii_lowercase().as_str() {
+            "text" => wm.text = val.to_string(),
+            "font" | "font_path" | "fontfile" => {
+                wm.font_path = if val.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(val))
+                };
+            }
+            "size" | "font_size" | "fontsize" => {
+                let sz: u16 = val.parse().context("invalid --text-watermark size")?;
+                if sz == 0 {
+                    bail!("--text-watermark size must be > 0");
+                }
+                wm.font_size = sz;
+            }
+            "color" | "fontcolor" => wm.color = val.to_string(),
+            "x" => wm.x = val.parse().context("invalid --text-watermark x")?,
+            "y" => wm.y = val.parse().context("invalid --text-watermark y")?,
+            "opacity" => {
+                let op: f32 = val.parse().context("invalid --text-watermark opacity")?;
+                if !op.is_finite() || !(0.0..=1.0).contains(&op) {
+                    bail!("--text-watermark opacity must be between 0.0 and 1.0");
+                }
+                wm.opacity = op;
+            }
+            "shadow" => wm.shadow = parse_bool_flag_val(val, "shadow")?,
+            other => bail!("unknown --text-watermark key `{other}`"),
+        }
+    }
+    if wm.text.is_empty() {
+        bail!("--text-watermark requires non-empty text");
+    }
+    Ok(wm)
+}
+
 pub fn apply_stream_flags(args: &[String], task: &mut ConversionTask) -> Result<()> {
     task.edit.streams = StreamSelection {
         video_index: parse_single_stream(args, "--video-stream")?,
         audio_indices: parse_stream_indices(args, "--audio-streams")?,
         subtitle_indices: parse_stream_indices(args, "--subtitle-streams")?,
+        burn_subtitle_index: None,
     };
     task.edit.strip_audio = has_flag(args, "--no-audio");
     task.edit.strip_metadata = has_flag(args, "--strip-metadata");
@@ -243,13 +401,56 @@ pub fn apply_convert_flags(
         }
         task.edit.volume = Some(v);
     }
+    let burn_sub = has_flag(args, "--burn-sub");
+    let sub_offset_ms: Option<i64> = parse_opt(args, "--sub-offset-ms")?;
+    let sub_encoding = flag_value(args, "--sub-encoding")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sub_style = flag_value(args, "--sub-style")
+        .map(parse_subtitle_style)
+        .transpose()?;
+
     if let Some(sub) = flag_value(args, "--sub") {
         task.edit.subtitle = Some(SubtitleSpec {
             path: PathBuf::from(sub),
-            burn_in: has_flag(args, "--burn-sub"),
+            burn_in: burn_sub,
+            offset_ms: sub_offset_ms,
+            char_encoding: sub_encoding,
+            style: sub_style,
         });
-    } else if has_flag(args, "--burn-sub") {
-        bail!("--burn-sub requires --sub <file>");
+    } else {
+        if sub_offset_ms.is_some() {
+            bail!("--sub-offset-ms requires --sub <file>");
+        }
+        if sub_encoding.is_some() {
+            bail!("--sub-encoding requires --sub <file>");
+        }
+        if burn_sub {
+            match task.edit.streams.subtitle_indices.as_slice() {
+                [idx] => {
+                    task.edit.streams.burn_subtitle_index = Some(*idx);
+                    task.edit.streams.subtitle_indices.clear();
+                    task.edit.embedded_subtitle_style = sub_style;
+                }
+                [] => {
+                    bail!("--burn-sub requires --sub <file> or a single --subtitle-streams <idx>")
+                }
+                _ => bail!(
+                    "--burn-sub with --subtitle-streams requires a single index (at most one subtitle track can be burned in)"
+                ),
+            }
+        } else if sub_style.is_some() {
+            bail!("--sub-style requires --sub <file> or --subtitle-streams <idx> --burn-sub");
+        }
+    }
+
+    if let Some(tw) = flag_value(args, "--text-watermark") {
+        task.edit.text_watermark = Some(parse_text_watermark(tw)?);
+    }
+
+    if task.edit.has_subtitle_burn_in() && out_spec.video_codec == VideoCodec::None {
+        bail!("cannot burn in subtitles with an audio-only preset (video disabled)");
     }
 
     if let Some(crf) = parse_opt::<u8>(args, "--crf")? {
@@ -540,5 +741,99 @@ mod tests {
         )
         .unwrap();
         assert!(task.edit.strip_metadata);
+    }
+
+    #[test]
+    fn subtitle_burn_in_embedded_external_style_offset_encoding_and_text_watermark() {
+        let catalog = PresetCatalog::builtin();
+        let preset = catalog.get("mp4-h264-1080p").unwrap();
+
+        // Embedded burn-in via --subtitle-streams <idx> --burn-sub
+        let mut out_spec = preset.output.clone();
+        let mut task = ConversionTask::new("in.mkv".into(), "out.mp4".into(), out_spec.clone());
+        apply_convert_flags(
+            &s(&[
+                "in.mkv",
+                "out.mp4",
+                "--subtitle-streams",
+                "3",
+                "--burn-sub",
+                "--sub-style",
+                "font=DejaVu Sans,size=22,bold=1,margin_v=28",
+                "--text-watermark",
+                "text=Sample,size=30,color=#FFFF00,x=10,y=20,opacity=0.8,shadow=1",
+            ]),
+            &mut task,
+            &mut out_spec,
+        )
+        .unwrap();
+        assert_eq!(task.edit.streams.burn_subtitle_index, Some(3));
+        assert!(task.edit.streams.subtitle_indices.is_empty());
+        let emb_style = task.edit.embedded_subtitle_style.as_ref().unwrap();
+        assert_eq!(emb_style.font_name, "DejaVu Sans");
+        assert_eq!(emb_style.font_size, 22);
+        assert!(emb_style.bold);
+        assert_eq!(emb_style.margin_v, 28);
+        let tw = task.edit.text_watermark.as_ref().unwrap();
+        assert_eq!(tw.text, "Sample");
+        assert_eq!(tw.font_size, 30);
+        assert_eq!(tw.color, "#FFFF00");
+        assert_eq!((tw.x, tw.y), (10, 20));
+        assert!(tw.shadow);
+
+        // External burn-in with offset, encoding, and style
+        let mut task2 = ConversionTask::new("in.mp4".into(), "out.mp4".into(), out_spec.clone());
+        apply_convert_flags(
+            &s(&[
+                "in.mp4",
+                "out.mp4",
+                "--sub",
+                "movie.srt",
+                "--burn-sub",
+                "--sub-offset-ms",
+                "-500",
+                "--sub-encoding",
+                "Windows-1252",
+                "--sub-style",
+                "FontName=Arial,FontSize=24,BackColour=&H80000000,BorderStyle=4",
+            ]),
+            &mut task2,
+            &mut out_spec,
+        )
+        .unwrap();
+        let sub = task2.edit.subtitle.as_ref().unwrap();
+        assert!(sub.burn_in);
+        assert_eq!(sub.offset_ms, Some(-500));
+        assert_eq!(sub.char_encoding.as_deref(), Some("Windows-1252"));
+        let style = sub.style.as_ref().unwrap();
+        assert_eq!(style.border_style, Some(4));
+        assert_eq!(style.back_colour.as_deref(), Some("&H80000000"));
+
+        // Reject multiple embedded subtitle streams with --burn-sub
+        let mut task3 = ConversionTask::new("in.mkv".into(), "out.mp4".into(), out_spec.clone());
+        assert!(apply_convert_flags(
+            &s(&[
+                "in.mkv",
+                "out.mp4",
+                "--subtitle-streams",
+                "2,3",
+                "--burn-sub"
+            ]),
+            &mut task3,
+            &mut out_spec,
+        )
+        .is_err());
+
+        // Reject burn-in with audio-only preset
+        let audio_preset = catalog.get("mp3-320k").unwrap();
+        let mut audio_spec = audio_preset.output.clone();
+        let mut audio_task =
+            ConversionTask::new("in.mkv".into(), "out.mp3".into(), audio_spec.clone());
+        assert!(apply_convert_flags(
+            &s(&["in.mkv", "out.mp3", "--sub", "sub.srt", "--burn-sub"]),
+            &mut audio_task,
+            &mut audio_spec,
+        )
+        .is_err());
     }
 }
