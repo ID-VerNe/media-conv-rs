@@ -265,6 +265,19 @@ pub(super) fn render(
                             ),
                         );
                     }
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(lang.text(
+                            "需要增益 (dB)、淡入淡出或双遍 EBU R128 响度标准化？",
+                            "Need dB gain, fades, or two-pass EBU R128 loudness normalization?",
+                        ));
+                        if ui
+                            .focus_button(lang.text("前往快速编辑", "Open Quick Edit"))
+                            .clicked()
+                        {
+                            state.navigate(crate::state::AppView::QuickEdit);
+                        }
+                    });
                     return;
                 }
             }

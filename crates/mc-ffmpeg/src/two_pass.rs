@@ -2,10 +2,11 @@
 
 use crate::args::build_ffmpeg_args_with_options;
 use crate::error::FfmpegError;
+use crate::filters::{derive_audio_fx_options, AudioFxOptions};
 use crate::hw_caps::HardwareCaps;
 use crate::runner::{
-    create_concat_list_file, effective_duration_secs, run_ffmpeg_args_cancellable,
-    validate_task_args,
+    create_concat_list_file, effective_duration_secs, resolve_audio_fx_with_loudnorm_pass1,
+    run_ffmpeg_args_cancellable, validate_task_args,
 };
 use mc_core::{ConversionTask, MediaInfo, ProgressUpdate, VideoCodec};
 use std::path::{Path, PathBuf};
@@ -86,9 +87,11 @@ pub fn build_two_pass_args(
         passlog_prefix,
         None,
         None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_two_pass_args_with_options(
     task: &ConversionTask,
     caps: &HardwareCaps,
@@ -97,6 +100,7 @@ pub(crate) fn build_two_pass_args_with_options(
     passlog_prefix: &Path,
     concat_list_path: Option<&Path>,
     media_info: Option<&MediaInfo>,
+    audio_fx: Option<&AudioFxOptions>,
 ) -> Vec<String> {
     let mut pass_task = task.clone();
     pass_task.output.video_bitrate_kbps = Some(target_bitrate_kbps.max(100));
@@ -109,8 +113,15 @@ pub(crate) fn build_two_pass_args_with_options(
         pass_task.edit.subtitle = pass_task.edit.subtitle.filter(|s| s.burn_in);
     }
 
-    let mut args =
-        build_ffmpeg_args_with_options(&pass_task, caps, true, concat_list_path, media_info, None);
+    let pass_audio_fx = if pass == 1 { None } else { audio_fx };
+    let mut args = build_ffmpeg_args_with_options(
+        &pass_task,
+        caps,
+        true,
+        concat_list_path,
+        media_info,
+        pass_audio_fx,
+    );
     // Remove trailing output path so we can append pass flags + sink/output.
     let final_output = args.pop().unwrap_or_default();
 
@@ -214,6 +225,8 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
     };
 
     let duration = effective_duration_secs(task);
+    // Validate audio_fx (including fade_in + fade_out vs effective duration) before pass 1.
+    let _ = derive_audio_fx_options(task, duration, None)?;
     let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
 
     let pass1_args = build_two_pass_args_with_options(
@@ -223,6 +236,7 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
         1,
         &passlog_prefix,
         concat_file.as_deref(),
+        None,
         None,
     );
     run_ffmpeg_args_cancellable(
@@ -240,6 +254,22 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
     )
     .await?;
 
+    let (audio_fx, ran_loudnorm_pass1) = resolve_audio_fx_with_loudnorm_pass1(
+        ffmpeg,
+        task,
+        concat_file.as_deref(),
+        None,
+        duration,
+        cancel.clone(),
+        deadline,
+        timeout,
+        |mut p| {
+            p.percent = (45.0 + p.percent * 0.10).clamp(45.0, 55.0);
+            on_progress(p);
+        },
+    )
+    .await?;
+
     let pass2_args = build_two_pass_args_with_options(
         task,
         caps,
@@ -248,6 +278,7 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
         &passlog_prefix,
         concat_file.as_deref(),
         None,
+        audio_fx.as_ref(),
     );
     run_ffmpeg_args_cancellable(
         ffmpeg,
@@ -258,7 +289,11 @@ pub async fn run_two_pass_cancellable<F: FnMut(ProgressUpdate) + Send>(
         deadline,
         timeout,
         |mut p| {
-            p.percent = (45.0 + p.percent * 0.55).clamp(45.0, 100.0);
+            if ran_loudnorm_pass1 {
+                p.percent = (55.0 + p.percent * 0.45).clamp(55.0, 100.0);
+            } else {
+                p.percent = (45.0 + p.percent * 0.55).clamp(45.0, 100.0);
+            }
             on_progress(p);
         },
     )
@@ -512,6 +547,7 @@ exit 1
             Path::new("/tmp/log"),
             Some(concat_list),
             None,
+            None,
         );
         let p2 = build_two_pass_args_with_options(
             &task,
@@ -520,6 +556,7 @@ exit 1
             2,
             Path::new("/tmp/log"),
             Some(concat_list),
+            None,
             None,
         );
         for args in [&p1, &p2] {

@@ -188,6 +188,8 @@ pub struct EditSpec {
     pub strip_audio: bool,
     #[serde(default)]
     pub strip_metadata: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_fx: Option<AudioEffectSpec>,
 }
 
 impl EditSpec {
@@ -231,7 +233,12 @@ impl EditSpec {
     }
 
     pub fn requires_audio_reencode(&self) -> bool {
-        is_speed_changed(self.speed) || is_speed_changed(self.volume)
+        is_speed_changed(self.speed)
+            || is_speed_changed(self.volume)
+            || self
+                .audio_fx
+                .as_ref()
+                .is_some_and(AudioEffectSpec::requires_audio_reencode)
     }
 }
 
@@ -277,34 +284,103 @@ impl CompressionSpec {
 }
 
 /// Audio effect parameters (gain, fades, loudness normalization).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioEffectSpec {
-    /// Relative gain adjustment in decibels (e.g. -6.0..=+12.0).
+    /// Relative gain adjustment in decibels (valid range: -60.0..=+60.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_db: Option<f32>,
-    /// Linear volume multiplier (1.0 = unchanged).
+    /// Linear volume multiplier (1.0 = unchanged, valid range: 0.0..=5.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_multiplier: Option<f64>,
     /// Fade-in duration in seconds from the start of the output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_in_secs: Option<f64>,
     /// Fade-out duration in seconds before the end of the output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fade_out_secs: Option<f64>,
     /// Enable EBU R128 loudness normalization (`loudnorm`).
     #[serde(default)]
     pub loudness_normalize: bool,
-    /// Optional target integrated loudness in LUFS (typically -16.0 or -14.0).
+    /// Optional target integrated loudness in LUFS (valid range: -70.0..=-5.0, typically -23, -16, or -14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_lufs: Option<f32>,
+    /// Optional maximum true peak ceiling in dBTP (valid range: -9.0..=0.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub true_peak_db: Option<f32>,
+    /// Optional loudness range target in LU (valid range: 1.0..=50.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lra: Option<f32>,
 }
 
 impl AudioEffectSpec {
+    pub const DEFAULT_TARGET_LUFS: f32 = -16.0;
+    pub const DEFAULT_TRUE_PEAK_DB: f32 = -1.5;
+    pub const DEFAULT_LRA: f32 = 11.0;
+
     pub fn is_identity(&self) -> bool {
-        self.volume_db.map(|db| db.abs() <= 1e-4).unwrap_or(true)
+        self.volume_db.is_none_or(|db| db.abs() <= 1e-4)
             && !is_speed_changed(self.volume_multiplier)
-            && self.fade_in_secs.map(|d| d <= 0.0).unwrap_or(true)
-            && self.fade_out_secs.map(|d| d <= 0.0).unwrap_or(true)
+            && self.fade_in_secs.is_none_or(|d| d <= 0.0)
+            && self.fade_out_secs.is_none_or(|d| d <= 0.0)
             && !self.loudness_normalize
     }
 
     pub fn requires_audio_reencode(&self) -> bool {
         !self.is_identity()
+    }
+
+    /// Validate all numeric audio effect parameters, rejecting non-finite or out-of-range values.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if let Some(db) = self.volume_db {
+            if !db.is_finite() || !(-60.0..=60.0).contains(&db) {
+                return Err(CoreError::InvalidParameter(format!(
+                    "volume_db must be finite and within -60.0..=60.0 dB, got {db}"
+                )));
+            }
+        }
+        if let Some(mult) = self.volume_multiplier {
+            if !mult.is_finite() || !(0.0..=5.0).contains(&mult) {
+                return Err(CoreError::InvalidParameter(format!(
+                    "volume_multiplier must be finite and within 0.0..=5.0, got {mult}"
+                )));
+            }
+        }
+        if let Some(fade_in) = self.fade_in_secs {
+            if !fade_in.is_finite() || fade_in < 0.0 {
+                return Err(CoreError::InvalidParameter(format!(
+                    "fade_in_secs must be finite and >= 0.0, got {fade_in}"
+                )));
+            }
+        }
+        if let Some(fade_out) = self.fade_out_secs {
+            if !fade_out.is_finite() || fade_out < 0.0 {
+                return Err(CoreError::InvalidParameter(format!(
+                    "fade_out_secs must be finite and >= 0.0, got {fade_out}"
+                )));
+            }
+        }
+        if let Some(lufs) = self.target_lufs {
+            if !lufs.is_finite() || !(-70.0..=-5.0).contains(&lufs) {
+                return Err(CoreError::InvalidParameter(format!(
+                    "target_lufs must be finite and within -70.0..=-5.0 LUFS, got {lufs}"
+                )));
+            }
+        }
+        if let Some(tp) = self.true_peak_db {
+            if !tp.is_finite() || !(-9.0..=0.0).contains(&tp) {
+                return Err(CoreError::InvalidParameter(format!(
+                    "true_peak_db must be finite and within -9.0..=0.0 dBTP, got {tp}"
+                )));
+            }
+        }
+        if let Some(lra) = self.lra {
+            if !lra.is_finite() || !(1.0..=50.0).contains(&lra) {
+                return Err(CoreError::InvalidParameter(format!(
+                    "lra must be finite and within 1.0..=50.0 LU, got {lra}"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -422,6 +498,94 @@ mod tests {
         fx.loudness_normalize = false;
         fx.fade_in_secs = Some(1.5);
         assert!(fx.requires_audio_reencode());
+    }
+
+    #[test]
+    fn audio_effect_spec_validation_and_defaults() {
+        let default_edit = EditSpec::default();
+        assert!(default_edit.audio_fx.is_none());
+        assert!(!default_edit.requires_audio_reencode());
+
+        let default_fx = AudioEffectSpec::default();
+        assert!(default_fx.true_peak_db.is_none());
+        assert!(default_fx.lra.is_none());
+        assert!(default_fx.validate().is_ok());
+
+        // EditSpec::requires_audio_reencode respects audio_fx
+        let mut edit = EditSpec {
+            audio_fx: Some(AudioEffectSpec {
+                volume_db: Some(0.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!edit.requires_audio_reencode());
+        edit.audio_fx.as_mut().unwrap().volume_db = Some(4.5);
+        assert!(edit.requires_audio_reencode());
+
+        // Valid full spec
+        let valid = AudioEffectSpec {
+            volume_db: Some(-12.5),
+            volume_multiplier: Some(1.2),
+            fade_in_secs: Some(1.0),
+            fade_out_secs: Some(2.5),
+            loudness_normalize: true,
+            target_lufs: Some(-23.0),
+            true_peak_db: Some(-1.0),
+            lra: Some(7.0),
+        };
+        assert!(valid.validate().is_ok());
+
+        // Out-of-range and non-finite rejections
+        let invalid_cases = [
+            AudioEffectSpec {
+                volume_db: Some(61.0),
+                ..Default::default()
+            },
+            AudioEffectSpec {
+                volume_db: Some(f32::NAN),
+                ..Default::default()
+            },
+            AudioEffectSpec {
+                volume_multiplier: Some(-0.1),
+                ..Default::default()
+            },
+            AudioEffectSpec {
+                fade_in_secs: Some(-0.5),
+                ..Default::default()
+            },
+            AudioEffectSpec {
+                fade_out_secs: Some(f64::INFINITY),
+                ..Default::default()
+            },
+            AudioEffectSpec {
+                target_lufs: Some(-4.9),
+                ..Default::default()
+            },
+            AudioEffectSpec {
+                target_lufs: Some(-70.1),
+                ..Default::default()
+            },
+            AudioEffectSpec {
+                true_peak_db: Some(0.1),
+                ..Default::default()
+            },
+            AudioEffectSpec {
+                true_peak_db: Some(-9.5),
+                ..Default::default()
+            },
+            AudioEffectSpec {
+                lra: Some(0.5),
+                ..Default::default()
+            },
+            AudioEffectSpec {
+                lra: Some(50.5),
+                ..Default::default()
+            },
+        ];
+        for case in invalid_cases {
+            assert!(case.validate().is_err(), "expected error for {case:?}");
+        }
     }
 
     #[test]
