@@ -1,15 +1,15 @@
 use crate::persistence::{load_queue_file, save_queue_file, QueueError};
 use crate::{
-    compute_batch_stats, open_folder, BatchStats, OutputFile, ProtectedPaths, QueueEvent,
-    SchedulerConfig,
+    compute_batch_stats, execute_custom_command, execute_power_action, open_folder, BatchStats,
+    OutputFile, ProtectedPaths, QueueEvent, SchedulerConfig,
 };
 use mc_core::{
     os::unix_now_secs, CollisionPolicy, ConversionTask, EncodingState, HistoryEntry, HwAccelKind,
     PostQueueAction, ProgressUpdate, TaskState,
 };
 use mc_ffmpeg::{
-    probe_task_input, run_ffmpeg_cancellable_with_info, run_two_pass_cancellable, FfmpegError,
-    HardwareCaps,
+    probe_task_input, run_ffmpeg_cancellable_with_options, run_two_pass_cancellable_with_options,
+    FfmpegError, FfmpegRunOptions, HardwareCaps,
 };
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{broadcast, watch, Mutex, Notify, Semaphore};
@@ -24,6 +24,7 @@ pub struct BatchScheduler {
     history: Arc<Mutex<Vec<HistoryEntry>>>,
     progress: Arc<Mutex<HashMap<Uuid, ProgressUpdate>>>,
     cancel_senders: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
+    pause_senders: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
     dispatch: Arc<Mutex<()>>,
     changed: Arc<Notify>,
 }
@@ -38,6 +39,7 @@ impl BatchScheduler {
             history: Default::default(),
             progress: Default::default(),
             cancel_senders: Default::default(),
+            pause_senders: Default::default(),
             dispatch: Default::default(),
             changed: Default::default(),
         }
@@ -133,9 +135,30 @@ impl BatchScheduler {
                     }
                     Cancelling
                 }
-                (Cancelled, Waiting | Paused) => Cancelled,
+                (Cancelled, Paused) => {
+                    if let Some(tx) = self.cancel_senders.lock().await.get(&t.id) {
+                        tx.send_replace(true);
+                        Cancelling
+                    } else {
+                        Cancelled
+                    }
+                }
+                (Cancelled, Waiting) => Cancelled,
+                (Paused, Running) => {
+                    if let Some(tx) = self.pause_senders.lock().await.get(&t.id) {
+                        tx.send_replace(true);
+                    }
+                    Paused
+                }
                 (Paused, Waiting) => Paused,
-                (Waiting, Paused) => Waiting,
+                (Waiting, Paused) => {
+                    if let Some(tx) = self.pause_senders.lock().await.get(&t.id) {
+                        tx.send_replace(false);
+                        Running
+                    } else {
+                        Waiting
+                    }
+                }
                 _ => continue,
             };
             t.state = target;
@@ -304,7 +327,12 @@ impl BatchScheduler {
             };
 
             enum DispatchOutcome {
-                Spawn(Box<ConversionTask>, OutputFile, watch::Receiver<bool>),
+                Spawn(
+                    Box<ConversionTask>,
+                    OutputFile,
+                    watch::Receiver<bool>,
+                    watch::Receiver<bool>,
+                ),
                 Skipped,
                 Failed(HistoryEntry, Option<String>),
                 Discard(Option<OutputFile>),
@@ -319,9 +347,11 @@ impl BatchScheduler {
                             self.output(t);
                             let (tx, rx) = watch::channel(false);
                             self.cancel_senders.lock().await.insert(t.id, tx);
+                            let (pause_tx, pause_rx) = watch::channel(false);
+                            self.pause_senders.lock().await.insert(t.id, pause_tx);
                             t.state = Running;
                             self.emit(t);
-                            DispatchOutcome::Spawn(Box::new(t.clone()), output, rx)
+                            DispatchOutcome::Spawn(Box::new(t.clone()), output, rx, pause_rx)
                         }
                         Ok(None) => {
                             t.state = Skipped;
@@ -349,12 +379,12 @@ impl BatchScheduler {
             };
 
             match outcome {
-                DispatchOutcome::Spawn(task, output, rx) => {
+                DispatchOutcome::Spawn(task, output, rx, pause_rx) => {
                     pending.retain(|id| *id != job_id);
                     let runner = self.clone();
                     handles.push(tokio::spawn(async move {
                         let _permit = permit;
-                        runner.execute(*task, output, rx).await;
+                        runner.execute(*task, output, rx, pause_rx).await;
                     }));
                 }
                 DispatchOutcome::Skipped => {
@@ -396,9 +426,26 @@ impl BatchScheduler {
                 _ => {}
             }
         }
-        if self.config.post_action == PostQueueAction::OpenOutputFolder {
-            if let Some(dir) = folder {
-                let _ = open_folder(&dir);
+        if stats.finished > 0 && stats.cancelled == 0 {
+            match self.config.post_action {
+                PostQueueAction::OpenOutputFolder => {
+                    if let Some(dir) = folder {
+                        let _ = open_folder(&dir);
+                    }
+                }
+                PostQueueAction::Lock => {
+                    let _ = execute_power_action(PostQueueAction::Lock);
+                }
+                PostQueueAction::CustomCommand => {
+                    if let Some(cmd) = self.config.custom_post_command.as_deref() {
+                        let _ = execute_custom_command(cmd);
+                    }
+                }
+                PostQueueAction::None
+                | PostQueueAction::Sleep
+                | PostQueueAction::Hibernate
+                | PostQueueAction::Quit
+                | PostQueueAction::Shutdown => {}
             }
         }
         let _ = self.events.send(QueueEvent::BatchCompleted {
@@ -415,13 +462,15 @@ impl BatchScheduler {
         mut task: ConversionTask,
         output: OutputFile,
         rx: watch::Receiver<bool>,
+        pause_rx: watch::Receiver<bool>,
     ) {
         task.output_path = output.path().into();
-        let encode_result = self.encode(&mut task, &rx).await;
+        let encode_result = self.encode(&mut task, &rx, &pause_rx).await;
 
         let cancelled_or_missing = {
             let mut tasks = self.tasks.lock().await;
             self.cancel_senders.lock().await.remove(&task.id);
+            self.pause_senders.lock().await.remove(&task.id);
             self.progress.lock().await.remove(&task.id);
             let Some(t) = tasks.iter_mut().find(|t| t.id == task.id) else {
                 drop(tasks);
@@ -525,6 +574,7 @@ impl BatchScheduler {
         &self,
         task: &mut ConversionTask,
         rx: &watch::Receiver<bool>,
+        pause_rx: &watch::Receiver<bool>,
     ) -> Result<(), FfmpegError> {
         let cfg = &self.config;
         let (merge, media_info) = if task.is_merge() {
@@ -558,6 +608,11 @@ impl BatchScheduler {
             let _ = self.events.send(QueueEvent::Progress(p));
         };
         let timeout = cfg.task_timeout_secs.map(Duration::from_secs);
+        let run_options = FfmpegRunOptions {
+            process_priority: cfg.process_priority,
+            cpu_threads: cfg.cpu_threads,
+            pause: Some(pause_rx.clone()),
+        };
         if task.two_pass {
             let bitrate = task
                 .output
@@ -566,17 +621,18 @@ impl BatchScheduler {
                 .ok_or_else(|| {
                     FfmpegError::InvalidStreams("two-pass requires a video bitrate".into())
                 })?;
-            run_two_pass_cancellable(
+            run_two_pass_cancellable_with_options(
                 &cfg.ffmpeg_bin,
                 task,
                 &self.caps,
                 bitrate,
                 rx.clone(),
                 timeout,
+                run_options,
                 progress,
             )
             .await?;
-        } else if let Err(err) = run_ffmpeg_cancellable_with_info(
+        } else if let Err(err) = run_ffmpeg_cancellable_with_options(
             &cfg.ffmpeg_bin,
             task,
             &self.caps,
@@ -584,6 +640,7 @@ impl BatchScheduler {
             media_info.as_ref(),
             rx.clone(),
             timeout,
+            run_options.clone(),
             progress,
         )
         .await
@@ -600,7 +657,7 @@ impl BatchScheduler {
                 task_id: task.id,
                 reason: err.to_string(),
             });
-            run_ffmpeg_cancellable_with_info(
+            run_ffmpeg_cancellable_with_options(
                 &cfg.ffmpeg_bin,
                 task,
                 &self.caps,
@@ -608,6 +665,7 @@ impl BatchScheduler {
                 media_info.as_ref(),
                 rx.clone(),
                 timeout,
+                run_options,
                 progress,
             )
             .await?;

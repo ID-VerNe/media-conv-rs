@@ -307,7 +307,7 @@ pub(super) fn render(
         let pause = if state.queue_paused {
             l.text("恢复队列", "Resume queue")
         } else {
-            l.text("暂停派发", "Pause dispatch")
+            l.text("暂停队列", "Pause queue")
         };
         if named(
             ui.add_enabled(!inactive && !state.queue.clearing, egui::Button::new(pause)),
@@ -369,8 +369,8 @@ pub(super) fn render(
     }
     if state.queue_paused {
         ui.label(l.text(
-            "当前文件会继续转换，其余任务暂不开始。",
-            "Running files will finish. Waiting tasks are on hold.",
+            "队列已暂停：当前转换中的任务与等待任务均已挂起。",
+            "Queue paused: active and waiting tasks are suspended.",
         ));
     }
     if state.queue.clear_requested {
@@ -489,6 +489,8 @@ pub(super) fn render(
     let scroll_to = state.queue.scroll_to.take();
     state.queue.first_visible = None;
     let mut remove: Option<(uuid::Uuid, Option<uuid::Uuid>)> = None;
+    let mut pause_task = None;
+    let mut resume_task = None;
     let mut cancel = None;
     let mut edit = None;
     let mut open_preset = None;
@@ -589,6 +591,24 @@ pub(super) fn render(
                                 ui.label(&t.preset_id);
                             }
                             if matches!(t.state, Running | Waiting | Paused) {
+                                if matches!(t.state, Running | Waiting) {
+                                    if named(
+                                        ui.button(tr(l, "action.pause")),
+                                        format!("{} {name}", tr(l, "action.pause")),
+                                    )
+                                    .clicked()
+                                    {
+                                        pause_task = Some(t.id);
+                                    }
+                                } else if t.state == Paused
+                                    && named(
+                                        ui.button(tr(l, "action.resume")),
+                                        format!("{} {name}", tr(l, "action.resume")),
+                                    )
+                                    .clicked()
+                                {
+                                    resume_task = Some(t.id);
+                                }
                                 if named(
                                     ui.button(tr(l, "action.cancel")),
                                     format!("{} {name}", tr(l, "action.cancel")),
@@ -634,6 +654,7 @@ pub(super) fn render(
                                     t.state = Idle;
                                     t.percent = 0.;
                                     t.error = None;
+                                    t.fallback_reason = None;
                                     requeued = true;
                                 }
                             }
@@ -731,7 +752,13 @@ pub(super) fn render(
                                 .show(ui, l, worker);
                             }
                         }
-                        if matches!(t.state, Running | Finished | Cancelling) {
+                        if let Some(reason) = &t.fallback_reason {
+                            ui.colored_label(
+                                p.status_warning,
+                                format!("{} · {reason}", tr(l, "convert.fallback_badge")),
+                            );
+                        }
+                        if matches!(t.state, Running | Paused | Finished | Cancelling) {
                             let mut text = format!("{:.1}%", t.percent);
                             if let Some(speed) = t.speed {
                                 text += &format!(" · {speed:.2}×");
@@ -784,6 +811,12 @@ pub(super) fn render(
                 FocusTarget::ConvertAddFiles,
             );
         }
+    }
+    if let Some(id) = pause_task {
+        state.pause_task(worker, id);
+    }
+    if let Some(id) = resume_task {
+        state.resume_task(worker, id);
     }
     if let Some((id, remove)) = cancel {
         state.cancel(worker, id, remove);

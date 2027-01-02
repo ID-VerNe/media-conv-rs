@@ -9,7 +9,7 @@ use crate::state::{AppState, FocusTarget, PendingConfirm};
 use crate::theme::{SemanticPalette, ThemeMode};
 use crate::worker::{WorkerBridge, WorkerCommand};
 use eframe::egui::{self, RichText, Ui};
-use mc_core::{CollisionPolicy, HwAccelKind, PostQueueAction};
+use mc_core::{CollisionPolicy, HwAccelKind, PostQueueAction, ProcessPriority};
 
 pub(super) fn render(
     ui: &mut Ui,
@@ -103,8 +103,11 @@ pub(super) fn render(
                     HwAccelKind::Nvenc => "NVENC",
                     HwAccelKind::Qsv => "QSV",
                     HwAccelKind::Amf => "AMF",
+                    HwAccelKind::VideoToolbox => "VideoToolbox",
+                    HwAccelKind::Vaapi => "VAAPI",
                     HwAccelKind::Software => lang.text("软件编码", "Software"),
                 };
+                let hw_caps_ref = state.settings.hw_caps.as_ref();
                 accessible_combo(
                     ui,
                     "hw_accel_combo",
@@ -118,12 +121,76 @@ pub(super) fn render(
                             HwAccelKind::Nvenc,
                             HwAccelKind::Qsv,
                             HwAccelKind::Amf,
+                            HwAccelKind::VideoToolbox,
+                            HwAccelKind::Vaapi,
                             HwAccelKind::Software,
                         ] {
-                            ui.selectable_value(&mut state.settings.hw_accel, hw, hw_name(hw));
+                            let enabled = hw_caps_ref.is_none_or(|caps| caps.supports(hw));
+                            let item_label = if enabled {
+                                hw_name(hw).to_string()
+                            } else {
+                                format!(
+                                    "{} ({})",
+                                    hw_name(hw),
+                                    tr(lang, "settings.hw_unavailable_hint")
+                                )
+                            };
+                            ui.add_enabled_ui(enabled, |ui| {
+                                ui.selectable_value(&mut state.settings.hw_accel, hw, item_label);
+                            });
                         }
                     },
                 );
+                ui.end_row();
+
+                let prio_label = tr(lang, "settings.process_priority");
+                let prio_caption = ui.label(prio_label);
+                let prio_name = |p| match p {
+                    ProcessPriority::High => tr(lang, "settings.priority_high"),
+                    ProcessPriority::AboveNormal => tr(lang, "settings.priority_above_normal"),
+                    ProcessPriority::Normal => tr(lang, "settings.priority_normal"),
+                    ProcessPriority::BelowNormal => tr(lang, "settings.priority_below_normal"),
+                    ProcessPriority::Low => tr(lang, "settings.priority_low"),
+                };
+                accessible_combo(
+                    ui,
+                    "process_priority_combo",
+                    prio_label,
+                    prio_name(state.settings.process_priority),
+                    None,
+                    Some(prio_caption.id),
+                    |ui| {
+                        for p in [
+                            ProcessPriority::High,
+                            ProcessPriority::AboveNormal,
+                            ProcessPriority::Normal,
+                            ProcessPriority::BelowNormal,
+                            ProcessPriority::Low,
+                        ] {
+                            ui.selectable_value(
+                                &mut state.settings.process_priority,
+                                p,
+                                prio_name(p),
+                            );
+                        }
+                    },
+                );
+                ui.end_row();
+
+                let threads_label = tr(lang, "settings.cpu_threads");
+                let threads_caption = ui.label(threads_label);
+                ui.horizontal_wrapped(|ui| {
+                    super::named(
+                        ui.add(egui::DragValue::new(&mut state.settings.cpu_threads).range(0..=64))
+                            .labelled_by(threads_caption.id),
+                        threads_label,
+                    );
+                    ui.label(
+                        RichText::new(tr(lang, "settings.cpu_threads_auto"))
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                });
                 ui.end_row();
 
                 let col_label = tr(lang, "settings.collision");
@@ -157,7 +224,12 @@ pub(super) fn render(
                 let action = |a| match a {
                     PostQueueAction::None => tr(lang, "settings.post_none"),
                     PostQueueAction::OpenOutputFolder => tr(lang, "settings.post_open"),
+                    PostQueueAction::Sleep => tr(lang, "settings.post_sleep"),
+                    PostQueueAction::Hibernate => tr(lang, "settings.post_hibernate"),
+                    PostQueueAction::Lock => tr(lang, "settings.post_lock"),
+                    PostQueueAction::Quit => tr(lang, "settings.post_quit"),
                     PostQueueAction::Shutdown => tr(lang, "settings.post_shutdown"),
+                    PostQueueAction::CustomCommand => tr(lang, "settings.post_custom_cmd"),
                 };
                 accessible_combo(
                     ui,
@@ -170,14 +242,53 @@ pub(super) fn render(
                         for a in [
                             PostQueueAction::None,
                             PostQueueAction::OpenOutputFolder,
+                            PostQueueAction::Sleep,
+                            PostQueueAction::Hibernate,
+                            PostQueueAction::Lock,
+                            PostQueueAction::Quit,
                             PostQueueAction::Shutdown,
+                            PostQueueAction::CustomCommand,
                         ] {
-                            ui.add_enabled_ui(a != PostQueueAction::Shutdown, |ui| {
-                                ui.selectable_value(&mut state.settings.post_action, a, action(a));
-                            });
+                            ui.selectable_value(&mut state.settings.post_action, a, action(a));
                         }
                     },
                 );
+                ui.end_row();
+
+                if state.settings.post_action == PostQueueAction::CustomCommand {
+                    let cmd_label = tr(lang, "settings.custom_cmd");
+                    let cmd_caption = ui.label(cmd_label);
+                    ui.vertical(|ui| {
+                        super::named(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.settings.custom_post_command)
+                                    .desired_width(300.0),
+                            )
+                            .labelled_by(cmd_caption.id),
+                            cmd_label,
+                        );
+                        ui.label(
+                            RichText::new(tr(lang, "settings.custom_cmd_hint"))
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                        );
+                    });
+                    ui.end_row();
+                }
+
+                ui.label("");
+                ui.horizontal_wrapped(|ui| {
+                    let notify_label = tr(lang, "settings.notify_complete");
+                    super::named(
+                        ui.checkbox(&mut state.settings.notify_on_complete, notify_label),
+                        notify_label,
+                    );
+                    let sound_label = tr(lang, "settings.sound_complete");
+                    super::named(
+                        ui.checkbox(&mut state.settings.play_sound_on_complete, sound_label),
+                        sound_label,
+                    );
+                });
                 ui.end_row();
 
                 let label = tr(lang, "settings.output_dir");
@@ -220,7 +331,7 @@ pub(super) fn render(
         "重名策略适用于所有页面的导出。覆盖时按队列顺序写入，保留最后成功的一份。",
         "The collision policy applies to exports on every page. Overwrite keeps the last successful result in queue order.",
     ));
-    if state.settings.post_action == PostQueueAction::Shutdown {
+    if state.settings.post_action.requires_countdown() {
         ui.add_space(4.0);
         ui.label(
             RichText::new(tr(lang, "settings.post_shutdown_warn"))
@@ -309,9 +420,47 @@ pub(super) fn render(
         if state.settings.request.is_some() {
             ui.label(lang.text("正在检测硬件…", "Checking hardware…"));
         } else if let Some(caps) = &state.settings.hw_caps {
-            ui.label(format!("H.264: {:?}", caps.h264));
-            ui.label(format!("HEVC:  {:?}", caps.hevc));
-            ui.label(format!("AV1:   {:?}", caps.av1));
+            if caps.is_empty() {
+                ui.label(
+                    RichText::new(tr(lang, "settings.hw_software_only"))
+                        .color(palette.text_secondary),
+                );
+            } else {
+                for (codec_label, encoders) in [
+                    ("H.264", &caps.h264),
+                    ("HEVC", &caps.hevc),
+                    ("AV1", &caps.av1),
+                ] {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{codec_label}:")).strong());
+                        if encoders.is_empty() {
+                            ui.label(RichText::new("—").color(palette.text_secondary));
+                        } else {
+                            for enc in encoders {
+                                egui::Frame::new()
+                                    .fill(palette.bg_sidebar)
+                                    .stroke(egui::Stroke::new(1.0_f32, palette.border_subtle))
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(enc)
+                                                .size(12.0)
+                                                .color(palette.status_info),
+                                        );
+                                    });
+                            }
+                        }
+                    });
+                }
+                if let Some(dev) = &caps.vaapi_device {
+                    ui.label(
+                        RichText::new(format!("VAAPI: {dev}"))
+                            .size(12.0)
+                            .color(palette.text_secondary),
+                    );
+                }
+            }
         } else {
             ui.label(lang.text("尚未检测", "Not checked yet"));
         }

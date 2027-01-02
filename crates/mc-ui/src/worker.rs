@@ -2,7 +2,7 @@
 //! subsequent cancel must see the scheduler and all its rows already registered.
 use crate::state::{AppView, ToolProbeEntry};
 use eframe::egui;
-use mc_core::{CollisionPolicy, ConversionTask, MediaInfo};
+use mc_core::{CollisionPolicy, ConversionTask, MediaInfo, PostQueueAction};
 use mc_ffmpeg::{
     extract_thumbnail_frame, load_or_probe_hw_caps, probe_and_cache_hw_caps, probe_media,
     run_audio_mix, run_silence_remove, HardwareCaps,
@@ -63,9 +63,18 @@ pub enum WorkerCommand {
     },
     PauseAll,
     ResumeAll,
+    PauseTask(Uuid),
+    ResumeTask(Uuid),
     CancelAll,
     CancelTask(Uuid),
     CancelStandalone(Uuid),
+    RunPostQueueNotification {
+        title: String,
+        body: String,
+        notify: bool,
+        play_sound: bool,
+    },
+    ExecutePowerAction(PostQueueAction),
     ProbeStreams {
         request: Uuid,
         input: PathBuf,
@@ -336,12 +345,20 @@ fn dispatch(commands: Receiver<WorkerCommand>, events: EventSender) {
                     }
                 }
             }
-            PauseAll | ResumeAll | CancelAll | CancelTask(_) => {
+            PauseAll | ResumeAll | PauseTask(_) | ResumeTask(_) | CancelAll | CancelTask(_) => {
                 let Some(batch) = &active else { continue };
                 let scheduler = &batch.scheduler;
                 match cmd {
                     PauseAll => rt.block_on(scheduler.pause_all()),
                     ResumeAll => rt.block_on(scheduler.resume_all()),
+                    PauseTask(id) => {
+                        rt.block_on(scheduler.pause_task(id));
+                        continue;
+                    }
+                    ResumeTask(id) => {
+                        rt.block_on(scheduler.resume_task(id));
+                        continue;
+                    }
                     CancelAll => rt.block_on(scheduler.cancel_all()),
                     CancelTask(id) => {
                         rt.block_on(scheduler.cancel_task(id));
@@ -429,6 +446,22 @@ async fn probe_hw_caps_for_worker(
 async fn process(cmd: WorkerCommand, tx: EventSender) {
     use WorkerCommand::*;
     match cmd {
+        RunPostQueueNotification {
+            title,
+            body,
+            notify,
+            play_sound,
+        } => {
+            if notify {
+                let _ = mc_queue::send_desktop_notification(&title, &body);
+            }
+            if play_sound {
+                let _ = mc_queue::play_completion_sound();
+            }
+        }
+        ExecutePowerAction(action) => {
+            let _ = mc_queue::execute_power_action(action);
+        }
         ProbeStreams { request, input } => tx.send(UiEvent::StreamsProbed {
             request,
             result: probe_media("ffprobe", &input).await.map_err(message),
@@ -787,6 +820,7 @@ mod tests {
         let mut paused = false;
         let mut rejected = false;
         let mut first_finished = false;
+        let mut first_succeeded = false;
         let mut first_started = false;
         loop {
             match worker.next_event() {
@@ -802,9 +836,10 @@ mod tests {
                     }
                     if task_id == first.id && state == TaskState::Finished {
                         first_finished = true;
+                        first_succeeded = true;
                     }
                     if task_id == first.id && state == TaskState::Paused {
-                        // Pause can win the race against dispatch of the very first row.
+                        // Pause can suspend the first row (waiting or running).
                         worker.send(WorkerCommand::CancelTask(first.id));
                     }
                     if task_id == first.id && state == TaskState::Cancelled {
@@ -828,10 +863,10 @@ mod tests {
                 worker.send(WorkerCommand::CancelAll);
             }
         }
-        assert_eq!(first.output_path.exists(), first_started);
+        assert_eq!(first.output_path.exists(), first_succeeded);
         assert_eq!(
             fs::read_dir(dir.path()).unwrap().count(),
-            1 + usize::from(first_started)
+            1 + usize::from(first_succeeded)
         );
     }
 
@@ -1096,6 +1131,7 @@ esac
         fs::write(
             &cache_path,
             serde_json::json!({
+                "schema_version": mc_ffmpeg::HW_PROBE_CACHE_SCHEMA_VERSION,
                 "ffmpeg_version": "ffmpeg version 7.1-worker-test",
                 "caps": { "h264": ["h264_qsv"], "hevc": [], "av1": [] }
             })

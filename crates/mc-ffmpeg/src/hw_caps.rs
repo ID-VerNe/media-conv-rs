@@ -14,7 +14,32 @@ use tokio::task::JoinSet;
 
 const MAX_CONCURRENT_HW_PROBES: usize = 4;
 
-const HW_PROBE_CANDIDATES: [(&str, &str); 9] = [
+/// Bump whenever `HardwareCaps` fields or probe semantics change so stale
+/// `hw-probe.json` caches are automatically invalidated on upgrade.
+pub const HW_PROBE_CACHE_SCHEMA_VERSION: u32 = 2;
+
+#[cfg(target_os = "macos")]
+const HW_PROBE_CANDIDATES: &[(&str, &str)] =
+    &[("h264", "h264_videotoolbox"), ("hevc", "hevc_videotoolbox")];
+
+#[cfg(target_os = "linux")]
+const HW_PROBE_CANDIDATES: &[(&str, &str)] = &[
+    ("h264", "h264_nvenc"),
+    ("h264", "h264_qsv"),
+    ("h264", "h264_amf"),
+    ("h264", "h264_vaapi"),
+    ("hevc", "hevc_nvenc"),
+    ("hevc", "hevc_qsv"),
+    ("hevc", "hevc_amf"),
+    ("hevc", "hevc_vaapi"),
+    ("av1", "av1_nvenc"),
+    ("av1", "av1_qsv"),
+    ("av1", "av1_amf"),
+    ("av1", "av1_vaapi"),
+];
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const HW_PROBE_CANDIDATES: &[(&str, &str)] = &[
     ("h264", "h264_nvenc"),
     ("h264", "h264_qsv"),
     ("h264", "h264_amf"),
@@ -31,15 +56,52 @@ pub struct HardwareCaps {
     pub h264: Vec<String>,
     pub hevc: Vec<String>,
     pub av1: Vec<String>,
+    #[serde(default)]
+    pub vaapi_device: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedHardwareCaps {
+    #[serde(default)]
+    schema_version: u32,
     ffmpeg_version: String,
     caps: HardwareCaps,
 }
 
 impl HardwareCaps {
+    /// Returns `true` if no hardware encoders were detected across all codecs.
+    pub fn is_empty(&self) -> bool {
+        self.h264.is_empty() && self.hevc.is_empty() && self.av1.is_empty()
+    }
+
+    /// Returns `true` if the given hardware acceleration preference is supported
+    /// by the probed capabilities (`Auto` and `Software` are always supported).
+    pub fn supports(&self, kind: HwAccelKind) -> bool {
+        let suffix = match kind {
+            HwAccelKind::Auto | HwAccelKind::Software => return true,
+            HwAccelKind::Nvenc => "_nvenc",
+            HwAccelKind::Qsv => "_qsv",
+            HwAccelKind::Amf => "_amf",
+            HwAccelKind::VideoToolbox => "_videotoolbox",
+            HwAccelKind::Vaapi => "_vaapi",
+        };
+        self.h264
+            .iter()
+            .chain(self.hevc.iter())
+            .chain(self.av1.iter())
+            .any(|enc| enc.ends_with(suffix))
+    }
+
+    /// Returns all detected hardware encoder names in codec order (H.264, HEVC, AV1).
+    pub fn all_encoders(&self) -> Vec<&str> {
+        self.h264
+            .iter()
+            .chain(self.hevc.iter())
+            .chain(self.av1.iter())
+            .map(String::as_str)
+            .collect()
+    }
+
     pub fn pick_encoder(&self, codec: VideoCodec, pref: HwAccelKind) -> &'static str {
         match codec {
             VideoCodec::Copy => "copy",
@@ -52,6 +114,8 @@ impl HardwareCaps {
                 "h264_nvenc",
                 "h264_qsv",
                 "h264_amf",
+                Some("h264_videotoolbox"),
+                Some("h264_vaapi"),
                 "libx264",
             ),
             VideoCodec::Hevc => self.pick_from(
@@ -60,6 +124,8 @@ impl HardwareCaps {
                 "hevc_nvenc",
                 "hevc_qsv",
                 "hevc_amf",
+                Some("hevc_videotoolbox"),
+                Some("hevc_vaapi"),
                 "libx265",
             ),
             VideoCodec::Av1 => self.pick_from(
@@ -68,11 +134,14 @@ impl HardwareCaps {
                 "av1_nvenc",
                 "av1_qsv",
                 "av1_amf",
+                None,
+                Some("av1_vaapi"),
                 "libsvtav1",
             ),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pick_from(
         &self,
         available: &[String],
@@ -80,6 +149,8 @@ impl HardwareCaps {
         nvenc: &'static str,
         qsv: &'static str,
         amf: &'static str,
+        videotoolbox: Option<&'static str>,
+        vaapi: Option<&'static str>,
         sw: &'static str,
     ) -> &'static str {
         let has = |name: &str| available.iter().any(|x| x == name);
@@ -88,6 +159,8 @@ impl HardwareCaps {
             HwAccelKind::Nvenc if has(nvenc) => nvenc,
             HwAccelKind::Qsv if has(qsv) => qsv,
             HwAccelKind::Amf if has(amf) => amf,
+            HwAccelKind::VideoToolbox => videotoolbox.filter(|e| has(e)).unwrap_or(sw),
+            HwAccelKind::Vaapi => vaapi.filter(|e| has(e)).unwrap_or(sw),
             HwAccelKind::Auto => {
                 if has(nvenc) {
                     nvenc
@@ -95,12 +168,47 @@ impl HardwareCaps {
                     qsv
                 } else if has(amf) {
                     amf
+                } else if let Some(vt) = videotoolbox.filter(|e| has(e)) {
+                    vt
+                } else if let Some(va) = vaapi.filter(|e| has(e)) {
+                    va
                 } else {
                     sw
                 }
             }
             _ => sw,
         }
+    }
+}
+
+/// Discover the first Linux DRM render node (e.g. `/dev/dri/renderD128`) in `dir`.
+pub fn discover_vaapi_device_in(dir: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut nodes: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name_str = name.to_str()?;
+            if name_str.starts_with("renderD") {
+                Some(entry.path().to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    nodes.sort();
+    nodes.into_iter().next()
+}
+
+/// Discover the default VAAPI DRM render node on Linux (`/dev/dri/renderD*`).
+pub fn discover_vaapi_device() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        discover_vaapi_device_in(Path::new("/dev/dri"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -164,10 +272,14 @@ async fn list_compiled_encoders(ffmpeg: &str, timeout: Duration) -> Option<HashS
 /// replacing UniConverter's `cmdCheckATI.exe` / `cmdCheckHEVC.exe` crash guards.
 pub async fn probe_hardware_caps(ffmpeg: &str, per_probe_timeout: Duration) -> HardwareCaps {
     let compiled = list_compiled_encoders(ffmpeg, per_probe_timeout).await;
+    let vaapi_device = discover_vaapi_device();
     let candidates: Vec<(usize, &'static str)> = HW_PROBE_CANDIDATES
         .iter()
         .enumerate()
         .filter(|(_, (_, encoder))| {
+            if encoder.ends_with("_vaapi") && vaapi_device.is_none() {
+                return false;
+            }
             compiled
                 .as_ref()
                 .is_none_or(|available| available.contains(*encoder))
@@ -185,16 +297,23 @@ pub async fn probe_hardware_caps(ffmpeg: &str, per_probe_timeout: Duration) -> H
     for (idx, encoder) in candidates {
         let sem = Arc::clone(&semaphore);
         let ffmpeg_bin = ffmpeg.to_string();
+        let vaapi_dev = vaapi_device.clone();
         join_set.spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
                 return (idx, false);
             };
-            let ok = probe_single_encoder(&ffmpeg_bin, encoder, per_probe_timeout).await;
+            let ok = probe_single_encoder(
+                &ffmpeg_bin,
+                encoder,
+                vaapi_dev.as_deref(),
+                per_probe_timeout,
+            )
+            .await;
             (idx, ok)
         });
     }
 
-    let mut results = [false; HW_PROBE_CANDIDATES.len()];
+    let mut results = vec![false; HW_PROBE_CANDIDATES.len()];
     while let Some(res) = join_set.join_next().await {
         if let Ok((idx, ok)) = res {
             results[idx] = ok;
@@ -202,8 +321,12 @@ pub async fn probe_hardware_caps(ffmpeg: &str, per_probe_timeout: Duration) -> H
     }
 
     let mut caps = HardwareCaps::default();
+    let mut any_vaapi = false;
     for (idx, (family, encoder)) in HW_PROBE_CANDIDATES.iter().enumerate() {
         if results[idx] {
+            if encoder.ends_with("_vaapi") {
+                any_vaapi = true;
+            }
             match *family {
                 "h264" => caps.h264.push((*encoder).to_string()),
                 "hevc" => caps.hevc.push((*encoder).to_string()),
@@ -211,6 +334,9 @@ pub async fn probe_hardware_caps(ffmpeg: &str, per_probe_timeout: Duration) -> H
                 _ => {}
             }
         }
+    }
+    if any_vaapi {
+        caps.vaapi_device = vaapi_device;
     }
     caps
 }
@@ -244,7 +370,9 @@ async fn load_or_probe_hw_caps_impl(
         if let Some(ref ver) = current_version {
             if let Ok(bytes) = tokio::fs::read(cache_path).await {
                 if let Ok(cached) = serde_json::from_slice::<CachedHardwareCaps>(&bytes) {
-                    if cached.ffmpeg_version == *ver {
+                    if cached.schema_version == HW_PROBE_CACHE_SCHEMA_VERSION
+                        && cached.ffmpeg_version == *ver
+                    {
                         return cached.caps;
                     }
                 }
@@ -258,6 +386,7 @@ async fn load_or_probe_hw_caps_impl(
             let _ = tokio::fs::create_dir_all(parent).await;
         }
         let payload = CachedHardwareCaps {
+            schema_version: HW_PROBE_CACHE_SCHEMA_VERSION,
             ffmpeg_version: ver,
             caps: caps.clone(),
         };
@@ -269,7 +398,7 @@ async fn load_or_probe_hw_caps_impl(
 }
 
 /// Load cached `HardwareCaps` from `cache_path` when the stored FFmpeg version
-/// string matches the current binary; otherwise re-probe and update the cache.
+/// string and schema version match; otherwise re-probe and update the cache.
 pub async fn load_or_probe_hw_caps(
     ffmpeg: &str,
     cache_path: &Path,
@@ -288,10 +417,39 @@ pub async fn probe_and_cache_hw_caps(
     load_or_probe_hw_caps_impl(ffmpeg, cache_path, timeout, true).await
 }
 
-async fn probe_single_encoder(ffmpeg: &str, encoder: &str, timeout: Duration) -> bool {
-    let fut = Command::new(ffmpeg)
-        .kill_on_drop(true)
-        .args([
+async fn probe_single_encoder(
+    ffmpeg: &str,
+    encoder: &str,
+    vaapi_device: Option<&str>,
+    timeout: Duration,
+) -> bool {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.kill_on_drop(true);
+    if encoder.ends_with("_vaapi") {
+        let Some(dev) = vaapi_device else {
+            return false;
+        };
+        cmd.args([
+            "-v",
+            "error",
+            "-vaapi_device",
+            dev,
+            "-f",
+            "lavfi",
+            "-i",
+            "nullsrc=s=256x256:d=0.1",
+            "-vf",
+            "format=nv12,hwupload",
+            "-frames:v",
+            "1",
+            "-c:v",
+            encoder,
+            "-f",
+            "null",
+            "-",
+        ]);
+    } else {
+        cmd.args([
             "-v",
             "error",
             "-f",
@@ -305,10 +463,9 @@ async fn probe_single_encoder(ffmpeg: &str, encoder: &str, timeout: Duration) ->
             "-f",
             "null",
             "-",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        ]);
+    }
+    let fut = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
     matches!(tokio::time::timeout(timeout, fut).await, Ok(Ok(s)) if s.success())
 }
 
@@ -354,6 +511,8 @@ pub fn select_hwaccel_decode(
         HwAccelKind::Nvenc => Some("cuda"),
         HwAccelKind::Qsv => Some("qsv"),
         HwAccelKind::Amf => Some("d3d11va"),
+        HwAccelKind::VideoToolbox => Some("videotoolbox"),
+        HwAccelKind::Vaapi => Some("vaapi"),
         HwAccelKind::Auto => {
             if encoder.ends_with("_nvenc") {
                 Some("cuda")
@@ -361,6 +520,10 @@ pub fn select_hwaccel_decode(
                 Some("qsv")
             } else if encoder.ends_with("_amf") {
                 Some("d3d11va")
+            } else if encoder.ends_with("_videotoolbox") {
+                Some("videotoolbox")
+            } else if encoder.ends_with("_vaapi") {
+                Some("vaapi")
             } else {
                 None
             }
@@ -404,6 +567,7 @@ mod tests {
             h264: vec!["h264_qsv".into(), "h264_amf".into()],
             hevc: vec![],
             av1: vec![],
+            vaapi_device: None,
         };
         assert_eq!(
             caps.pick_encoder(VideoCodec::H264, HwAccelKind::Auto),
@@ -417,6 +581,78 @@ mod tests {
             caps.pick_encoder(VideoCodec::Hevc, HwAccelKind::Auto),
             "libx265"
         );
+    }
+
+    #[test]
+    fn videotoolbox_and_vaapi_encoder_and_decode_selection() {
+        let vt_caps = HardwareCaps {
+            h264: vec!["h264_videotoolbox".into()],
+            hevc: vec!["hevc_videotoolbox".into()],
+            av1: vec![],
+            vaapi_device: None,
+        };
+        assert!(vt_caps.supports(HwAccelKind::VideoToolbox));
+        assert!(!vt_caps.supports(HwAccelKind::Vaapi));
+        assert!(vt_caps.supports(HwAccelKind::Auto));
+        assert!(vt_caps.supports(HwAccelKind::Software));
+        assert_eq!(
+            vt_caps.pick_encoder(VideoCodec::H264, HwAccelKind::VideoToolbox),
+            "h264_videotoolbox"
+        );
+        assert_eq!(
+            vt_caps.pick_encoder(VideoCodec::Hevc, HwAccelKind::Auto),
+            "hevc_videotoolbox"
+        );
+        assert_eq!(
+            vt_caps.pick_encoder(VideoCodec::Av1, HwAccelKind::VideoToolbox),
+            "libsvtav1"
+        );
+
+        let va_caps = HardwareCaps {
+            h264: vec!["h264_vaapi".into()],
+            hevc: vec!["hevc_vaapi".into()],
+            av1: vec!["av1_vaapi".into()],
+            vaapi_device: Some("/dev/dri/renderD128".into()),
+        };
+        assert!(va_caps.supports(HwAccelKind::Vaapi));
+        assert!(!va_caps.supports(HwAccelKind::VideoToolbox));
+        assert_eq!(
+            va_caps.pick_encoder(VideoCodec::H264, HwAccelKind::Vaapi),
+            "h264_vaapi"
+        );
+        assert_eq!(
+            va_caps.pick_encoder(VideoCodec::Av1, HwAccelKind::Auto),
+            "av1_vaapi"
+        );
+
+        let task = dummy_task();
+        assert_eq!(
+            select_hwaccel_decode("h264_videotoolbox", HwAccelKind::Auto, &task, &[]),
+            Some("videotoolbox")
+        );
+        assert_eq!(
+            select_hwaccel_decode("h264_vaapi", HwAccelKind::Auto, &task, &[]),
+            Some("vaapi")
+        );
+        assert_eq!(
+            select_hwaccel_decode("h264_videotoolbox", HwAccelKind::VideoToolbox, &task, &[]),
+            Some("videotoolbox")
+        );
+        assert_eq!(
+            select_hwaccel_decode("h264_vaapi", HwAccelKind::Vaapi, &task, &[]),
+            Some("vaapi")
+        );
+    }
+
+    #[test]
+    fn discover_vaapi_device_in_picks_lowest_render_node() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(discover_vaapi_device_in(dir.path()), None);
+        std::fs::write(dir.path().join("card0"), b"").unwrap();
+        std::fs::write(dir.path().join("renderD129"), b"").unwrap();
+        std::fs::write(dir.path().join("renderD128"), b"").unwrap();
+        let found = discover_vaapi_device_in(dir.path()).expect("should find renderD128");
+        assert!(found.ends_with("renderD128"), "got {found}");
     }
 
     #[test]
@@ -486,11 +722,13 @@ mod tests {
         let cache = dir.join("hw.json");
 
         let fake = CachedHardwareCaps {
+            schema_version: HW_PROBE_CACHE_SCHEMA_VERSION,
             ffmpeg_version: "ffmpeg version 0.0.0-stale".into(),
             caps: HardwareCaps {
                 h264: vec!["h264_nvenc".into()],
                 hevc: vec![],
                 av1: vec![],
+                vaapi_device: None,
             },
         };
         std::fs::write(&cache, serde_json::to_vec(&fake).unwrap()).unwrap();
@@ -521,6 +759,8 @@ mod tests {
             (HwAccelKind::Nvenc, true),
             (HwAccelKind::Qsv, true),
             (HwAccelKind::Amf, true),
+            (HwAccelKind::VideoToolbox, true),
+            (HwAccelKind::Vaapi, true),
             (HwAccelKind::Software, false),
         ];
         for (codec, codec_eligible) in codecs {

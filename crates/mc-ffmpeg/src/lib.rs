@@ -21,7 +21,9 @@ mod streams;
 mod thumb;
 mod two_pass;
 
-pub use args::{build_ffmpeg_args, build_ffmpeg_args_with_options};
+pub use args::{
+    build_ffmpeg_args, build_ffmpeg_args_with_exec_options, build_ffmpeg_args_with_options,
+};
 pub use audio_ops::{
     build_audio_mix_args, build_silence_remove_args, run_audio_mix, run_silence_remove,
 };
@@ -31,8 +33,9 @@ pub use filters::{
     AudioFxOptions, DrawTextSpec,
 };
 pub use hw_caps::{
-    load_or_probe_hw_caps, probe_and_cache_hw_caps, probe_ffmpeg_version, probe_hardware_caps,
-    select_hwaccel_decode, task_needs_hw_caps, task_requires_cpu_filters, HardwareCaps,
+    discover_vaapi_device, discover_vaapi_device_in, load_or_probe_hw_caps,
+    probe_and_cache_hw_caps, probe_ffmpeg_version, probe_hardware_caps, select_hwaccel_decode,
+    task_needs_hw_caps, task_requires_cpu_filters, HardwareCaps, HW_PROBE_CACHE_SCHEMA_VERSION,
 };
 pub use probe::{parse_ffprobe_json, probe_media};
 pub use progress::ProgressParser;
@@ -42,7 +45,8 @@ pub use remux::{
     filter_media_info_for_task, RemuxDecision,
 };
 pub use runner::{
-    run_ffmpeg, run_ffmpeg_cancellable, run_ffmpeg_cancellable_with_info, run_ffmpeg_with_info,
+    run_ffmpeg, run_ffmpeg_cancellable, run_ffmpeg_cancellable_with_info,
+    run_ffmpeg_cancellable_with_options, run_ffmpeg_with_info, FfmpegRunOptions,
 };
 pub use streams::{
     build_extract_audio_args, build_extract_subtitle_args, build_stream_map_args,
@@ -52,5 +56,5 @@ pub use streams::{
 pub use thumb::{build_thumbnail_args, extract_thumbnail_frame};
 pub use two_pass::{
     build_two_pass_args, estimate_output_size_bytes, null_sink, run_ffmpeg_two_pass,
-    run_two_pass_cancellable, validate_two_pass_codec,
+    run_two_pass_cancellable, run_two_pass_cancellable_with_options, validate_two_pass_codec,
 };

@@ -173,6 +173,203 @@ pub fn ffmpeg_local_path_lossy(path: &Path) -> String {
     format!("file:{}", normalize_leading_dash_path_lossy(path))
 }
 
+/// Suspend a running process by PID (`SIGSTOP` on Unix, `NtSuspendProcess` on Windows).
+pub fn suspend_process(pid: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix_proc::send_signal(pid, unix_proc::SIGSTOP)
+    }
+    #[cfg(windows)]
+    {
+        win_proc::suspend(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "process suspend is not supported on this platform",
+        ))
+    }
+}
+
+/// Resume a suspended process by PID (`SIGCONT` on Unix, `NtResumeProcess` on Windows).
+pub fn resume_process(pid: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix_proc::send_signal(pid, unix_proc::SIGCONT)
+    }
+    #[cfg(windows)]
+    {
+        win_proc::resume(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "process resume is not supported on this platform",
+        ))
+    }
+}
+
+/// Apply a Unix `nice` priority to the current process (intended for `Command::pre_exec`).
+/// No-op on non-Unix platforms where priority is set via process creation flags.
+pub fn apply_current_process_nice(nice: i32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix_proc::set_current_nice(nice)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = nice;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+mod unix_proc {
+    use std::io;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    pub const SIGSTOP: i32 = 17;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    pub const SIGCONT: i32 = 19;
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    pub const SIGSTOP: i32 = 19;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    pub const SIGCONT: i32 = 18;
+
+    const PRIO_PROCESS: i32 = 0;
+
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+
+    pub fn send_signal(pid: u32, sig: i32) -> io::Result<()> {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid pid {pid}"),
+            ));
+        }
+        // SAFETY: `pid` is strictly positive and fits in `i32`, so `kill` targets only that PID.
+        let rc = unsafe { kill(pid as i32, sig) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub fn set_current_nice(nice: i32) -> io::Result<()> {
+        if nice == 0 {
+            return Ok(());
+        }
+        // SAFETY: `PRIO_PROCESS` with `who = 0` adjusts only the calling process's nice value.
+        let rc = unsafe { setpriority(PRIO_PROCESS, 0, nice) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_proc {
+    use std::ffi::c_void;
+    use std::io;
+
+    const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetModuleHandleA(module_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
+    }
+
+    type NtProcessFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    pub fn suspend(pid: u32) -> io::Result<()> {
+        call_nt_process(pid, b"NtSuspendProcess\0")
+    }
+
+    pub fn resume(pid: u32) -> io::Result<()> {
+        call_nt_process(pid, b"NtResumeProcess\0")
+    }
+
+    fn call_nt_process(pid: u32, proc_name: &[u8]) -> io::Result<()> {
+        if pid == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid 0"));
+        }
+        // SAFETY: `ntdll.dll` is always loaded in every Win32 process.
+        let ntdll = unsafe { GetModuleHandleA(b"ntdll.dll\0".as_ptr()) };
+        if ntdll.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `proc_name` is a NUL-terminated ASCII symbol name in `ntdll.dll`.
+        let sym = unsafe { GetProcAddress(ntdll, proc_name.as_ptr()) };
+        if sym.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `NtSuspendProcess` and `NtResumeProcess` share the `fn(HANDLE) -> NTSTATUS` ABI.
+        let func: NtProcessFn = unsafe { std::mem::transmute::<*mut c_void, NtProcessFn>(sym) };
+
+        // SAFETY: Opens a handle to `pid` with `PROCESS_SUSPEND_RESUME` access.
+        let handle = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `handle` is valid and non-null.
+        let status = unsafe { func(handle) };
+        // SAFETY: Release the handle opened above.
+        unsafe {
+            CloseHandle(handle);
+        }
+        if status >= 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "NT process suspend/resume failed with NTSTATUS 0x{:08x}",
+                status as u32
+            )))
+        }
+    }
+}
+
 /// Build a collision-resistant temporary file path under `std::env::temp_dir()`.
 pub fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
     let pid = std::process::id();
@@ -263,5 +460,21 @@ mod tests {
             r"file:C:\clips\demo.mp4"
         );
         assert!(ffmpeg_local_path(Path::new("a\0b.mp4")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn suspend_and_resume_process_pauses_and_resumes_child() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 2"])
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        suspend_process(pid).expect("suspend child");
+        resume_process(pid).expect("resume child");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(suspend_process(0).is_err());
+        assert!(resume_process(0).is_err());
     }
 }

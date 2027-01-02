@@ -108,6 +108,29 @@ pub fn build_ffmpeg_args_with_options(
     media_info: Option<&MediaInfo>,
     audio_fx: Option<&AudioFxOptions>,
 ) -> Vec<String> {
+    build_ffmpeg_args_with_exec_options(
+        task,
+        caps,
+        force_software,
+        concat_list_path,
+        media_info,
+        audio_fx,
+        None,
+    )
+}
+
+/// Build FFmpeg CLI arguments with optional `-hwaccel` decode selection,
+/// lossless bitstream filter injection from `MediaInfo`, audio effects, and
+/// explicit `-threads` limit.
+pub fn build_ffmpeg_args_with_exec_options(
+    task: &ConversionTask,
+    caps: &HardwareCaps,
+    force_software: bool,
+    concat_list_path: Option<&Path>,
+    media_info: Option<&MediaInfo>,
+    audio_fx: Option<&AudioFxOptions>,
+    cpu_threads: Option<u16>,
+) -> Vec<String> {
     let mut args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
@@ -137,6 +160,16 @@ pub fn build_ffmpeg_args_with_options(
     } else {
         caps.pick_encoder(effective_vcodec, pref)
     };
+    let is_vaapi = enc.ends_with("_vaapi");
+    let is_videotoolbox = enc.ends_with("_videotoolbox");
+
+    if is_vaapi {
+        let dev = caps
+            .vaapi_device
+            .as_deref()
+            .unwrap_or("/dev/dri/renderD128");
+        push_kv(&mut args, "-vaapi_device", dev);
+    }
 
     if let Some(hw) = select_hwaccel_decode(enc, pref, task, &[]) {
         push_kv(&mut args, "-hwaccel", hw);
@@ -304,12 +337,17 @@ pub fn build_ffmpeg_args_with_options(
             if applied_scale_per_clip {
                 post_task.edit.scale = None;
             }
-            let vf = build_video_filters(&post_task);
+            let mut vf = build_video_filters(&post_task);
+            if is_vaapi {
+                vf.push("format=nv12,hwupload".to_string());
+            }
             if let (Some(wm), Some(wm_idx)) = (&task.edit.watermark, watermark_input_idx) {
-                let base_label = if vf.is_empty() {
+                let mut pre_vf = build_video_filters(&post_task);
+                let base_label = if pre_vf.is_empty() {
                     "[vcat]".to_string()
                 } else {
-                    graph_parts.push(format!("[vcat]{}[vbase]", vf.join(",")));
+                    graph_parts.push(format!("[vcat]{}[vbase]", pre_vf.join(",")));
+                    pre_vf.clear();
                     "[vbase]".to_string()
                 };
                 let wm_label = if wm.opacity < 0.999 {
@@ -321,8 +359,13 @@ pub fn build_ffmpeg_args_with_options(
                 } else {
                     format!("[{wm_idx}:v]")
                 };
+                let vaapi_suffix = if is_vaapi {
+                    ",format=nv12,hwupload"
+                } else {
+                    ""
+                };
                 graph_parts.push(format!(
-                    "{base_label}{wm_label}overlay={}:{}:format=auto[vout]",
+                    "{base_label}{wm_label}overlay={}:{}:format=auto{vaapi_suffix}[vout]",
                     wm.x, wm.y
                 ));
                 Some("[vout]")
@@ -374,7 +417,7 @@ pub fn build_ffmpeg_args_with_options(
     }
 
     // Video codec selection & filters
-    let vf = build_video_filters(task);
+    let mut vf = build_video_filters(task);
     if effective_vcodec == VideoCodec::None {
         args.push("-vn".to_string());
     } else if effective_vcodec == VideoCodec::Copy {
@@ -406,39 +449,61 @@ pub fn build_ffmpeg_args_with_options(
                 } else {
                     format!("[{wm_idx}:v]")
                 };
+                let vaapi_suffix = if is_vaapi {
+                    ",format=nv12,hwupload"
+                } else {
+                    ""
+                };
                 graph_parts.push(format!(
-                    "{base_label}{wm_label}overlay={}:{}:format=auto[vout]",
+                    "{base_label}{wm_label}overlay={}:{}:format=auto{vaapi_suffix}[vout]",
                     wm.x, wm.y
                 ));
                 push_kv(&mut args, "-filter_complex", graph_parts.join(";"));
-            } else if !vf.is_empty() {
-                push_kv(&mut args, "-vf", vf.join(","));
+            } else {
+                if is_vaapi {
+                    vf.push("format=nv12,hwupload".to_string());
+                }
+                if !vf.is_empty() {
+                    push_kv(&mut args, "-vf", vf.join(","));
+                }
             }
         }
 
         push_kv(&mut args, "-c:v", enc);
-        if let Some(preset) = &task.output.encoder_preset {
-            if is_safe_ffmpeg_token(preset) {
-                push_kv(&mut args, "-preset", preset.clone());
+        if !is_videotoolbox && !is_vaapi {
+            if let Some(preset) = &task.output.encoder_preset {
+                if is_safe_ffmpeg_token(preset) {
+                    push_kv(&mut args, "-preset", preset.clone());
+                }
             }
         }
         if let Some(kbps) = task.output.video_bitrate_kbps {
             push_kv(&mut args, "-b:v", format!("{kbps}k"));
         } else if let Some(crf) = task.output.crf {
-            let qflag = if enc.ends_with("_nvenc") {
-                "-cq"
-            } else if enc.ends_with("_qsv") {
-                "-global_quality"
-            } else if enc.ends_with("_amf") {
-                "-qp_p"
+            if is_videotoolbox {
+                // VideoToolbox `-q:v` uses 1..=100 (higher = better), inverse of CRF 0..=51.
+                let vt_q = (100u16.saturating_sub(u16::from(crf.min(51)) * 100 / 51)).clamp(1, 100);
+                push_kv(&mut args, "-q:v", vt_q.to_string());
             } else {
-                "-crf"
-            };
-            push_kv(&mut args, qflag, crf.to_string());
+                let qflag = if enc.ends_with("_nvenc") {
+                    "-cq"
+                } else if enc.ends_with("_qsv") {
+                    "-global_quality"
+                } else if enc.ends_with("_amf") {
+                    "-qp_p"
+                } else if is_vaapi {
+                    "-qp"
+                } else {
+                    "-crf"
+                };
+                push_kv(&mut args, qflag, crf.to_string());
+            }
         }
-        if let Some(pix) = &task.output.pixel_format {
-            if is_safe_ffmpeg_token(pix) {
-                push_kv(&mut args, "-pix_fmt", pix.clone());
+        if !is_vaapi {
+            if let Some(pix) = &task.output.pixel_format {
+                if is_safe_ffmpeg_token(pix) {
+                    push_kv(&mut args, "-pix_fmt", pix.clone());
+                }
             }
         }
         if let Some(fps) = task.output.fps {
@@ -496,6 +561,10 @@ pub fn build_ffmpeg_args_with_options(
                 push_kv(&mut args, "-af", af.join(","));
             }
         }
+    }
+
+    if let Some(threads) = cpu_threads.filter(|&n| n > 0) {
+        push_kv(&mut args, "-threads", threads.to_string());
     }
 
     if task.edit.strip_metadata {
@@ -795,5 +864,61 @@ mod tests {
             .expect("expected -filter_complex for transcode merge");
         assert!(fc.contains("concat=n=2:v=1:a=1"), "got {fc}");
         assert!(fc.contains("scale=1920:1080"), "got {fc}");
+    }
+
+    #[test]
+    fn videotoolbox_vaapi_and_cpu_threads_args() {
+        let mut task = ConversionTask::new(
+            PathBuf::from("in.mp4"),
+            PathBuf::from("out.mp4"),
+            sample_output(VideoCodec::H264, AudioCodec::Aac, "mp4"),
+        );
+        task.output.encoder_preset = Some("medium".into());
+        task.output.pixel_format = Some("yuv420p".into());
+        task.output.crf = Some(23);
+
+        // VideoToolbox: uses -q:v, -hwaccel videotoolbox, omits -preset
+        task.output.hw_accel = HwAccelKind::VideoToolbox;
+        let vt_caps = HardwareCaps {
+            h264: vec!["h264_videotoolbox".into()],
+            hevc: vec![],
+            av1: vec![],
+            vaapi_device: None,
+        };
+        let vt_args =
+            build_ffmpeg_args_with_exec_options(&task, &vt_caps, false, None, None, None, Some(4));
+        assert!(vt_args
+            .windows(2)
+            .any(|w| w == ["-hwaccel", "videotoolbox"]));
+        assert!(vt_args
+            .windows(2)
+            .any(|w| w == ["-c:v", "h264_videotoolbox"]));
+        assert!(vt_args.windows(2).any(|w| w[0] == "-q:v"));
+        assert!(!vt_args.iter().any(|a| a == "-preset"));
+        assert!(!vt_args.iter().any(|a| a == "-crf"));
+        assert!(vt_args.windows(2).any(|w| w == ["-threads", "4"]));
+
+        // VAAPI: injects -vaapi_device, -vf format=nv12,hwupload, -qp, omits -preset and -pix_fmt
+        task.output.hw_accel = HwAccelKind::Vaapi;
+        let va_caps = HardwareCaps {
+            h264: vec!["h264_vaapi".into()],
+            hevc: vec![],
+            av1: vec![],
+            vaapi_device: Some("/dev/dri/renderD129".into()),
+        };
+        let va_args =
+            build_ffmpeg_args_with_exec_options(&task, &va_caps, false, None, None, None, None);
+        assert!(va_args
+            .windows(2)
+            .any(|w| w == ["-vaapi_device", "/dev/dri/renderD129"]));
+        assert!(va_args.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
+        assert!(va_args.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
+        assert!(va_args
+            .windows(2)
+            .any(|w| w == ["-vf", "format=nv12,hwupload"]));
+        assert!(va_args.windows(2).any(|w| w == ["-qp", "23"]));
+        assert!(!va_args.iter().any(|a| a == "-preset"));
+        assert!(!va_args.iter().any(|a| a == "-pix_fmt"));
+        assert!(!va_args.iter().any(|a| a == "-threads"));
     }
 }

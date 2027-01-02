@@ -10,7 +10,7 @@ pub mod task;
 
 pub use config::{
     resolve_output_path, AppConfig, CollisionPolicy, HistoryEntry, OutputNamingPolicy,
-    PostQueueAction, ThemeMode, ToolPaths,
+    PostQueueAction, ProcessPriority, ThemeMode, ToolPaths,
 };
 pub use edit::{
     AudioEffectSpec, AudioMixSpec, CompressionSpec, CropSpec, EditSpec, RotateMode, ScaleSpec,
