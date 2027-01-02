@@ -222,7 +222,7 @@ jobs:
             dist/media-conv-${{ needs.build.outputs.version }}-portable-x64.zip
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.build.outputs.tag }}
           target_commitish: ${{ github.sha }}
