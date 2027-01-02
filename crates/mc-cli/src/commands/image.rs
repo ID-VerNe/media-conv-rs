@@ -51,6 +51,7 @@ pub async fn cmd_image(args: &[String]) -> Result<()> {
         quality,
         crop,
         rotate_deg,
+        ..Default::default()
     };
 
     convert_image("ffmpeg", &input, &output, &opts).await?;

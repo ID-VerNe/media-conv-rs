@@ -6,7 +6,8 @@ use crate::state::{AppState, ImageItem, PREVIEW_REFRESH_INTERVAL};
 use crate::theme::SemanticPalette;
 use crate::worker::{WorkerBridge, WorkerCommand};
 use eframe::egui::{self, RichText, Ui};
-use mc_media_tools::{ImageConvertOptions, OutputImageFormat};
+use mc_core::CollisionPolicy;
+use mc_media_tools::{ImageConvertOptions, ImageResizeMode, OutputImageFormat};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -30,16 +31,33 @@ fn ensure_image_preview(state: &mut AppState) {
     let output_dir = PathBuf::from(state.images.output_dir.trim());
     let ext = state.images.format.extension();
     let policy = state.settings.collision_policy;
-    let preview = preview_output_paths(
-        state.images.inputs.iter().map(|row| {
-            (
-                crate::worker::image_target(&output_dir, &row.input, ext),
-                true,
-            )
-        }),
-        policy,
-    );
+    let raw_targets: Vec<PathBuf> = state
+        .images
+        .inputs
+        .iter()
+        .map(|row| crate::worker::image_target(&output_dir, &row.input, ext))
+        .collect();
+    let mut preview = preview_output_paths(raw_targets.iter().cloned().map(|p| (p, true)), policy);
+    let collisions: Vec<bool> = if policy == CollisionPolicy::Overwrite {
+        raw_targets
+            .iter()
+            .map(|target| {
+                state
+                    .images
+                    .inputs
+                    .iter()
+                    .any(|src| mc_queue::same_path(target, &src.input))
+            })
+            .collect()
+    } else {
+        vec![false; raw_targets.len()]
+    };
+    if policy == CollisionPolicy::Overwrite {
+        let protected_count = collisions.iter().filter(|&&c| c).count();
+        preview.0 = preview.0.max(protected_count);
+    }
     state.images.cached_preview = preview;
+    state.images.cached_collisions = collisions;
     state.images.cached_policy = policy;
     state.images.cached_output_dir = state.images.output_dir.clone();
     state.images.cached_format = state.images.format;
@@ -194,12 +212,40 @@ pub(super) fn render(
                     ui.label(label);
                     super::text_field(ui, value, 70., label);
                 }
+                if !state.images.width.trim().is_empty() && !state.images.height.trim().is_empty() {
+                    ui.radio_value(
+                        &mut state.images.resize_mode,
+                        ImageResizeMode::Fit,
+                        lang.text("等比缩放", "Fit"),
+                    );
+                    ui.radio_value(
+                        &mut state.images.resize_mode,
+                        ImageResizeMode::CropToFill,
+                        lang.text("居中裁切", "Crop to fill"),
+                    );
+                    ui.radio_value(
+                        &mut state.images.resize_mode,
+                        ImageResizeMode::Stretch,
+                        lang.text("拉伸填充", "Stretch"),
+                    );
+                }
             });
 
-            ui.add(
+            let supports_quality = state.images.format.supports_quality();
+            ui.add_enabled(
+                supports_quality,
                 egui::Slider::new(&mut state.images.quality, 1..=100)
                     .text(tr(lang, "images.quality")),
             );
+            if !supports_quality {
+                ui.label(
+                    RichText::new(lang.text(
+                        "当前格式为无损或不支持质量参数，已忽略质量设置。",
+                        "This format is lossless or does not use a quality setting.",
+                    ))
+                    .color(palette.text_muted),
+                );
+            }
         });
     });
 
@@ -219,9 +265,12 @@ pub(super) fn render(
         tr(lang, "status.failed"),
         lang.text("跳过", "Skipped")
     ));
-    let dimensions = [&state.images.width, &state.images.height]
-        .iter()
-        .all(|v| v.trim().is_empty() || v.trim().parse::<u32>().is_ok_and(|n| n > 0));
+    let parsed_w = state.images.width.trim().parse::<u32>().ok();
+    let parsed_h = state.images.height.trim().parse::<u32>().ok();
+    let dimensions = (state.images.width.trim().is_empty() || parsed_w.is_some_and(|n| n > 0))
+        && (state.images.height.trim().is_empty() || parsed_h.is_some_and(|n| n > 0));
+    let ico_oversize = state.images.format == OutputImageFormat::Ico
+        && (parsed_w.is_some_and(|w| w > 256) || parsed_h.is_some_and(|h| h > 256));
     if !dimensions {
         ui.colored_label(
             palette.status_danger,
@@ -230,8 +279,16 @@ pub(super) fn render(
                 "Use positive dimensions or leave blank.",
             ),
         );
+    } else if ico_oversize {
+        ui.colored_label(
+            palette.status_danger,
+            lang.text(
+                "ICO 图标最大尺寸为 256×256 像素。",
+                "ICO supports at most 256×256 pixels.",
+            ),
+        );
     }
-    let ready = dimensions && !busy && !output_dir.as_os_str().is_empty();
+    let ready = dimensions && !ico_oversize && !busy && !output_dir.as_os_str().is_empty();
     let mut run_all = false;
     let mut retry = false;
     let mut one = None;
@@ -257,13 +314,6 @@ pub(super) fn render(
         }
     });
     if let Some(e) = &state.images.error {
-        ui.colored_label(
-            palette.status_danger,
-            lang.text(
-                "无法创建输出目录，请更换目录。",
-                "Cannot create the output folder. Choose another folder.",
-            ),
-        );
         super::diagnostic(ui, lang, e);
     }
     ensure_image_projections(state);
@@ -280,6 +330,7 @@ pub(super) fn render(
             .show_rows(ui, IMAGE_ROW_HEIGHT, total_rows, |ui, row_range| {
                 let visible = &state.images.cached_visible_indices;
                 let paths = &state.images.cached_preview.1;
+                let collisions = &state.images.cached_collisions;
                 let labels = &state.images.cached_input_labels;
                 let inputs = &state.images.inputs;
                 for vis_idx in row_range {
@@ -296,6 +347,17 @@ pub(super) fn render(
                                     _ => &paths[i],
                                 };
                                 ui.add(egui::Label::new(format!("→ {}", path.display())).wrap());
+                                if state.settings.collision_policy == CollisionPolicy::Overwrite
+                                    && collisions.get(i).copied().unwrap_or(false)
+                                {
+                                    ui.colored_label(
+                                        palette.status_warning,
+                                        lang.text(
+                                            "覆盖模式下目标与输入文件相同，执行时将被拒绝。",
+                                            "Overwrite mode cannot overwrite an input file; this item will fail.",
+                                        ),
+                                    );
+                                }
                                 if row.pending {
                                     ui.label(tr(lang, "status.waiting"));
                                 } else {
@@ -319,13 +381,6 @@ pub(super) fn render(
                                             ui.label(super::skipped(lang));
                                         }
                                         Some(Err(e)) => {
-                                            ui.colored_label(
-                                                palette.status_danger,
-                                                lang.text(
-                                                    "转换失败。请检查图片是否可读，或更换图片。",
-                                                    "Conversion failed. Check or replace this image.",
-                                                ),
-                                            );
                                             super::diagnostic(ui, lang, e);
                                         }
                                         None => {}
@@ -382,9 +437,14 @@ pub(super) fn render(
     if run_all || retry || one.is_some() {
         let opts = ImageConvertOptions {
             format: state.images.format,
-            width: state.images.width.trim().parse().ok(),
-            height: state.images.height.trim().parse().ok(),
-            quality: Some(state.images.quality),
+            width: parsed_w,
+            height: parsed_h,
+            resize_mode: state.images.resize_mode,
+            quality: state
+                .images
+                .format
+                .supports_quality()
+                .then_some(state.images.quality),
             crop: None,
             rotate_deg: state.images.rotate_deg,
         };

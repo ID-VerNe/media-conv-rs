@@ -1,5 +1,5 @@
 //! UI ownership of queue runs and request-scoped results.
-use crate::state::{AppState, StreamProbe, UiTaskItem};
+use crate::state::{AppState, StandaloneJob, StreamProbe, UiTaskItem};
 use crate::worker::{Export, UiEvent, WorkerBridge, WorkerCommand};
 use mc_core::{ConversionTask, TaskState};
 use mc_queue::{QueueEvent, SchedulerConfig};
@@ -75,7 +75,7 @@ impl AppState {
         let request = Uuid::new_v4();
         self.exporting.insert(self.view, request);
         self.exported.remove(&self.view);
-        self.queue.last_single.remove(&self.view);
+        self.queue.standalone_last.remove(&self.view);
         worker.send(WorkerCommand::Export {
             view: self.view,
             request,
@@ -86,17 +86,18 @@ impl AppState {
         });
     }
     pub fn start_single(&mut self, worker: &WorkerBridge, task: ConversionTask) {
-        if self.queue.run.is_some() {
+        if self.queue.standalone_active.is_some() {
             return;
         }
-        self.queue.last_single.insert(self.view, task.id);
-        self.exported.remove(&self.view);
-        self.tasks.push(UiTaskItem {
+        let run = Uuid::new_v4();
+        let view = self.view;
+        self.exported.remove(&view);
+        let item = UiTaskItem {
             id: task.id,
             inputs: task.inputs.clone(),
             output_path: task.output_path.clone(),
             preset_id: task.output.container.clone(),
-            state: TaskState::Idle,
+            state: TaskState::Waiting,
             percent: 0.,
             speed: None,
             eta_secs: None,
@@ -108,9 +109,34 @@ impl AppState {
             saved_tracks: None,
             crop_to_fill: task.crop_to_fill,
             verifying: false,
+        };
+        self.queue.standalone_last.insert(view, item.clone());
+        self.queue.standalone_active = Some(StandaloneJob { run, view, item });
+        worker.send(WorkerCommand::RunStandalone {
+            run,
+            task: Box::new(task),
+            config: SchedulerConfig {
+                max_concurrency: 1,
+                collision_policy: self.settings.collision_policy,
+                post_action: self.settings.post_action,
+                ..Default::default()
+            },
+            caps: self.settings.hw_caps.clone().unwrap_or_default(),
         });
-        self.queue.invalidate_all();
-        self.start(worker, vec![task]);
+    }
+    pub fn cancel_standalone(&mut self, worker: &WorkerBridge) {
+        if let Some(slot) = &mut self.queue.standalone_active {
+            if matches!(
+                slot.item.state,
+                TaskState::Running | TaskState::Waiting | TaskState::Paused
+            ) {
+                slot.item.state = TaskState::Cancelling;
+                self.queue
+                    .standalone_last
+                    .insert(slot.view, slot.item.clone());
+                worker.send(WorkerCommand::CancelStandalone(slot.run));
+            }
+        }
     }
     pub fn start(&mut self, worker: &WorkerBridge, tasks: Vec<ConversionTask>) {
         if self.queue.run.is_some() || tasks.is_empty() {
@@ -270,6 +296,102 @@ impl AppState {
                     self.queue.summary = None;
                 }
                 self.queue.invalidate_all();
+            }
+            Standalone(run, ev)
+                if self
+                    .queue
+                    .standalone_active
+                    .as_ref()
+                    .is_some_and(|s| s.run == run) =>
+            {
+                if let Some(slot) = &mut self.queue.standalone_active {
+                    let t = &mut slot.item;
+                    match ev {
+                        QueueEvent::OutputPath { task_id, path } if t.id == task_id => {
+                            if t.state != TaskState::Idle && !t.state.is_terminal() {
+                                t.output_path = path;
+                            }
+                        }
+                        QueueEvent::StateChanged {
+                            task_id,
+                            state,
+                            error,
+                        } if t.id == task_id => {
+                            if !(t.state == TaskState::Idle
+                                || t.state.is_terminal()
+                                || (t.state == TaskState::Cancelling && !state.is_terminal()))
+                            {
+                                t.state = state;
+                                t.error = error;
+                                t.verifying = false;
+                                if state == TaskState::Finished {
+                                    t.percent = 100.;
+                                }
+                                if state.is_terminal() {
+                                    t.speed = None;
+                                    t.eta_secs = None;
+                                }
+                            }
+                        }
+                        QueueEvent::Progress(p)
+                            if t.id == p.task_id && t.state == TaskState::Running =>
+                        {
+                            t.verifying = false;
+                            t.percent = p.percent.min(99.);
+                            t.speed = p.speed;
+                            t.eta_secs = p.eta_secs;
+                        }
+                        QueueEvent::Verifying { task_id }
+                            if t.id == task_id && t.state == TaskState::Running =>
+                        {
+                            t.verifying = true;
+                        }
+                        QueueEvent::RetryingSoftware { task_id, .. }
+                            if t.id == task_id && t.state == TaskState::Running =>
+                        {
+                            t.verifying = false;
+                            t.percent = 0.;
+                            t.speed = None;
+                            t.eta_secs = None;
+                        }
+                        _ => {}
+                    }
+                    self.queue
+                        .standalone_last
+                        .insert(slot.view, slot.item.clone());
+                }
+            }
+            StandaloneEnded(run, job)
+                if self
+                    .queue
+                    .standalone_active
+                    .as_ref()
+                    .is_some_and(|s| s.run == run) =>
+            {
+                if let Some(mut slot) = self.queue.standalone_active.take() {
+                    slot.item.output_path = job.output_path;
+                    let final_state = if job.state.is_terminal() {
+                        job.state
+                    } else {
+                        TaskState::Failed
+                    };
+                    let final_err = if job.state.is_terminal() {
+                        job.last_error
+                    } else {
+                        Some("worker stopped".into())
+                    };
+                    if !slot.item.state.is_terminal() {
+                        slot.item.state = final_state;
+                        slot.item.error = final_err;
+                    }
+                    if slot.item.state == TaskState::Finished {
+                        slot.item.percent = 100.;
+                    }
+                    slot.item.verifying = false;
+                    slot.item.speed = None;
+                    slot.item.eta_secs = None;
+                    self.queue.standalone_last.insert(slot.view, slot.item);
+                }
             }
             StreamsProbed { request, result } => self.finish_stream_probe(request, result),
             MetadataLoaded(id, input, result) => self.metadata.finish(id, input, result),

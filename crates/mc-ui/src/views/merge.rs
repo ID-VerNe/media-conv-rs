@@ -41,7 +41,12 @@ pub(super) fn render(
     palette: &SemanticPalette,
 ) {
     let lang = state.settings.lang;
-    let running = state.queue.run.is_some();
+    let running = state
+        .queue
+        .standalone_active
+        .as_ref()
+        .is_some_and(|s| s.view == crate::state::AppView::Merge);
+    let standalone_busy = state.queue.standalone_active.is_some();
 
     state.merge.retain_active_probes();
     for (request, input) in state.merge.take_unprobed_paths() {
@@ -266,13 +271,14 @@ pub(super) fn render(
         );
     });
     if !running && (changed || old_output != state.merge.output_path) {
-        state.queue.last_single.remove(&state.view);
+        state.queue.standalone_last.remove(&state.view);
     }
     super::destination(ui, state, &state.merge.output_path);
     ui.add_space(6.0);
 
-    let can_run =
-        !running && state.merge.inputs.len() >= 2 && !state.merge.output_path.trim().is_empty();
+    let can_run = !standalone_busy
+        && state.merge.inputs.len() >= 2
+        && !state.merge.output_path.trim().is_empty();
     ui.horizontal(|ui| {
         if ui
             .add_enabled(can_run, accent_button(tr(lang, "action.run"), palette))
@@ -288,10 +294,8 @@ pub(super) fn render(
             task.source = TaskSource::Merge;
             state.start_single(worker, task);
         }
-        if !can_run {
-            let hint = if running {
-                tr(lang, "merge.hint_running")
-            } else if state.merge.inputs.len() < 2 {
+        if !can_run && !standalone_busy {
+            let hint = if state.merge.inputs.len() < 2 {
                 tr(lang, "merge.hint_need_clips")
             } else {
                 tr(lang, "merge.hint_need_output")
@@ -299,4 +303,7 @@ pub(super) fn render(
             ui.label(RichText::new(hint).small().color(palette.text_muted));
         }
     });
+    if standalone_busy {
+        super::standalone_busy_notice(ui, state, worker, palette);
+    }
 }

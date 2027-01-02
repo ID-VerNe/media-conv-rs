@@ -60,14 +60,33 @@ pub(super) fn render(
                 ui.end_row();
 
                 let label = tr(lang, "settings.concurrency");
-                ui.label(label);
-                super::named(
-                    ui.add_enabled(
-                        state.queue.run.is_none(),
-                        egui::DragValue::new(&mut state.settings.max_concurrency).range(1..=16),
-                    ),
-                    label,
-                );
+                let caption = ui.label(label);
+                let mut open_queue = false;
+                ui.horizontal_wrapped(|ui| {
+                    super::named(
+                        ui.add_enabled(
+                            state.queue.run.is_none(),
+                            egui::DragValue::new(&mut state.settings.max_concurrency).range(1..=16),
+                        )
+                        .labelled_by(caption.id),
+                        label,
+                    );
+                    if state.queue.run.is_some() {
+                        ui.colored_label(
+                            palette.status_warning,
+                            lang.text(
+                                "批量队列运行中，并发数暂不可改。",
+                                "Locked while the batch queue is running.",
+                            ),
+                        );
+                        if ui.button(lang.text("查看队列", "View queue")).clicked() {
+                            open_queue = true;
+                        }
+                    }
+                });
+                if open_queue {
+                    state.navigate(crate::state::AppView::Convert);
+                }
                 ui.end_row();
 
                 ui.label(tr(lang, "settings.hw_accel"));
@@ -149,19 +168,17 @@ pub(super) fn render(
                 ui.end_row();
 
                 let label = tr(lang, "settings.output_dir");
-                ui.label(label);
+                let caption = ui.label(label);
                 ui.horizontal(|ui| {
-                    super::text_field(ui, &mut state.settings.output_dir, 300., label);
-                    let browse = super::named(
-                        ui.button(tr(lang, "action.browse")),
-                        format!("{} {label}", tr(lang, "action.browse")),
+                    super::path_picker_controls(
+                        ui,
+                        lang,
+                        label,
+                        caption.id,
+                        &mut state.settings.output_dir,
+                        300.,
+                        super::Picker::Folder,
                     );
-                    if browse.clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            state.settings.output_dir = dir.to_string_lossy().into_owned();
-                        }
-                        browse.request_focus();
-                    }
                 });
                 ui.end_row();
             });

@@ -104,59 +104,121 @@ pub fn render_bottom_status(
     palette: &SemanticPalette,
 ) {
     let lang = state.settings.lang;
-    let active = state.queue.run.is_some() && state.view != AppView::Convert;
-    if (state.status_message.is_empty() || state.view != AppView::Settings) && !active {
+    let batch_active = state.queue.run.is_some() && state.view != AppView::Convert;
+    let standalone_active = state.queue.standalone_active.is_some();
+    let has_status = !state.status_message.is_empty();
+    if !has_status && !batch_active && !standalone_active {
         return;
     }
     egui::TopBottomPanel::bottom("status_bar")
         .frame(bar_frame(palette, egui::Margin::symmetric(14, 4)))
         .show(ctx, |ui| {
-            if state.view == AppView::Settings && !state.status_message.is_empty() {
+            if has_status {
                 ui.label(&state.status_message);
             }
-            if active {
+            if batch_active {
+                let mut running = 0usize;
+                let mut waiting = 0usize;
+                let mut finished = 0usize;
+                let mut first_active_id = None;
+                for t in &state.tasks {
+                    match t.state {
+                        TaskState::Running | TaskState::Cancelling => {
+                            running += 1;
+                            if first_active_id.is_none() {
+                                first_active_id = Some(t.id);
+                            }
+                        }
+                        TaskState::Waiting | TaskState::Paused => {
+                            waiting += 1;
+                            if first_active_id.is_none() {
+                                first_active_id = Some(t.id);
+                            }
+                        }
+                        TaskState::Finished => finished += 1,
+                        _ => {}
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
-                    let current = state.tasks.iter().enumerate().find(|(_, t)| {
-                        matches!(
-                            t.state,
-                            TaskState::Running
-                                | TaskState::Waiting
-                                | TaskState::Paused
-                                | TaskState::Cancelling
-                        )
-                    });
-                    if let Some((index, t)) = current {
-                        let id = t.id;
-                        let view = ui.button(lang.text("查看队列", "View queue")).clicked();
-                        let task_label = format!(
-                            "#{} · {} {:.0}%",
-                            index + 1,
-                            task_status_badge(lang, t, palette).0,
-                            t.percent
-                        );
-                        ui.label(&task_label);
-                        if named(
-                            ui.add_enabled(
-                                t.state != TaskState::Cancelling,
-                                egui::Button::new(format!(
-                                    "{} #{}",
-                                    tr(lang, "action.cancel"),
-                                    index + 1
-                                )),
-                            ),
-                            format!(
-                                "{} {task_label} {}",
-                                tr(lang, "action.cancel"),
-                                t.output_path.display()
-                            ),
-                        )
-                        .clicked()
-                        {
-                            state.cancel(worker, id, false);
-                        }
-                        if view {
+                    ui.label(lang.text(
+                        &format!(
+                            "批量队列 · 运行 {running} · 等待 {waiting} · 完成 {finished}"
+                        ),
+                        &format!(
+                            "Batch queue · Running {running} · Waiting {waiting} · Finished {finished}"
+                        ),
+                    ));
+                    if ui.button(lang.text("查看队列", "View queue")).clicked() {
+                        if let Some(id) = first_active_id {
                             state.show_queue_task(id);
+                        } else {
+                            state.navigate(AppView::Convert);
                         }
+                    }
+                    let pause_label = if state.queue_paused {
+                        lang.text("恢复队列", "Resume queue")
+                    } else {
+                        lang.text("暂停派发", "Pause dispatch")
+                    };
+                    if named(
+                        ui.add_enabled(!state.queue.clearing, egui::Button::new(pause_label)),
+                        pause_label,
+                    )
+                    .clicked()
+                    {
+                        state.queue_paused = !state.queue_paused;
+                        worker.send(if state.queue_paused {
+                            crate::worker::WorkerCommand::PauseAll
+                        } else {
+                            crate::worker::WorkerCommand::ResumeAll
+                        });
+                    }
+                    let cancel_all = lang.text("取消全部", "Cancel all");
+                    if named(
+                        ui.add_enabled(!state.queue.clearing, egui::Button::new(cancel_all)),
+                        cancel_all,
+                    )
+                    .clicked()
+                    {
+                        for t in &mut state.tasks {
+                            if matches!(
+                                t.state,
+                                TaskState::Running | TaskState::Waiting | TaskState::Paused
+                            ) {
+                                t.state = TaskState::Cancelling;
+                            }
+                        }
+                        state.queue.invalidate_all();
+                        worker.send(crate::worker::WorkerCommand::CancelAll);
+                    }
+                });
+            }
+            if let Some(slot) = state.queue.standalone_active.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    let view_label = tr(lang, slot.view.i18n_key());
+                    let (badge, color) = task_status_badge(lang, &slot.item, palette);
+                    ui.colored_label(
+                        color,
+                        format!("{view_label} · {badge} {:.0}%", slot.item.percent),
+                    );
+                    if state.view != slot.view
+                        && ui
+                            .button(lang.text("前往页面", "Open view"))
+                            .clicked()
+                    {
+                        state.navigate(slot.view);
+                    }
+                    let cancel_label = tr(lang, "action.cancel");
+                    if named(
+                        ui.add_enabled(
+                            slot.item.state != TaskState::Cancelling,
+                            egui::Button::new(cancel_label),
+                        ),
+                        format!("{cancel_label} {view_label}"),
+                    )
+                    .clicked()
+                    {
+                        state.cancel_standalone(worker);
                     }
                 });
             }
@@ -225,26 +287,24 @@ pub fn render_main_view(
                         AppView::Presets => presets::render(ui, state, palette),
                         AppView::Settings => settings::render(ui, state, worker, palette),
                     }
-                    if let Some(&id) = state.queue.last_single.get(&state.view) {
-                        if let Some(t) = state.tasks.iter().find(|t| t.id == id) {
-                            let (badge, color) = task_status_badge(l, t, palette);
-                            ui.colored_label(
-                                color,
-                                format!(
-                                    "{} · {badge} {:.0}%",
-                                    l.text("上次提交", "Last submission"),
-                                    t.percent
-                                ),
-                            );
-                            ui.label(t.output_path.display().to_string());
-                            if let Some(e) = &t.error {
-                                diagnostic(ui, l, e);
-                            }
-                            if matches!(t.state, TaskState::Finished | TaskState::Skipped)
-                                && ui.button(tr(l, "action.reveal")).clicked()
-                            {
-                                reveal_file_in_os(&t.output_path);
-                            }
+                    if let Some(t) = state.queue.standalone_last.get(&state.view).cloned() {
+                        let (badge, color) = task_status_badge(l, &t, palette);
+                        ui.colored_label(
+                            color,
+                            format!(
+                                "{} · {badge} {:.0}%",
+                                l.text("上次提交", "Last submission"),
+                                t.percent
+                            ),
+                        );
+                        ui.label(t.output_path.display().to_string());
+                        if let Some(e) = &t.error {
+                            diagnostic(ui, l, e);
+                        }
+                        if matches!(t.state, TaskState::Finished | TaskState::Skipped)
+                            && ui.button(tr(l, "action.reveal")).clicked()
+                        {
+                            reveal_file_in_os(&t.output_path);
                         }
                     }
                     if state.exporting.contains_key(&state.view) {
@@ -356,12 +416,15 @@ fn named_combo(response: egui::Response, label: impl Into<String>, value: &str) 
     named(response, label);
 }
 
-/// egui 0.31 advertises editable text through UIA, but TextEdit does not
-/// consume AccessKit's SetValue. Route it through the same validation, dirty
-/// tracking and source-change handling as typing and native file selection.
-fn text_field(ui: &mut Ui, value: &mut String, width: f32, label: &str) -> egui::Response {
+fn text_field_inner(
+    ui: &mut Ui,
+    value: &mut String,
+    width: f32,
+    label: &str,
+) -> (egui::Response, bool) {
     use egui::accesskit::{Action, ActionData};
     let mut field = ui.add(egui::TextEdit::singleline(&mut *value).desired_width(width));
+    let mut set_value_applied = false;
     if field.enabled() && ui.memory(|m| m.allows_interaction(field.layer_id)) {
         ui.ctx()
             .accesskit_node_builder(field.id, |node| node.add_action(Action::SetValue));
@@ -372,6 +435,7 @@ fn text_field(ui: &mut Ui, value: &mut String, width: f32, label: &str) -> egui:
                         value.clear();
                         value.push_str(text);
                         field.mark_changed();
+                        set_value_applied = true;
                     }
                 }
             }
@@ -380,7 +444,73 @@ fn text_field(ui: &mut Ui, value: &mut String, width: f32, label: &str) -> egui:
             ui.ctx().request_repaint();
         }
     }
-    named(field, label)
+    (named(field, label), set_value_applied)
+}
+
+/// egui 0.31 advertises editable text through UIA, but TextEdit does not
+/// consume AccessKit's SetValue. Route it through the same validation, dirty
+/// tracking and source-change handling as typing and native file selection.
+fn text_field(ui: &mut Ui, value: &mut String, width: f32, label: &str) -> egui::Response {
+    text_field_inner(ui, value, width, label).0
+}
+
+pub(super) fn path_picker_controls(
+    ui: &mut Ui,
+    lang: Lang,
+    label: &str,
+    caption_id: egui::Id,
+    value: &mut String,
+    width: f32,
+    kind: Picker,
+) -> egui::Response {
+    path_picker_controls_inner(ui, lang, label, caption_id, value, width, kind).0
+}
+
+fn path_picker_controls_inner(
+    ui: &mut Ui,
+    lang: Lang,
+    label: &str,
+    caption_id: egui::Id,
+    value: &mut String,
+    width: f32,
+    kind: Picker,
+) -> (egui::Response, bool) {
+    let (mut field, mut committed) = text_field_inner(ui, value, width, label);
+    field = field.labelled_by(caption_id);
+    let browse = named(
+        ui.button(tr(lang, "action.browse")),
+        format!("{} {label}", tr(lang, "action.browse")),
+    );
+    if browse.clicked() {
+        let dialog = rfd::FileDialog::new();
+        let picked = match kind {
+            Picker::Open => dialog.pick_file(),
+            Picker::Save => dialog.save_file(),
+            Picker::Folder => dialog.pick_folder(),
+        };
+        browse.request_focus();
+        if let Some(p) = picked {
+            *value = p.to_string_lossy().into_owned();
+            field.mark_changed();
+            committed = true;
+        }
+    }
+    (field, committed)
+}
+
+pub(super) fn path_picker_row_with_commit(
+    ui: &mut Ui,
+    lang: Lang,
+    label: &str,
+    value: &mut String,
+    kind: Picker,
+) -> (egui::Response, bool) {
+    ui.horizontal(|ui| {
+        let caption = ui.label(label);
+        let width = (ui.available_width() - 104.0).max(100.0);
+        path_picker_controls_inner(ui, lang, label, caption.id, value, width, kind)
+    })
+    .inner
 }
 
 pub(super) fn path_picker_row(
@@ -393,26 +523,45 @@ pub(super) fn path_picker_row(
     ui.horizontal(|ui| {
         let caption = ui.label(label);
         let width = (ui.available_width() - 104.0).max(100.0);
-        let field = text_field(ui, value, width, label).labelled_by(caption.id);
-        let browse = named(
-            ui.button(tr(lang, "action.browse")),
-            format!("{} {label}", tr(lang, "action.browse")),
-        );
-        if browse.clicked() {
-            let dialog = rfd::FileDialog::new();
-            let picked = match kind {
-                Picker::Open => dialog.pick_file(),
-                Picker::Save => dialog.save_file(),
-                Picker::Folder => dialog.pick_folder(),
-            };
-            browse.request_focus();
-            if let Some(p) = picked {
-                *value = p.to_string_lossy().into_owned();
-            }
-        }
-        field
+        path_picker_controls(ui, lang, label, caption.id, value, width, kind)
     })
     .inner
+}
+
+pub(super) fn standalone_busy_notice(
+    ui: &mut Ui,
+    state: &mut AppState,
+    worker: &WorkerBridge,
+    palette: &SemanticPalette,
+) {
+    let Some(slot) = state.queue.standalone_active.clone() else {
+        return;
+    };
+    let lang = state.settings.lang;
+    let source = tr(lang, slot.view.i18n_key());
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(
+            palette.status_warning,
+            lang.text(
+                &format!("当前正在执行「{source}」独立任务，完成后或取消后可开始新任务。"),
+                &format!(
+                    "A standalone job from {source} is running. Wait for it to finish or cancel it."
+                ),
+            ),
+        );
+        if state.view != slot.view && ui.button(lang.text("前往页面", "Open view")).clicked() {
+            state.navigate(slot.view);
+        }
+        if ui
+            .add_enabled(
+                slot.item.state != TaskState::Cancelling,
+                egui::Button::new(tr(lang, "action.cancel")),
+            )
+            .clicked()
+        {
+            state.cancel_standalone(worker);
+        }
+    });
 }
 
 pub(super) fn preview_output_paths(
@@ -572,6 +721,12 @@ fn diagnostic(ui: &mut Ui, l: Lang, detail: &str) {
         l.text(
             "已有任务正在写入，请等待完成或取消后重试。",
             "Wait for the current job to finish or cancel it before retrying.",
+        )
+        .into()
+    } else if detail.contains("ICO dimensions") || detail.contains("256x256") {
+        l.text(
+            "ICO 图标的宽和高都不能超过 256 像素。请缩小尺寸或改用其他格式。",
+            "ICO width and height must be 256 px or smaller. Reduce dimensions or pick another format.",
         )
         .into()
     } else if detail.contains("failed to spawn") || detail.contains("program not found") {
