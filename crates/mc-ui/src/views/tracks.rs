@@ -4,10 +4,23 @@ use crate::i18n::{tr, Lang};
 use crate::state::{SavedTracks, StreamProbe};
 use crate::worker::{WorkerBridge, WorkerCommand};
 use eframe::egui::{self, Ui};
-use mc_core::{AudioCodec, MediaInfo, OutputSpec, StreamSelection, VideoCodec};
+use mc_core::{
+    AudioCodec, MediaInfo, OutputSpec, StreamSelection, SubtitleSpec, SubtitleStyleSpec, VideoCodec,
+};
 use mc_ffmpeg::{check_subtitle_compatibility, SubtitleIncompatibility};
 use std::path::Path;
 use uuid::Uuid;
+
+pub(super) const SUBTITLE_ENCODINGS: &[&str] = &[
+    "",
+    "UTF-8",
+    "Windows-1252",
+    "ISO-8859-1",
+    "GB18030",
+    "Shift-JIS",
+    "Big5",
+    "EUC-KR",
+];
 
 pub(super) struct TrackPicker<'a> {
     pub input: &'a Path,
@@ -19,10 +32,11 @@ pub(super) struct TrackPicker<'a> {
     pub speed: Option<f64>,
     pub default_collapsed: bool,
     pub strip_metadata: &'a mut bool,
+    pub external_subtitle: Option<&'a mut Option<SubtitleSpec>>,
 }
 
 impl TrackPicker<'_> {
-    pub fn show(self, ui: &mut Ui, lang: Lang, worker: &WorkerBridge) {
+    pub fn show(mut self, ui: &mut Ui, lang: Lang, worker: &WorkerBridge) {
         let selected = self.selection;
         let video_enabled = self.output.video_codec != VideoCodec::None;
         let audio_enabled = self.output.audio_codec != AudioCodec::None;
@@ -115,6 +129,9 @@ impl TrackPicker<'_> {
                         ui.label(format!("{} {}", tr(lang, key), ids.join(", ")));
                     }
                 }
+                if let Some(index) = selected.burn_subtitle_index {
+                    ui.label(format!("{} #{index}", tr(lang, "tracks.burned_in")));
+                }
                 if super::named(ui.button(tr(lang, "tracks.reset")), name("tracks.reset")).clicked()
                 {
                     *selected = StreamSelection::default();
@@ -126,7 +143,46 @@ impl TrackPicker<'_> {
                     }
                 }
             }
+            if video_enabled {
+                if let Some(ext_sub) = self.external_subtitle.as_deref_mut() {
+                    if ext_sub.is_none() {
+                        let ext_label = tr(lang, "tracks.external_sub");
+                        if super::named(
+                            ui.button(ext_label),
+                            format!("{ext_label} {input_display}"),
+                        )
+                        .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Subtitles", &["srt", "ass", "ssa", "vtt"])
+                                .pick_file()
+                            {
+                                *ext_sub = Some(SubtitleSpec {
+                                    path,
+                                    burn_in: false,
+                                    offset_ms: None,
+                                    char_encoding: None,
+                                    style: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         });
+
+        if video_enabled {
+            if let Some(ext_sub) = self.external_subtitle.as_deref_mut() {
+                render_external_subtitle_controls(
+                    ui,
+                    lang,
+                    self.input,
+                    &input_display,
+                    ext_sub,
+                    selected,
+                );
+            }
+        }
 
         let info = match self.probe {
             StreamProbe::Ready(info) if !collapsed => info,
@@ -302,65 +358,110 @@ impl TrackPicker<'_> {
                                 }
                                 None => format!("{section} {label} {input_display}"),
                             };
-                            if track_checkbox(
-                                ui,
-                                &mut selected.subtitle_indices,
-                                s.index,
-                                &label,
-                                a11y_label,
-                                enabled,
-                            ) {
-                                if !selected.subtitle_indices.contains(&s.index) {
-                                    if selected.default_subtitle_stream == Some(s.index) {
-                                        selected.default_subtitle_stream = None;
-                                    }
-                                    selected
-                                        .forced_subtitle_streams
-                                        .retain(|&idx| idx != s.index);
-                                }
-                                edited = true;
-                            }
-                            if selected.subtitle_indices.contains(&s.index) {
-                                let is_def = selected.default_subtitle_stream == Some(s.index);
-                                let def_badge = tr(lang, "tracks.badge_default");
-                                if super::named(
-                                    ui.selectable_label(is_def, format!("[{def_badge}]")),
-                                    format!("{def_badge} {section} #{} {input_display}", s.index),
-                                )
-                                .clicked()
-                                {
-                                    selected.default_subtitle_stream =
-                                        if is_def { None } else { Some(s.index) };
-                                    edited = true;
-                                }
-                                let is_forced = selected.forced_subtitle_streams.contains(&s.index);
-                                let forced_badge = tr(lang, "tracks.badge_forced");
-                                if super::named(
-                                    ui.selectable_label(is_forced, format!("[{forced_badge}]")),
-                                    format!(
-                                        "{forced_badge} {section} #{} {input_display}",
-                                        s.index
-                                    ),
-                                )
-                                .clicked()
-                                {
-                                    if is_forced {
+                            ui.horizontal_wrapped(|ui| {
+                                if track_checkbox(
+                                    ui,
+                                    &mut selected.subtitle_indices,
+                                    s.index,
+                                    &label,
+                                    a11y_label,
+                                    enabled,
+                                ) {
+                                    if selected.subtitle_indices.contains(&s.index) {
+                                        if selected.burn_subtitle_index == Some(s.index) {
+                                            selected.burn_subtitle_index = None;
+                                        }
+                                    } else {
+                                        if selected.default_subtitle_stream == Some(s.index) {
+                                            selected.default_subtitle_stream = None;
+                                        }
                                         selected
                                             .forced_subtitle_streams
                                             .retain(|&idx| idx != s.index);
-                                    } else {
-                                        selected.forced_subtitle_streams.push(s.index);
                                     }
                                     edited = true;
                                 }
-                            }
-                            if let Some(reason) = reason_text {
-                                ui.label(
-                                    egui::RichText::new(format!("({reason})"))
-                                        .size(11.5)
-                                        .color(ui.visuals().weak_text_color()),
+                                if selected.subtitle_indices.contains(&s.index) {
+                                    let is_def = selected.default_subtitle_stream == Some(s.index);
+                                    let def_badge = tr(lang, "tracks.badge_default");
+                                    if super::named(
+                                        ui.selectable_label(is_def, format!("[{def_badge}]")),
+                                        format!(
+                                            "{def_badge} {section} #{} {input_display}",
+                                            s.index
+                                        ),
+                                    )
+                                    .clicked()
+                                    {
+                                        selected.default_subtitle_stream =
+                                            if is_def { None } else { Some(s.index) };
+                                        edited = true;
+                                    }
+                                    let is_forced =
+                                        selected.forced_subtitle_streams.contains(&s.index);
+                                    let forced_badge = tr(lang, "tracks.badge_forced");
+                                    if super::named(
+                                        ui.selectable_label(is_forced, format!("[{forced_badge}]")),
+                                        format!(
+                                            "{forced_badge} {section} #{} {input_display}",
+                                            s.index
+                                        ),
+                                    )
+                                    .clicked()
+                                    {
+                                        if is_forced {
+                                            selected
+                                                .forced_subtitle_streams
+                                                .retain(|&idx| idx != s.index);
+                                        } else {
+                                            selected.forced_subtitle_streams.push(s.index);
+                                        }
+                                        edited = true;
+                                    }
+                                }
+                                let is_burned = selected.burn_subtitle_index == Some(s.index);
+                                let burn_text = if is_burned {
+                                    tr(lang, "tracks.burned_in")
+                                } else {
+                                    tr(lang, "tracks.burn_in")
+                                };
+                                let burn_a11y = format!(
+                                    "{} {label} {input_display}",
+                                    tr(lang, "tracks.burn_in")
                                 );
-                            }
+                                if super::named(
+                                    ui.selectable_label(is_burned, burn_text),
+                                    burn_a11y,
+                                )
+                                .clicked()
+                                {
+                                    if is_burned {
+                                        selected.burn_subtitle_index = None;
+                                    } else {
+                                        selected.burn_subtitle_index = Some(s.index);
+                                        selected.subtitle_indices.retain(|i| *i != s.index);
+                                        if selected.default_subtitle_stream == Some(s.index) {
+                                            selected.default_subtitle_stream = None;
+                                        }
+                                        selected
+                                            .forced_subtitle_streams
+                                            .retain(|&idx| idx != s.index);
+                                        if let Some(Some(ext)) =
+                                            self.external_subtitle.as_deref_mut()
+                                        {
+                                            ext.burn_in = false;
+                                        }
+                                    }
+                                    edited = true;
+                                }
+                                if let Some(reason) = reason_text {
+                                    ui.label(
+                                        egui::RichText::new(format!("({reason})"))
+                                            .size(11.5)
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                }
+                            });
                         }
                     },
                 );
@@ -412,6 +513,207 @@ impl TrackPicker<'_> {
         }
         render_mediainfo_drawer(ui, lang, self.input, info);
     }
+}
+
+fn render_external_subtitle_controls(
+    ui: &mut Ui,
+    lang: Lang,
+    input: &Path,
+    input_display: &str,
+    ext_sub: &mut Option<SubtitleSpec>,
+    selected: &mut StreamSelection,
+) {
+    let mut clear = false;
+    if let Some(sub) = ext_sub.as_mut() {
+        ui.push_id(("ext_sub", input), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let file_name = sub
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                ui.label(format!("{}: {file_name}", tr(lang, "tracks.external_sub")));
+                let burn_label = tr(lang, "edit.burn_sub");
+                if super::named(
+                    ui.checkbox(&mut sub.burn_in, burn_label),
+                    format!("{burn_label} {input_display}"),
+                )
+                .changed()
+                    && sub.burn_in
+                {
+                    selected.burn_subtitle_index = None;
+                }
+                let offset_label = tr(lang, "edit.sub_offset_ms");
+                ui.label(offset_label);
+                let mut offset_val = sub.offset_ms.unwrap_or(0);
+                if super::named(
+                    ui.add(
+                        egui::DragValue::new(&mut offset_val)
+                            .speed(50)
+                            .range(-3_600_000..=3_600_000)
+                            .suffix(" ms"),
+                    ),
+                    format!("{offset_label} {input_display}"),
+                )
+                .changed()
+                {
+                    sub.offset_ms = (offset_val != 0).then_some(offset_val);
+                }
+                let enc_label = tr(lang, "edit.sub_encoding");
+                let enc_caption = ui.label(enc_label);
+                let mut enc = sub.char_encoding.clone().unwrap_or_default();
+                let current_enc = if enc.is_empty() {
+                    tr(lang, "edit.sub_encoding_auto").to_string()
+                } else {
+                    enc.clone()
+                };
+                super::accessible_combo(
+                    ui,
+                    ("ext_sub_enc", input),
+                    format!("{enc_label} {input_display}"),
+                    &current_enc,
+                    Some(110.0),
+                    Some(enc_caption.id),
+                    |ui| {
+                        for &opt in SUBTITLE_ENCODINGS {
+                            let opt_label = if opt.is_empty() {
+                                tr(lang, "edit.sub_encoding_auto")
+                            } else {
+                                opt
+                            };
+                            if ui
+                                .selectable_value(&mut enc, opt.to_string(), opt_label)
+                                .changed()
+                            {
+                                sub.char_encoding = (!enc.is_empty()).then(|| enc.clone());
+                            }
+                        }
+                    },
+                );
+                let clear_label = tr(lang, "tracks.clear_external_sub");
+                if super::named(
+                    ui.button(clear_label),
+                    format!("{clear_label} {input_display}"),
+                )
+                .clicked()
+                {
+                    clear = true;
+                }
+            });
+            if sub.burn_in {
+                egui::CollapsingHeader::new(tr(lang, "edit.sub_style"))
+                    .id_salt(("ext_sub_style", input))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let mut enabled = sub.style.is_some();
+                        if ui
+                            .checkbox(&mut enabled, tr(lang, "edit.sub_style_enable"))
+                            .changed()
+                        {
+                            sub.style = enabled.then(SubtitleStyleSpec::default);
+                        }
+                        if let Some(style) = sub.style.as_mut() {
+                            render_subtitle_style_editor(ui, lang, ("ext_style", input), style);
+                        }
+                    });
+            }
+        });
+    }
+    if clear {
+        *ext_sub = None;
+    }
+}
+
+pub(super) fn render_subtitle_style_editor(
+    ui: &mut Ui,
+    lang: Lang,
+    id_salt: impl std::hash::Hash,
+    style: &mut SubtitleStyleSpec,
+) {
+    ui.push_id(id_salt, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let font_label = tr(lang, "edit.sub_font");
+            ui.label(font_label);
+            super::text_field(ui, &mut style.font_name, 120.0, font_label);
+
+            let size_label = tr(lang, "edit.sub_font_size");
+            ui.label(size_label);
+            super::named(
+                ui.add(egui::DragValue::new(&mut style.font_size).range(8..=120)),
+                size_label,
+            );
+
+            let align_label = tr(lang, "edit.sub_alignment");
+            ui.label(align_label);
+            super::named(
+                ui.add(egui::DragValue::new(&mut style.alignment).range(1..=9)),
+                align_label,
+            );
+
+            let margin_label = tr(lang, "edit.sub_margin_v");
+            ui.label(margin_label);
+            super::named(
+                ui.add(egui::DragValue::new(&mut style.margin_v).range(0..=500)),
+                margin_label,
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            let primary_label = tr(lang, "edit.sub_primary_color");
+            ui.label(primary_label);
+            super::text_field(ui, &mut style.primary_colour, 92.0, primary_label);
+
+            let outline_color_label = tr(lang, "edit.sub_outline_color");
+            ui.label(outline_color_label);
+            super::text_field(ui, &mut style.outline_colour, 92.0, outline_color_label);
+
+            let back_label = tr(lang, "edit.sub_back_color");
+            ui.label(back_label);
+            let mut back_c = style.back_colour.clone().unwrap_or_default();
+            if super::text_field(ui, &mut back_c, 92.0, back_label).changed() {
+                let trimmed = back_c.trim();
+                style.back_colour = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut style.bold, tr(lang, "edit.sub_bold"));
+            ui.checkbox(&mut style.italic, tr(lang, "edit.sub_italic"));
+            ui.checkbox(&mut style.underline, tr(lang, "edit.sub_underline"));
+
+            let outline_label = tr(lang, "edit.sub_outline");
+            ui.label(outline_label);
+            super::named(
+                ui.add(
+                    egui::DragValue::new(&mut style.outline)
+                        .speed(0.1)
+                        .range(0.0..=10.0),
+                ),
+                outline_label,
+            );
+
+            let shadow_label = tr(lang, "edit.sub_shadow");
+            ui.label(shadow_label);
+            super::named(
+                ui.add(
+                    egui::DragValue::new(&mut style.shadow)
+                        .speed(0.1)
+                        .range(0.0..=10.0),
+                ),
+                shadow_label,
+            );
+
+            let border_label = tr(lang, "edit.sub_border_style");
+            ui.label(border_label);
+            let mut border = style.border_style.unwrap_or(1);
+            if super::named(
+                ui.add(egui::DragValue::new(&mut border).range(1..=4)),
+                border_label,
+            )
+            .changed()
+            {
+                style.border_style = Some(border);
+            }
+        });
+    });
 }
 
 fn subtitle_reason_text(lang: Lang, reason: SubtitleIncompatibility) -> &'static str {
@@ -1015,5 +1317,90 @@ mod tests {
         assert!(all_text.contains("6ch"), "{all_text}");
         assert!(all_text.contains("5.1(side)"), "{all_text}");
         assert!(all_text.contains("192 kbps"), "{all_text}");
+    }
+
+    #[test]
+    fn embedded_bitmap_burn_in_and_external_subtitle_controls_are_mutually_exclusive() {
+        let ctx = egui::Context::default();
+        let worker = WorkerBridge::spawn(ctx.clone());
+        let mut state = AppState::default();
+        state.settings.lang = Lang::EnUs;
+        state.add_files(vec!["bluray.mkv".into()]);
+        let info = mc_ffmpeg::parse_ffprobe_json(
+            Path::new("bluray.mkv"),
+            br#"{
+                "streams":[
+                    {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080},
+                    {"index":1,"codec_type":"audio","codec_name":"aac"},
+                    {"index":2,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle","tags":{"language":"eng"}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        state.tasks[0].stream_probe = StreamProbe::Ready(info);
+        // Attach an external subtitle with burn_in initially enabled.
+        state.tasks[0].edit.subtitle = Some(SubtitleSpec {
+            path: "notes.srt".into(),
+            burn_in: true,
+            offset_ms: Some(500),
+            char_encoding: Some("Windows-1252".into()),
+            style: Some(SubtitleStyleSpec::default()),
+        });
+
+        let frame = |state: &mut AppState, events| {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 760.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                let palette = state.settings.theme.palette();
+                crate::views::render_main_view(ctx, state, &worker, &palette);
+            })
+        };
+        let click = |state: &mut AppState, exact_or_prefix: &str| {
+            let output = frame(state, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == exact_or_prefix => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing control: {exact_or_prefix}"));
+            for pressed in [true, false] {
+                frame(
+                    state,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+
+        // Clicking embedded Burn-in on bitmap subtitle #2 must work even in MP4 and clear external burn_in.
+        click(&mut state, tr(Lang::EnUs, "tracks.burn_in"));
+        assert_eq!(state.tasks[0].edit.streams.burn_subtitle_index, Some(2));
+        assert!(!state.tasks[0].edit.subtitle.as_ref().unwrap().burn_in);
+
+        // Clicking Burn subtitles into video on external subtitle must clear embedded burn_subtitle_index.
+        click(&mut state, tr(Lang::EnUs, "edit.burn_sub"));
+        assert_eq!(state.tasks[0].edit.streams.burn_subtitle_index, None);
+        assert!(state.tasks[0].edit.subtitle.as_ref().unwrap().burn_in);
+
+        // Clicking Clear removes the external subtitle.
+        click(&mut state, tr(Lang::EnUs, "tracks.clear_external_sub"));
+        assert!(state.tasks[0].edit.subtitle.is_none());
     }
 }

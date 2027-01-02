@@ -823,6 +823,7 @@ pub(super) fn render(
                                     speed: t.edit.speed,
                                     default_collapsed: false,
                                     strip_metadata: &mut t.edit.strip_metadata,
+                                    external_subtitle: Some(&mut t.edit.subtitle),
                                 }
                                 .show(ui, l, worker);
                             }

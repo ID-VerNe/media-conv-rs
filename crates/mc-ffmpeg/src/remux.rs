@@ -46,9 +46,10 @@ pub fn filter_media_info_for_task(
         } else {
             filtered.audio_streams.truncate(1);
         }
-        filtered
-            .subtitle_streams
-            .retain(|s| selection.subtitle_indices.contains(&s.index));
+        filtered.subtitle_streams.retain(|s| {
+            selection.subtitle_indices.contains(&s.index)
+                && selection.burn_subtitle_index != Some(s.index)
+        });
     }
     filtered
 }

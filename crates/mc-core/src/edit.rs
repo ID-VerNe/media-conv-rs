@@ -1,7 +1,7 @@
 //! Editing, compression, audio effect, subtitle style, and watermark specs.
 
 use crate::default_true;
-use crate::media::StreamSelection;
+use crate::media::{StreamSelection, VideoCodec};
 use crate::task::CoreError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -72,11 +72,20 @@ pub struct ScaleSpec {
     pub keep_aspect: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SubtitleSpec {
     pub path: PathBuf,
     /// When true, burn into video frames (forces video re-encode).
     pub burn_in: bool,
+    /// Optional timing offset in milliseconds (positive delays, negative advances).
+    #[serde(default)]
+    pub offset_ms: Option<i64>,
+    /// Optional character encoding for external text subtitles (e.g. `UTF-8`, `Windows-1252`).
+    #[serde(default)]
+    pub char_encoding: Option<String>,
+    /// Optional ASS style overrides applied when burning in subtitles.
+    #[serde(default)]
+    pub style: Option<SubtitleStyleSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,7 +98,7 @@ pub struct WatermarkSpec {
 }
 
 /// Text watermark parameters for FFmpeg `drawtext` overlay.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextWatermarkSpec {
     pub text: String,
     pub font_path: Option<PathBuf>,
@@ -108,7 +117,7 @@ pub struct TextWatermarkSpec {
 }
 
 /// ASS-compatible subtitle styling modeled on `LoadMedias.WS_SUBTITLE_PROPERTIES`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubtitleStyleSpec {
     pub font_name: String,
     pub font_size: u16,
@@ -116,6 +125,9 @@ pub struct SubtitleStyleSpec {
     pub outline_colour: String,
     #[serde(default)]
     pub back_colour: Option<String>,
+    /// Optional ASS BorderStyle override (1 = outline + shadow, 3/4 = opaque box).
+    #[serde(default)]
+    pub border_style: Option<u8>,
     #[serde(default)]
     pub bold: bool,
     #[serde(default)]
@@ -140,6 +152,7 @@ impl Default for SubtitleStyleSpec {
             primary_colour: "&H00FFFFFF".into(),
             outline_colour: "&H00000000".into(),
             back_colour: None,
+            border_style: None,
             bold: false,
             italic: false,
             underline: false,
@@ -165,7 +178,12 @@ pub struct EditSpec {
     /// Linear volume multiplier (0.0..=5.0).
     pub volume: Option<f64>,
     pub subtitle: Option<SubtitleSpec>,
+    /// Optional ASS style overrides for burned-in embedded text subtitles.
+    #[serde(default)]
+    pub embedded_subtitle_style: Option<SubtitleStyleSpec>,
     pub watermark: Option<WatermarkSpec>,
+    #[serde(default)]
+    pub text_watermark: Option<TextWatermarkSpec>,
     #[serde(default)]
     pub strip_audio: bool,
     #[serde(default)]
@@ -173,13 +191,43 @@ pub struct EditSpec {
 }
 
 impl EditSpec {
+    /// Returns `true` when either an embedded subtitle stream or an external
+    /// subtitle file is configured for hard burn-in.
+    pub fn has_subtitle_burn_in(&self) -> bool {
+        self.streams.burn_subtitle_index.is_some()
+            || self.subtitle.as_ref().is_some_and(|s| s.burn_in)
+    }
+
+    /// Returns `true` when both an embedded subtitle stream and an external
+    /// subtitle file are simultaneously selected for burn-in.
+    pub fn has_conflicting_subtitle_burn_in(&self) -> bool {
+        self.streams.burn_subtitle_index.is_some()
+            && self.subtitle.as_ref().is_some_and(|s| s.burn_in)
+    }
+
+    /// Validate subtitle burn-in guardrails against the target video codec.
+    pub fn validate_subtitle_burn_in(&self, video_codec: VideoCodec) -> Result<(), CoreError> {
+        if self.has_conflicting_subtitle_burn_in() {
+            return Err(CoreError::InvalidParameter(
+                "cannot burn in both an embedded subtitle stream and an external subtitle file; choose at most one".into(),
+            ));
+        }
+        if self.has_subtitle_burn_in() && video_codec == VideoCodec::None {
+            return Err(CoreError::InvalidParameter(
+                "cannot burn in subtitles when video is disabled (audio-only preset)".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn requires_video_reencode(&self) -> bool {
         self.crop.is_some()
             || self.scale.is_some()
             || self.rotate != RotateMode::None
             || is_speed_changed(self.speed)
-            || self.subtitle.as_ref().map(|s| s.burn_in).unwrap_or(false)
+            || self.has_subtitle_burn_in()
             || self.watermark.is_some()
+            || self.text_watermark.is_some()
     }
 
     pub fn requires_audio_reencode(&self) -> bool {
@@ -294,9 +342,37 @@ mod tests {
         edit.subtitle = Some(SubtitleSpec {
             path: PathBuf::from("sub.srt"),
             burn_in: false,
+            ..Default::default()
         });
         assert!(!edit.requires_video_reencode());
         edit.subtitle.as_mut().unwrap().burn_in = true;
+        assert!(edit.requires_video_reencode());
+
+        // Embedded burn-in forces video re-encode and conflicts with external burn-in.
+        edit.streams.burn_subtitle_index = Some(3);
+        assert!(edit.has_conflicting_subtitle_burn_in());
+        assert!(edit.validate_subtitle_burn_in(VideoCodec::H264).is_err());
+
+        edit.subtitle = None;
+        assert!(!edit.has_conflicting_subtitle_burn_in());
+        assert!(edit.requires_video_reencode());
+        assert!(edit.validate_subtitle_burn_in(VideoCodec::H264).is_ok());
+        assert!(edit.validate_subtitle_burn_in(VideoCodec::Copy).is_ok());
+        assert!(edit.validate_subtitle_burn_in(VideoCodec::None).is_err());
+
+        // Text watermark forces video re-encode.
+        edit.streams.burn_subtitle_index = None;
+        assert!(!edit.requires_video_reencode());
+        edit.text_watermark = Some(TextWatermarkSpec {
+            text: "Watermark".into(),
+            font_path: None,
+            font_size: 24,
+            color: "#FFFFFF".into(),
+            x: 16,
+            y: 16,
+            opacity: 1.0,
+            shadow: false,
+        });
         assert!(edit.requires_video_reencode());
     }
 

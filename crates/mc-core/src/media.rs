@@ -246,6 +246,9 @@ pub struct StreamSelection {
     /// Explicit chapter mapping override (`Some(true)` -> copy chapters, `Some(false)` -> strip).
     #[serde(default)]
     pub preserve_chapters: Option<bool>,
+    /// Optional absolute ffprobe index of a single embedded subtitle stream to burn in.
+    #[serde(default)]
+    pub burn_subtitle_index: Option<u32>,
 }
 
 impl StreamSelection {
@@ -257,6 +260,7 @@ impl StreamSelection {
             && self.default_subtitle_stream.is_none()
             && self.forced_subtitle_streams.is_empty()
             && self.preserve_chapters.is_none()
+            && self.burn_subtitle_index.is_none()
     }
 }
 
