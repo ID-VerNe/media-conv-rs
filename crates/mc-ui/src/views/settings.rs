@@ -194,6 +194,77 @@ pub(super) fn render(
                     );
                 });
                 ui.end_row();
+
+                let naming_label = tr(lang, "settings.naming_template");
+                let naming_caption = ui.label(naming_label);
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let edit = super::named(
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut state.settings.output_naming.template,
+                                )
+                                .desired_width(260.0),
+                            )
+                            .labelled_by(naming_caption.id),
+                            naming_label,
+                        );
+                        let _ = edit;
+                        for token in ["{stem}", "{preset}", "{ext}", "{width}x{height}"] {
+                            if super::named(
+                                ui.small_button(token),
+                                format!("{naming_label} {token}"),
+                            )
+                            .clicked()
+                            {
+                                state.settings.output_naming.template.push_str(token);
+                            }
+                        }
+                    });
+                    let preview_name = state.settings.output_naming.render(
+                        "sample_clip",
+                        "mp4-h264",
+                        "mp4",
+                        Some((1920, 1080)),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {preview_name}",
+                            tr(lang, "settings.naming_preview")
+                        ))
+                        .size(11.5)
+                        .color(palette.text_muted),
+                    );
+                });
+                ui.end_row();
+
+                ui.label(tr(lang, "settings.disk_guard"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.focus_checkbox(
+                        &mut state.settings.pause_on_low_disk_space,
+                        tr(lang, "settings.disk_guard"),
+                    );
+                    let min_label = tr(lang, "settings.min_free_space");
+                    let min_caption = ui.label(min_label);
+                    super::named(
+                        ui.add_enabled(
+                            state.settings.pause_on_low_disk_space,
+                            egui::DragValue::new(&mut state.settings.min_free_space_mb)
+                                .range(0..=100_000)
+                                .suffix(" MiB"),
+                        )
+                        .labelled_by(min_caption.id),
+                        min_label,
+                    );
+                });
+                ui.end_row();
+
+                ui.label(tr(lang, "settings.check_updates_startup"));
+                ui.focus_checkbox(
+                    &mut state.settings.check_updates_on_startup,
+                    tr(lang, "settings.check_updates_startup"),
+                );
+                ui.end_row();
             });
     });
 
@@ -210,10 +281,22 @@ pub(super) fn render(
             .iter()
             .any(|t| t.state == mc_core::TaskState::Idle);
     }
+    if previous.output_naming != state.settings.output_naming {
+        state.queue.pending_naming = state
+            .tasks
+            .iter()
+            .any(|t| t.state == mc_core::TaskState::Idle);
+    }
     if state.queue.pending_dir {
         ui.label(lang.text(
             "回到格式转换页，选择是否更新就绪任务的输出目录。",
             "Return to Convert to choose whether to update ready tasks.",
+        ));
+    }
+    if state.queue.pending_naming {
+        ui.label(lang.text(
+            "回到格式转换页，选择是否按新命名模板更新就绪任务。",
+            "Return to Convert to choose whether to apply the new naming template to ready tasks.",
         ));
     }
     ui.label(lang.text(
@@ -231,7 +314,11 @@ pub(super) fn render(
 
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        if ui.focus_button(tr(lang, "action.save_settings")).clicked() {
+        if ui
+            .focus_button(tr(lang, "action.save_settings"))
+            .on_hover_text(super::shortcuts::shortcut_hint("S"))
+            .clicked()
+        {
             match state.save_config() {
                 Ok(p) => {
                     state.settings.saved = state.settings.config();
@@ -262,7 +349,10 @@ pub(super) fn render(
 
     ui.add_space(10.0);
     card_frame(palette, 12).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        let mut do_check = false;
+        let mut do_download: Option<(String, String)> = None;
+        let mut do_dismiss = false;
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(tr(lang, "settings.update_panel")).strong());
             ui.label(format!(
                 "{}: {}",
@@ -271,35 +361,142 @@ pub(super) fn render(
             ));
             if ui
                 .focus_add_enabled(
-                    !state.settings.checking_update,
+                    !state.settings.update.checking,
                     egui::Button::new(tr(lang, "action.check_updates")),
                 )
                 .clicked()
             {
-                worker.send(WorkerCommand::CheckUpdates);
-                state.settings.checking_update = true;
-                state.settings.update_status = None;
+                do_check = true;
             }
         });
-        if state.settings.checking_update {
-            ui.label(lang.text("正在检查更新…", "Checking for updates…"));
-        } else if let Some(result) = &state.settings.update_status {
-            let msg = match result {
-                Ok((version, true)) => {
-                    format!("{} {version}", lang.text("有新版本", "Update available"))
+        if state.settings.update.checking {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(lang.text("正在检查更新…", "Checking for updates…"));
+            });
+        } else if let Some(release) = state.settings.update.release.clone() {
+            let ver = release.tag_name.trim_start_matches('v');
+            let status_msg = if state.settings.update.newer {
+                format!("{} v{ver}", lang.text("有新版本", "Update available"))
+            } else {
+                format!("{} v{ver}", lang.text("已是最新版本", "Up to date"))
+            };
+            let status_color = if state.settings.update.newer {
+                palette.status_info
+            } else {
+                palette.text_secondary
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(status_msg).size(12.0).color(status_color));
+                let safe_url = mc_update::validate_release_html_url(&release.html_url)
+                    .unwrap_or_else(|| mc_update::UpdateEndpoints::default().releases_page);
+                ui.hyperlink_to(tr(lang, "update.open_release"), safe_url);
+            });
+            if state.settings.update.newer && !state.settings.update.dismissed {
+                if let Some(notes) = release.body.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ui.collapsing(tr(lang, "update.release_notes"), |ui| {
+                        ui.add(egui::Label::new(notes).wrap());
+                    });
                 }
-                Ok((version, false)) => {
-                    format!("{} {version}", lang.text("已是最新版本", "Up to date"))
+                let preferred_asset = release
+                    .assets
+                    .iter()
+                    .find(|a| {
+                        let lower = a.name.to_ascii_lowercase();
+                        lower.ends_with(".exe") || lower.ends_with(".msi")
+                    })
+                    .or_else(|| release.assets.first());
+                let writing = state.is_writing();
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(asset) = preferred_asset {
+                        let dl_label = tr(lang, "update.download_install");
+                        if ui
+                            .focus_add_enabled(
+                                !state.settings.update.downloading && !writing,
+                                egui::Button::new(dl_label),
+                            )
+                            .clicked()
+                        {
+                            do_download =
+                                Some((asset.browser_download_url.clone(), asset.name.clone()));
+                        }
+                    }
+                    if ui.focus_button(tr(lang, "update.dismiss")).clicked() {
+                        do_dismiss = true;
+                    }
+                    if state.settings.update.downloading {
+                        ui.spinner();
+                        ui.label(lang.text("正在下载安装包…", "Downloading installer…"));
+                    } else if writing {
+                        ui.colored_label(
+                            palette.status_warning,
+                            lang.text(
+                                "请等待当前转换完成后再安装更新。",
+                                "Wait for active jobs to finish before installing.",
+                            ),
+                        );
+                    }
+                });
+                if let Some(downloaded) = state.settings.update.downloaded_path.clone() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            palette.status_success,
+                            format!(
+                                "{}: {}",
+                                lang.text("已下载安装包", "Installer downloaded"),
+                                downloaded.display()
+                            ),
+                        );
+                        if !writing {
+                            #[cfg(windows)]
+                            {
+                                let launch = lang.text("启动安装程序", "Launch installer");
+                                if ui.focus_button(launch).clicked() {
+                                    match mc_update::launch_installer(&downloaded) {
+                                        Ok(()) => {
+                                            ui.ctx()
+                                                .send_viewport_cmd(egui::ViewportCommand::Close);
+                                        }
+                                        Err(e) => {
+                                            state.status_message = format!(
+                                                "{}: {e}",
+                                                lang.text(
+                                                    "无法启动安装程序",
+                                                    "Failed to launch installer"
+                                                )
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if ui.focus_button(tr(lang, "action.reveal")).clicked() {
+                                super::reveal_file_in_os(&downloaded);
+                            }
+                        }
+                    });
                 }
-                Err(e) => format!(
-                    "{}: {e}",
+            }
+        }
+        if let Some(err) = &state.settings.update.error {
+            ui.colored_label(
+                palette.status_danger,
+                format!(
+                    "{}: {err}",
                     lang.text(
                         "检查更新失败，请检查网络",
-                        "Check your connection and retry"
+                        "Update check failed. Check your connection"
                     )
                 ),
-            };
-            ui.label(RichText::new(msg).size(12.0).color(palette.text_secondary));
+            );
+        }
+        if do_check {
+            state.check_updates(worker, true);
+        }
+        if let Some((url, name)) = do_download {
+            state.download_update(worker, url, name);
+        }
+        if do_dismiss {
+            state.dismiss_update();
         }
     });
 

@@ -5,7 +5,7 @@ use crate::filters::{
 };
 use crate::hw_caps::{select_hwaccel_decode, HardwareCaps};
 use crate::remux::can_lossless_remux_for_selection;
-use crate::streams::{build_stream_map_args, copy_embedded_subtitles};
+use crate::streams::{build_stream_map_args, copy_embedded_subtitles, has_explicit_stream_maps};
 use mc_core::os::{ffmpeg_local_path_lossy, is_safe_ffmpeg_token};
 use mc_core::{AudioCodec, ConversionTask, HwAccelKind, MediaInfo, VideoCodec};
 use std::path::Path;
@@ -25,6 +25,13 @@ fn push_kv(args: &mut Vec<String>, flag: &str, val: impl Into<String>) {
     args.push(val.into());
 }
 
+fn container_supports_chapters(container: &str) -> bool {
+    matches!(
+        container.to_ascii_lowercase().as_str(),
+        "mkv" | "mp4" | "m4v" | "mov" | "m4a" | "webm" | "ogg" | "opus"
+    )
+}
+
 fn push_stream_maps(
     args: &mut Vec<String>,
     task: &ConversionTask,
@@ -32,7 +39,7 @@ fn push_stream_maps(
     soft_sub_idx: Option<usize>,
 ) {
     let streams = &task.edit.streams;
-    let automatic = streams.is_empty();
+    let automatic = !has_explicit_stream_maps(streams);
     if automatic && !filtered_video && soft_sub_idx.is_none() {
         return;
     }
@@ -502,6 +509,51 @@ pub fn build_ffmpeg_args_with_options(
         push_kv(&mut args, "-map_metadata", "-1");
     }
 
+    // Stream dispositions (only audio/subtitle; never overwrite video attached_pic).
+    if !use_concat_filter {
+        let streams = &task.edit.streams;
+        if audio_enabled
+            && streams.default_audio_stream.is_some()
+            && !streams.audio_indices.is_empty()
+        {
+            for (out_idx, &src_idx) in streams.audio_indices.iter().enumerate() {
+                let disp = if Some(src_idx) == streams.default_audio_stream {
+                    "default"
+                } else {
+                    "0"
+                };
+                push_kv(&mut args, &format!("-disposition:a:{out_idx}"), disp);
+            }
+        }
+        if (streams.default_subtitle_stream.is_some()
+            || !streams.forced_subtitle_streams.is_empty())
+            && !streams.subtitle_indices.is_empty()
+        {
+            for (out_idx, &src_idx) in streams.subtitle_indices.iter().enumerate() {
+                let is_def = Some(src_idx) == streams.default_subtitle_stream;
+                let is_forced = streams.forced_subtitle_streams.contains(&src_idx);
+                let disp = match (is_def, is_forced) {
+                    (true, true) => "default+forced",
+                    (true, false) => "default",
+                    (false, true) => "forced",
+                    (false, false) => "0",
+                };
+                push_kv(&mut args, &format!("-disposition:s:{out_idx}"), disp);
+            }
+        }
+        if !task.is_merge() {
+            match streams.preserve_chapters {
+                Some(true) if container_supports_chapters(&task.output.container) => {
+                    push_kv(&mut args, "-map_chapters", "0");
+                }
+                Some(false) => {
+                    push_kv(&mut args, "-map_chapters", "-1");
+                }
+                _ => {}
+            }
+        }
+    }
+
     if task.output.faststart && matches!(task.output.container.as_str(), "mp4" | "m4a" | "mov") {
         push_kv(&mut args, "-movflags", "+faststart");
     }
@@ -577,6 +629,7 @@ mod tests {
             video_index: Some(2),
             audio_indices: vec![3, 1],
             subtitle_indices: vec![5, 4],
+            ..Default::default()
         };
         task.edit.subtitle = Some(SubtitleSpec {
             path: "extra.srt".into(),
@@ -769,8 +822,12 @@ mod tests {
                 channel_layout: None,
                 bitrate_kbps: Some(128),
                 language: None,
+                title: None,
+                is_default: false,
+                is_forced: false,
             }],
             subtitle_streams: vec![],
+            chapters: vec![],
         };
 
         assert!(merge_uses_concat_filter(&task));
@@ -795,5 +852,45 @@ mod tests {
             .expect("expected -filter_complex for transcode merge");
         assert!(fc.contains("concat=n=2:v=1:a=1"), "got {fc}");
         assert!(fc.contains("scale=1920:1080"), "got {fc}");
+    }
+
+    #[test]
+    fn emits_audio_subtitle_dispositions_and_chapter_mapping() {
+        let mut task = ConversionTask::new(
+            "in.mkv".into(),
+            "out.mkv".into(),
+            sample_output(VideoCodec::H264, AudioCodec::Aac, "mkv"),
+        );
+        task.edit.streams = StreamSelection {
+            video_index: Some(0),
+            audio_indices: vec![1, 2],
+            subtitle_indices: vec![3, 4],
+            default_audio_stream: Some(2),
+            default_subtitle_stream: Some(3),
+            forced_subtitle_streams: vec![3, 4],
+            preserve_chapters: Some(true),
+        };
+        let args = build_ffmpeg_args(&task, &HardwareCaps::default(), false, None);
+        assert!(args.windows(2).any(|w| w == ["-disposition:a:0", "0"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-disposition:a:1", "default"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-disposition:s:0", "default+forced"]));
+        assert!(args.windows(2).any(|w| w == ["-disposition:s:1", "forced"]));
+        assert!(args.windows(2).any(|w| w == ["-map_chapters", "0"]));
+        assert!(!args.iter().any(|a| a.starts_with("-disposition:v:")));
+
+        // Explicit strip chapters
+        task.edit.streams.preserve_chapters = Some(false);
+        let stripped = build_ffmpeg_args(&task, &HardwareCaps::default(), false, None);
+        assert!(stripped.windows(2).any(|w| w == ["-map_chapters", "-1"]));
+
+        // Container without chapter support skips `-map_chapters 0`
+        task.output.container = "wav".into();
+        task.edit.streams.preserve_chapters = Some(true);
+        let wav_args = build_ffmpeg_args(&task, &HardwareCaps::default(), false, None);
+        assert!(!wav_args.iter().any(|a| a == "-map_chapters"));
     }
 }

@@ -94,6 +94,8 @@ pub struct MediaInfo {
     pub video_streams: Vec<VideoStreamInfo>,
     pub audio_streams: Vec<AudioStreamInfo>,
     pub subtitle_streams: Vec<SubtitleStreamInfo>,
+    #[serde(default)]
+    pub chapters: Vec<ChapterInfo>,
 }
 
 impl MediaInfo {
@@ -104,6 +106,15 @@ impl MediaInfo {
     pub fn primary_audio(&self) -> Option<&AudioStreamInfo> {
         self.audio_streams.first()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChapterInfo {
+    pub id: i64,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +138,12 @@ pub struct AudioStreamInfo {
     pub channel_layout: Option<String>,
     pub bitrate_kbps: Option<u32>,
     pub language: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_forced: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +151,12 @@ pub struct SubtitleStreamInfo {
     pub index: u32,
     pub codec_name: String,
     pub language: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_forced: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +170,61 @@ pub struct ProgressUpdate {
     pub eta_secs: Option<f64>,
 }
 
+/// Strategy for selecting audio tracks when applying preset track rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioTrackRule {
+    #[default]
+    KeepAll,
+    PreferredLanguages,
+    FirstOnly,
+    Strip,
+}
+
+/// Strategy for selecting subtitle tracks when applying preset track rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleTrackRule {
+    #[default]
+    KeepAll,
+    PreferredLanguages,
+    ForcedOnly,
+    Strip,
+}
+
+/// Reusable preset-level track selection, disposition, and chapter preservation rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackSelectionRules {
+    #[serde(default)]
+    pub audio_rule: AudioTrackRule,
+    #[serde(default)]
+    pub preferred_audio_languages: Vec<String>,
+    #[serde(default)]
+    pub single_audio_track: bool,
+    #[serde(default)]
+    pub subtitle_rule: SubtitleTrackRule,
+    #[serde(default)]
+    pub preferred_subtitle_languages: Vec<String>,
+    #[serde(default = "default_true")]
+    pub preserve_dispositions: bool,
+    #[serde(default = "default_true")]
+    pub preserve_chapters: bool,
+}
+
+impl Default for TrackSelectionRules {
+    fn default() -> Self {
+        Self {
+            audio_rule: AudioTrackRule::KeepAll,
+            preferred_audio_languages: Vec::new(),
+            single_audio_track: false,
+            subtitle_rule: SubtitleTrackRule::KeepAll,
+            preferred_subtitle_languages: Vec::new(),
+            preserve_dispositions: true,
+            preserve_chapters: true,
+        }
+    }
+}
+
 /// Absolute ffprobe indices in the first input, in the requested output order.
 /// An entirely empty selection leaves FFmpeg's automatic stream selection intact.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +234,18 @@ pub struct StreamSelection {
     pub audio_indices: Vec<u32>,
     #[serde(default)]
     pub subtitle_indices: Vec<u32>,
+    /// Absolute audio stream index to mark as `default` (others cleared to `0`).
+    #[serde(default)]
+    pub default_audio_stream: Option<u32>,
+    /// Absolute subtitle stream index to mark as `default` (others cleared to `0`).
+    #[serde(default)]
+    pub default_subtitle_stream: Option<u32>,
+    /// Absolute subtitle stream indices to mark as `forced`.
+    #[serde(default)]
+    pub forced_subtitle_streams: Vec<u32>,
+    /// Explicit chapter mapping override (`Some(true)` -> copy chapters, `Some(false)` -> strip).
+    #[serde(default)]
+    pub preserve_chapters: Option<bool>,
 }
 
 impl StreamSelection {
@@ -163,6 +253,10 @@ impl StreamSelection {
         self.video_index.is_none()
             && self.audio_indices.is_empty()
             && self.subtitle_indices.is_empty()
+            && self.default_audio_stream.is_none()
+            && self.default_subtitle_stream.is_none()
+            && self.forced_subtitle_streams.is_empty()
+            && self.preserve_chapters.is_none()
     }
 }
 

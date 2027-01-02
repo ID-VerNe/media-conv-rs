@@ -9,6 +9,41 @@ use crate::theme::SemanticPalette;
 use eframe::egui::{self, RichText, Ui};
 use mc_presets::PresetCategory;
 
+pub(super) fn track_rules_summary(lang: Lang, rules: &mc_core::TrackSelectionRules) -> String {
+    let audio = match rules.audio_rule {
+        mc_core::AudioTrackRule::KeepAll => lang.text("保留全部音轨", "Keep all audio").to_string(),
+        mc_core::AudioTrackRule::FirstOnly => {
+            lang.text("仅首条音轨", "First audio only").to_string()
+        }
+        mc_core::AudioTrackRule::PreferredLanguages => format!(
+            "{} ({})",
+            lang.text("音轨语言", "Audio langs"),
+            rules.preferred_audio_languages.join(", ")
+        ),
+        mc_core::AudioTrackRule::Strip => lang.text("移除音轨", "Strip audio").to_string(),
+    };
+    let subs = match rules.subtitle_rule {
+        mc_core::SubtitleTrackRule::KeepAll => {
+            lang.text("保留全部字幕", "Keep all subtitles").to_string()
+        }
+        mc_core::SubtitleTrackRule::Strip => lang.text("移除字幕", "Strip subtitles").to_string(),
+        mc_core::SubtitleTrackRule::PreferredLanguages => format!(
+            "{} ({})",
+            lang.text("字幕语言", "Sub langs"),
+            rules.preferred_subtitle_languages.join(", ")
+        ),
+        mc_core::SubtitleTrackRule::ForcedOnly => {
+            lang.text("仅强制字幕", "Forced subtitles only").to_string()
+        }
+    };
+    let chapters = if rules.preserve_chapters {
+        lang.text("保留章节", "Keep chapters")
+    } else {
+        lang.text("移除章节", "Drop chapters")
+    };
+    format!("{audio} · {subs} · {chapters}")
+}
+
 pub(super) fn render(ui: &mut Ui, state: &mut AppState, palette: &SemanticPalette) {
     let lang = state.settings.lang;
     ui.heading(tr(lang, "presets.title"));
@@ -111,6 +146,17 @@ pub(super) fn render(ui: &mut Ui, state: &mut AppState, palette: &SemanticPalett
                         .size(11.5)
                         .color(palette.text_muted),
                     );
+                    if let Some(rules) = &p.track_rules {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {}",
+                                tr(lang, "presets.detail_track_rules"),
+                                track_rules_summary(lang, rules)
+                            ))
+                            .size(11.5)
+                            .color(palette.text_secondary),
+                        );
+                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let label = tr(lang, "action.apply");
@@ -295,6 +341,13 @@ pub(super) fn confirm(ctx: &egui::Context, state: &mut AppState) {
                         "默认等比补边，可在行内选择裁切。手动尺寸优先。",
                         "Fit and pad by default. Choose crop on the row. Custom sizes take priority.",
                     )
+                ));
+            }
+            if let Some(rules) = &pr.track_rules {
+                ui.label(format!(
+                    "{}: {}",
+                    tr(l, "presets.detail_track_rules"),
+                    track_rules_summary(l, rules)
                 ));
             }
             let row_height = if preview_rows.iter().any(|r| r.keep_custom_size) {

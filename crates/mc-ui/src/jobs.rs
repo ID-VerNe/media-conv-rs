@@ -7,6 +7,36 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 impl AppState {
+    pub fn check_updates(&mut self, worker: &WorkerBridge, manual: bool) {
+        if self.settings.update.checking {
+            return;
+        }
+        self.settings.update.checking = true;
+        if manual {
+            self.settings.update.error = None;
+        }
+        worker.send(WorkerCommand::CheckUpdates { manual });
+    }
+
+    pub fn dismiss_update(&mut self) {
+        if let Some(release) = &self.settings.update.release {
+            let state_path = mc_update::StoragePaths::default_paths().update_state_file();
+            let mut persisted = mc_update::PersistedUpdateState::load(&state_path);
+            persisted.dismiss(&release.tag_name, mc_update::unix_now());
+            let _ = persisted.save(&state_path);
+        }
+        self.settings.update.dismissed = true;
+    }
+
+    pub fn download_update(&mut self, worker: &WorkerBridge, url: String, asset_name: String) {
+        if self.settings.update.downloading {
+            return;
+        }
+        self.settings.update.downloading = true;
+        self.settings.update.error = None;
+        worker.send(WorkerCommand::DownloadUpdate { url, asset_name });
+    }
+
     pub fn probe_tools(&mut self, worker: &WorkerBridge) {
         self.probe_tools_inner(worker, false);
     }
@@ -153,6 +183,8 @@ impl AppState {
                 max_concurrency: 1,
                 collision_policy: self.settings.collision_policy,
                 post_action: self.settings.post_action,
+                min_free_space_mb: self.settings.min_free_space_mb,
+                pause_on_low_disk_space: self.settings.pause_on_low_disk_space,
                 ..Default::default()
             },
             caps: self.settings.hw_caps.clone().unwrap_or_default(),
@@ -199,6 +231,8 @@ impl AppState {
                 max_concurrency: self.settings.max_concurrency,
                 collision_policy: self.settings.collision_policy,
                 post_action: self.settings.post_action,
+                min_free_space_mb: self.settings.min_free_space_mb,
+                pause_on_low_disk_space: self.settings.pause_on_low_disk_space,
                 ..Default::default()
             },
             caps: self.settings.hw_caps.clone().unwrap_or_default(),
@@ -295,6 +329,24 @@ impl AppState {
                         t.speed = None;
                         t.eta_secs = None;
                     }
+                }
+                QueueEvent::LowDiskSpace {
+                    available_mb,
+                    required_mb,
+                    ..
+                } => {
+                    self.queue_paused = true;
+                    self.status_message = l
+                        .text(
+                            &format!(
+                                "磁盘空间不足（剩余 {available_mb} MiB < 阈值 {required_mb} MiB），已自动暂停队列。"
+                            ),
+                            &format!(
+                                "Low disk space ({available_mb} MiB free < {required_mb} MiB required); queue paused."
+                            ),
+                        )
+                        .into();
+                    self.queue.invalidate_all();
                 }
                 QueueEvent::BatchCompleted { .. } => {}
             },
@@ -458,9 +510,41 @@ impl AppState {
                 self.settings.hw_caps = Some(caps);
                 self.settings.tools_status = tools;
             }
-            UpdateChecked(res) => {
-                self.settings.checking_update = false;
-                self.settings.update_status = Some(res);
+            UpdateResult { result, manual } => {
+                self.settings.update.checking = false;
+                if manual {
+                    self.settings.update.manual_checked = true;
+                }
+                match result {
+                    Ok((release, newer)) => {
+                        let state_path =
+                            mc_update::StoragePaths::default_paths().update_state_file();
+                        let persisted = mc_update::PersistedUpdateState::load(&state_path);
+                        let is_dismissed = !manual
+                            && persisted.is_dismissed(&release.tag_name, mc_update::unix_now());
+                        self.settings.update.release = Some(release);
+                        self.settings.update.newer = newer;
+                        self.settings.update.dismissed = is_dismissed;
+                        self.settings.update.error = None;
+                    }
+                    Err(err) => {
+                        if manual {
+                            self.settings.update.error = Some(err);
+                        }
+                    }
+                }
+            }
+            UpdateDownloaded(res) => {
+                self.settings.update.downloading = false;
+                match res {
+                    Ok(path) => {
+                        self.settings.update.downloaded_path = Some(path);
+                        self.settings.update.error = None;
+                    }
+                    Err(err) => {
+                        self.settings.update.error = Some(err);
+                    }
+                }
             }
             PluginInstalled {
                 result,

@@ -1,6 +1,6 @@
 //! Core preset catalog data types and error definitions.
 
-use mc_core::{OutputSpec, ScaleSpec};
+use mc_core::{AudioTrackRule, OutputSpec, ScaleSpec, TrackSelectionRules};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -57,6 +57,8 @@ pub struct Preset {
     pub support_lossless: bool,
     #[serde(default)]
     pub keep_source_params: bool,
+    #[serde(default)]
+    pub track_rules: Option<TrackSelectionRules>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -78,6 +80,15 @@ impl Preset {
                 .scale
                 .as_ref()
                 .is_some_and(|s| s.width.is_none() || s.height.is_none());
+        }
+        if let Some(rules) = &self.track_rules {
+            if rules.audio_rule == AudioTrackRule::Strip {
+                task.edit.strip_audio = true;
+                task.edit.streams.audio_indices.clear();
+            }
+            if task.edit.streams.preserve_chapters.is_none() {
+                task.edit.streams.preserve_chapters = Some(rules.preserve_chapters);
+            }
         }
     }
 }

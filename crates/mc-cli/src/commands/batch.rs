@@ -1,7 +1,9 @@
 //! Batch manifest scheduling and state persistence command.
 
 use crate::args::{collect_positional_after_flags, flag_value, has_flag, parse_opt};
-use crate::commands::convert::{resolve_default_preset, sync_output_container};
+use crate::commands::convert::{
+    apply_naming_template_to_output, resolve_default_preset, sync_output_container,
+};
 use anyhow::{bail, Context, Result};
 use mc_core::{
     AudioCodec, ConversionTask, EditSpec, HwAccelKind, OutputSpec, PostQueueAction, TaskSource,
@@ -147,7 +149,8 @@ enum BatchMode {
 }
 
 fn parse_batch_mode(args: &[String]) -> Result<BatchMode> {
-    let positional = collect_positional_after_flags(args, &["--state", "--concurrency"]);
+    let positional =
+        collect_positional_after_flags(args, &["--state", "--concurrency", "--naming-template"]);
     if positional.len() > 1 {
         bail!(
             "unexpected extra positional arguments: {}",
@@ -219,6 +222,8 @@ pub async fn cmd_batch(args: &[String]) -> Result<()> {
         cfg.post_action = PostQueueAction::OpenOutputFolder;
     }
 
+    let naming_template = flag_value(args, "--naming-template");
+
     let ffmpeg_bin = cfg.ffmpeg_bin.clone();
     let mut scheduler = BatchScheduler::new(cfg, HardwareCaps::default());
 
@@ -227,7 +232,19 @@ pub async fn cmd_batch(args: &[String]) -> Result<()> {
             manifest_path,
             state_path,
         } => {
-            for task in load_manifest_tasks(&manifest_path).await? {
+            for mut task in load_manifest_tasks(&manifest_path).await? {
+                if let Some(tpl) = naming_template {
+                    if let Some(input) = task.inputs.first() {
+                        let preset_id = task.preset_id.as_deref().unwrap_or("custom");
+                        task.output_path = apply_naming_template_to_output(
+                            input,
+                            &task.output_path,
+                            preset_id,
+                            &task.output.container,
+                            Some(tpl),
+                        );
+                    }
+                }
                 scheduler.enqueue(task).await;
             }
             if let Some(ref sp) = state_path {
@@ -295,6 +312,17 @@ pub async fn cmd_batch(args: &[String]) -> Result<()> {
                     }
                     QueueEvent::RetryingSoftware { task_id, reason } => {
                         eprintln!("[{task_id}] retry software: {reason}");
+                    }
+                    QueueEvent::LowDiskSpace {
+                        task_id,
+                        path,
+                        available_mb,
+                        required_mb,
+                    } => {
+                        eprintln!(
+                            "[{task_id}] paused: low disk space at {} ({available_mb} MiB free < {required_mb} MiB required)",
+                            path.display()
+                        );
                     }
                     QueueEvent::BatchCompleted {
                         succeeded,
@@ -484,6 +512,7 @@ fn resolve_manifest_entry(
             scale: task.edit.scale.clone(),
             keep_source_params: false,
             support_lossless: false,
+            track_rules: None,
         };
         for issue in validate_preset(&synthetic) {
             if issue.severity == IssueSeverity::Error {

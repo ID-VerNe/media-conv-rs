@@ -370,22 +370,30 @@ fn render_form(ui: &mut Ui, state: &mut AppState, worker: &WorkerBridge, p: &Sem
             }
         }
     }
+    let shortcut_primary = state.queue.shortcut_primary == Some(AppView::QuickEdit);
+    if shortcut_primary {
+        state.queue.shortcut_primary = None;
+    }
     let origin_index = origin.map(|(i, _)| i);
     super::destination(ui, state, &state.quick_edit.output_path);
-    let apply = origin_index.is_some()
+    let apply = (origin_index.is_some()
         && ui
             .focus_add_enabled(
                 can_apply,
                 egui::Button::new(l.text("应用到原任务", "Apply to original task")),
             )
-            .clicked();
+            .clicked())
+        || (shortcut_primary && origin_index.is_some() && can_apply);
+    let can_copy = state.queue.standalone_active.is_none()
+        && !state.exporting.contains_key(&AppView::QuickEdit);
     let copy = ui
         .focus_add_enabled(
-            state.queue.standalone_active.is_none()
-                && !state.exporting.contains_key(&AppView::QuickEdit),
+            can_copy,
             accent_button(l.text("导出副本", "Export a copy"), p),
         )
-        .clicked();
+        .on_hover_text(super::shortcuts::shortcut_hint("Enter"))
+        .clicked()
+        || (shortcut_primary && origin_index.is_none() && can_copy);
     if state.queue.standalone_active.is_some() {
         super::standalone_busy_notice(ui, state, worker, p);
     }

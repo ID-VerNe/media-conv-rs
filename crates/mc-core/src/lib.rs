@@ -17,10 +17,11 @@ pub use edit::{
     SilenceRemoveSpec, SubtitleSpec, SubtitleStyleSpec, TextWatermarkSpec, TrimSpec, WatermarkSpec,
 };
 pub use media::{
-    AudioCodec, AudioStreamInfo, HwAccelKind, ImageConvertSpec, ImageFormat, MediaInfo,
-    OutputEstimate, OutputSpec, ProgressUpdate, StreamSelection, SubtitleStreamInfo, VideoCodec,
-    VideoStreamInfo,
+    AudioCodec, AudioStreamInfo, AudioTrackRule, ChapterInfo, HwAccelKind, ImageConvertSpec,
+    ImageFormat, MediaInfo, OutputEstimate, OutputSpec, ProgressUpdate, StreamSelection,
+    SubtitleStreamInfo, SubtitleTrackRule, TrackSelectionRules, VideoCodec, VideoStreamInfo,
 };
+pub use os::{available_disk_space, disk_space_info, open_file, DiskSpaceInfo};
 pub use task::{ConversionTask, CoreError, EncodingState, OperationType, TaskSource, TaskState};
 pub use uuid::Uuid;
 

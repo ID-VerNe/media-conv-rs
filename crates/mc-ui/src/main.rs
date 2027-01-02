@@ -41,6 +41,24 @@ impl MediaConvApp {
         let worker = WorkerBridge::spawn(cc.egui_ctx.clone());
         state.probe_tools(&worker);
         state.refresh_settings(&worker);
+        let paths = mc_update::StoragePaths::default_paths();
+        let _ = mc_update::cleanup_old_installers(
+            &paths.updates_dir(),
+            mc_update::current_version(),
+            None,
+        );
+        if state.settings.check_updates_on_startup {
+            let persisted = mc_update::PersistedUpdateState::load(&paths.update_state_file());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let due = persisted.last_checked_at.is_none()
+                || persisted.periodic_check_due(now, 24 * 60 * 60);
+            if due {
+                state.check_updates(&worker, false);
+            }
+        }
         let ipc_rx = ipc_server.map(|srv| srv.start(cc.egui_ctx.clone()));
 
         Self {
@@ -127,10 +145,7 @@ impl eframe::App for MediaConvApp {
         self.drain_ipc_files(ctx);
         // Keep the runtime alive until cancellation has reaped child processes
         // and released temporary files. Let short, non-queue exports finish.
-        let writing = self.state.queue.run.is_some()
-            || self.state.queue.standalone_active.is_some()
-            || self.state.images.busy
-            || !self.state.exporting.is_empty();
+        let writing = self.state.is_writing();
         if writing && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.closing {
@@ -153,6 +168,7 @@ impl eframe::App for MediaConvApp {
             return;
         }
         self.handle_dropped_files(ctx);
+        views::shortcuts::dispatch_shortcuts(ctx, &mut self.state, &self.worker);
 
         let mut theme_changed = self.applied_theme != Some(self.state.settings.theme);
         let palette = self.state.settings.theme.palette();

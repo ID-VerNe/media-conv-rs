@@ -2,10 +2,12 @@
 
 use super::{
     accent_button, accessible_combo, apply_pending_focus, card_frame, card_frame_styled,
-    claim_main_focus, preview_output_paths, FocusUiExt,
+    claim_main_focus, open_file_in_os, preview_output_paths, shortcuts, FocusUiExt,
 };
 use crate::i18n::tr;
-use crate::state::{AppState, FocusTarget, ImageItem, PendingConfirm, PREVIEW_REFRESH_INTERVAL};
+use crate::state::{
+    AppState, AppView, FocusTarget, ImageItem, PendingConfirm, PREVIEW_REFRESH_INTERVAL,
+};
 use crate::theme::SemanticPalette;
 use crate::worker::{WorkerBridge, WorkerCommand};
 use eframe::egui::{self, RichText, Ui};
@@ -122,13 +124,22 @@ pub(super) fn render(
     ui.add_space(8.0);
 
     let busy = state.images.busy;
+    let shortcut_open = state.queue.shortcut_open == Some(AppView::Images);
+    if shortcut_open {
+        state.queue.shortcut_open = None;
+    }
+    let shortcut_primary = state.queue.shortcut_primary == Some(AppView::Images);
+    if shortcut_primary {
+        state.queue.shortcut_primary = None;
+    }
     ui.add_enabled_ui(!busy, |ui| {
         ui.horizontal_wrapped(|ui| {
             let add = tr(lang, "images.add_files");
-            let browse = super::named(ui.button(add), add);
+            let browse =
+                super::named(ui.button(add), add).on_hover_text(shortcuts::shortcut_hint("O"));
             claim_main_focus(state, &browse);
             apply_pending_focus(state, FocusTarget::ImagesAddFiles, &browse);
-            if browse.clicked() {
+            if browse.clicked() || (shortcut_open && !busy) {
                 if let Some(files) = rfd::FileDialog::new().pick_files() {
                     state
                         .images
@@ -329,7 +340,9 @@ pub(super) fn render(
                 ready && !state.images.inputs.is_empty(),
                 accent_button(lang.text("转换全部图片", "Convert all images"), palette),
             )
-            .clicked();
+            .on_hover_text(shortcuts::shortcut_hint("Enter"))
+            .clicked()
+            || (shortcut_primary && ready && !state.images.inputs.is_empty());
         retry = ui
             .focus_add_enabled(
                 ready && failed > 0,
@@ -353,6 +366,7 @@ pub(super) fn render(
     } else {
         let mut remove_idx: Option<(usize, Option<uuid::Uuid>)> = None;
         let mut replaced: Option<(usize, PathBuf)> = None;
+        let mut play_path: Option<PathBuf> = None;
         let total_rows = state.images.cached_visible_indices.len();
         let visible_ids: Vec<uuid::Uuid> = state
             .images
@@ -402,19 +416,30 @@ pub(super) fn render(
                                 } else {
                                     match &row.result {
                                         Some(Ok(Some(path))) => {
-                                            ui.colored_label(
-                                                palette.status_success,
-                                                tr(lang, "status.finished"),
-                                            );
-                                            let reveal = tr(lang, "action.reveal");
-                                            if super::named(
-                                                ui.button(reveal),
-                                                format!("{reveal} {}", path.display()),
-                                            )
-                                            .clicked()
-                                            {
-                                                super::reveal_file_in_os(path);
-                                            }
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.colored_label(
+                                                    palette.status_success,
+                                                    tr(lang, "status.finished"),
+                                                );
+                                                let play = tr(lang, "action.play_open");
+                                                if super::named(
+                                                    ui.button(play),
+                                                    format!("{play} {}", path.display()),
+                                                )
+                                                .clicked()
+                                                {
+                                                    play_path = Some(path.clone());
+                                                }
+                                                let reveal = tr(lang, "action.reveal");
+                                                if super::named(
+                                                    ui.button(reveal),
+                                                    format!("{reveal} {}", path.display()),
+                                                )
+                                                .clicked()
+                                                {
+                                                    super::reveal_file_in_os(path);
+                                                }
+                                            });
                                         }
                                         Some(Ok(None)) => {
                                             ui.label(super::skipped(lang));
@@ -477,6 +502,9 @@ pub(super) fn render(
                     });
                 }
             });
+        if let Some(path) = play_path {
+            open_file_in_os(&path, &mut state.status_message, lang);
+        }
         if let Some((i, path)) = replaced {
             state.images.inputs[i].input = path;
             state.images.inputs[i].result = None;

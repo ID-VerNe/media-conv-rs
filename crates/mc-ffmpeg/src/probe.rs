@@ -2,7 +2,7 @@
 
 use crate::error::FfmpegError;
 use mc_core::os::ffmpeg_local_path;
-use mc_core::{AudioStreamInfo, MediaInfo, SubtitleStreamInfo, VideoStreamInfo};
+use mc_core::{AudioStreamInfo, ChapterInfo, MediaInfo, SubtitleStreamInfo, VideoStreamInfo};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -23,6 +23,7 @@ pub async fn probe_media(ffprobe: &str, path: &Path) -> Result<MediaInfo, Ffmpeg
             "json",
             "-show_format",
             "-show_streams",
+            "-show_chapters",
             "-i",
         ])
         .arg(&local_path)
@@ -49,6 +50,8 @@ pub fn parse_ffprobe_json(path: &Path, bytes: &[u8]) -> Result<MediaInfo, Ffmpeg
         format: Option<RawFormat>,
         #[serde(default)]
         streams: Vec<RawStream>,
+        #[serde(default)]
+        chapters: Vec<RawChapter>,
     }
     #[derive(Deserialize)]
     struct RawFormat {
@@ -56,6 +59,21 @@ pub fn parse_ffprobe_json(path: &Path, bytes: &[u8]) -> Result<MediaInfo, Ffmpeg
         duration: Option<String>,
         size: Option<String>,
         bit_rate: Option<String>,
+    }
+    #[derive(Deserialize, Default)]
+    struct RawDisposition {
+        #[serde(default)]
+        default: u8,
+        #[serde(default)]
+        forced: u8,
+    }
+    #[derive(Deserialize)]
+    struct RawChapter {
+        #[serde(default)]
+        id: i64,
+        start_time: Option<String>,
+        end_time: Option<String>,
+        tags: Option<HashMap<String, String>>,
     }
     #[derive(Deserialize)]
     struct RawStream {
@@ -70,6 +88,7 @@ pub fn parse_ffprobe_json(path: &Path, bytes: &[u8]) -> Result<MediaInfo, Ffmpeg
         sample_rate: Option<String>,
         channels: Option<u8>,
         channel_layout: Option<String>,
+        disposition: Option<RawDisposition>,
         tags: Option<HashMap<String, String>>,
     }
 
@@ -81,7 +100,14 @@ pub fn parse_ffprobe_json(path: &Path, bytes: &[u8]) -> Result<MediaInfo, Ffmpeg
     for s in raw.streams {
         let codec_name = s.codec_name.unwrap_or_else(|| "unknown".into());
         let br_kbps = parse_kbps(s.bit_rate.as_deref());
-        let lang = s.tags.and_then(|t| t.get("language").cloned());
+        let lang = s.tags.as_ref().and_then(|t| t.get("language").cloned());
+        let title = s
+            .tags
+            .as_ref()
+            .and_then(|t| t.get("title").cloned())
+            .filter(|v| !v.trim().is_empty());
+        let is_default = s.disposition.as_ref().is_some_and(|d| d.default != 0);
+        let is_forced = s.disposition.as_ref().is_some_and(|d| d.forced != 0);
         match s.codec_type.as_deref() {
             Some("video") => video_streams.push(VideoStreamInfo {
                 index: s.index,
@@ -100,15 +126,43 @@ pub fn parse_ffprobe_json(path: &Path, bytes: &[u8]) -> Result<MediaInfo, Ffmpeg
                 channel_layout: s.channel_layout,
                 bitrate_kbps: br_kbps,
                 language: lang,
+                title,
+                is_default,
+                is_forced,
             }),
             Some("subtitle") => subtitle_streams.push(SubtitleStreamInfo {
                 index: s.index,
                 codec_name,
                 language: lang,
+                title,
+                is_default,
+                is_forced,
             }),
             _ => {}
         }
     }
+
+    let chapters = raw
+        .chapters
+        .into_iter()
+        .map(|c| ChapterInfo {
+            id: c.id,
+            start_secs: c
+                .start_time
+                .as_deref()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0),
+            end_secs: c
+                .end_time
+                .as_deref()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0),
+            title: c
+                .tags
+                .and_then(|t| t.get("title").cloned())
+                .filter(|v| !v.trim().is_empty()),
+        })
+        .collect();
 
     let fmt = raw.format;
     Ok(MediaInfo {
@@ -129,6 +183,7 @@ pub fn parse_ffprobe_json(path: &Path, bytes: &[u8]) -> Result<MediaInfo, Ffmpeg
         video_streams,
         audio_streams,
         subtitle_streams,
+        chapters,
     })
 }
 
@@ -206,5 +261,59 @@ mod tests {
         assert_eq!(info.audio_streams[0].sample_rate_hz, Some(48_000));
         assert_eq!(info.audio_streams[0].bitrate_kbps, Some(192));
         assert_eq!(info.audio_streams[1].channel_layout, None);
+    }
+
+    #[test]
+    fn parses_chapters_titles_and_dispositions() {
+        let json = br#"{
+            "format": { "format_name": "matroska,webm", "duration": "120.0" },
+            "streams": [
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "disposition": { "default": 1, "forced": 0 },
+                    "tags": { "language": "jpn", "title": "Japanese Stereo" }
+                },
+                {
+                    "index": 2,
+                    "codec_type": "subtitle",
+                    "codec_name": "subrip",
+                    "disposition": { "default": 0, "forced": 1 },
+                    "tags": { "language": "eng", "title": "Signs & Songs" }
+                }
+            ],
+            "chapters": [
+                {
+                    "id": 0,
+                    "start_time": "0.000000",
+                    "end_time": "60.500000",
+                    "tags": { "title": "Intro" }
+                },
+                {
+                    "id": 1,
+                    "start_time": "60.500000",
+                    "end_time": "120.000000",
+                    "tags": { "title": "Main" }
+                }
+            ]
+        }"#;
+        let info = parse_ffprobe_json(Path::new("anime.mkv"), json).unwrap();
+        assert_eq!(
+            info.audio_streams[0].title.as_deref(),
+            Some("Japanese Stereo")
+        );
+        assert!(info.audio_streams[0].is_default);
+        assert!(!info.audio_streams[0].is_forced);
+        assert_eq!(
+            info.subtitle_streams[0].title.as_deref(),
+            Some("Signs & Songs")
+        );
+        assert!(!info.subtitle_streams[0].is_default);
+        assert!(info.subtitle_streams[0].is_forced);
+        assert_eq!(info.chapters.len(), 2);
+        assert_eq!(info.chapters[0].title.as_deref(), Some("Intro"));
+        assert!((info.chapters[0].end_secs - 60.5).abs() < 1e-6);
+        assert_eq!(info.chapters[1].title.as_deref(), Some("Main"));
     }
 }

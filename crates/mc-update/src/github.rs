@@ -4,6 +4,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use crate::manifest::{validate_release_download_url, validate_release_html_url};
 use crate::version::is_newer_version;
 use crate::{Result, UpdateError};
 
@@ -32,13 +33,66 @@ pub struct LatestReleaseInfo {
 
 /// Parses raw JSON bytes from `https://api.github.com/repos/{repo}/releases/latest`.
 pub fn parse_github_release_json(bytes: &[u8]) -> Result<LatestReleaseInfo> {
-    let info: LatestReleaseInfo = serde_json::from_slice(bytes)?;
+    let mut info: LatestReleaseInfo = serde_json::from_slice(bytes)?;
     if info.tag_name.trim().is_empty() {
         return Err(UpdateError::InvalidManifest(
             "GitHub release payload is missing tag_name".to_string(),
         ));
     }
+    if info.html_url.trim().is_empty() {
+        info.html_url.clear();
+    } else {
+        info.html_url = validate_release_html_url(&info.html_url).ok_or_else(|| {
+            UpdateError::InvalidManifest(format!("untrusted release html_url: {}", info.html_url))
+        })?;
+    }
+    for asset in &mut info.assets {
+        asset.browser_download_url = validate_release_download_url(&asset.browser_download_url)
+            .ok_or_else(|| {
+                UpdateError::InvalidManifest(format!(
+                    "untrusted release asset download url: {}",
+                    asset.browser_download_url
+                ))
+            })?;
+    }
     Ok(info)
+}
+
+/// Downloads a validated release asset URL to `dest` via a temporary `.part` file.
+pub fn download_release_asset(url: &str, dest: &std::path::Path) -> Result<()> {
+    let validated = validate_release_download_url(url).ok_or_else(|| {
+        UpdateError::InvalidManifest(format!("untrusted release asset download url: {url}"))
+    })?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let part = dest.with_extension(format!(
+        "{}.part",
+        dest.extension().and_then(|e| e.to_str()).unwrap_or("bin")
+    ));
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let output = Command::new(curl_bin)
+        .args([
+            "-fsSL",
+            "--max-time",
+            "300",
+            "-H",
+            "User-Agent: media-conv-rs",
+            "-o",
+        ])
+        .arg(&part)
+        .arg(&validated)
+        .output()?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&part);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(UpdateError::InvalidManifest(format!(
+            "download failed for {validated}: {}",
+            stderr.trim()
+        )));
+    }
+    std::fs::rename(&part, dest)?;
+    Ok(())
 }
 
 /// Fetches the latest GitHub Release for `repo` (e.g. `"ID-VerNe/media-conv-rs"`) via system `curl`.
@@ -125,5 +179,49 @@ mod tests {
     fn rejects_missing_tag_name() {
         let err = parse_github_release_json(br#"{"tag_name": "  "}"#).unwrap_err();
         assert!(matches!(err, UpdateError::InvalidManifest(_)));
+    }
+
+    #[test]
+    fn preserves_empty_html_url_and_rejects_untrusted_urls() {
+        let ok_empty = serde_json::json!({
+            "tag_name": "v2026.1229.223312",
+            "html_url": "",
+            "assets": [
+                {
+                    "name": "media-conv-setup.exe",
+                    "browser_download_url": "https://objects.githubusercontent.com/github-production-release-asset/1234/setup.exe?sig=ok",
+                    "size": 100
+                }
+            ]
+        });
+        let parsed = parse_github_release_json(ok_empty.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.html_url, "");
+        assert_eq!(parsed.assets.len(), 1);
+
+        let bad_html = serde_json::json!({
+            "tag_name": "v2026.1229.223312",
+            "html_url": "https://evil.example/releases/v1",
+            "assets": []
+        });
+        assert!(matches!(
+            parse_github_release_json(bad_html.to_string().as_bytes()),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+
+        let bad_asset = serde_json::json!({
+            "tag_name": "v2026.1229.223312",
+            "html_url": "https://github.com/ID-VerNe/media-conv-rs/releases/tag/v2026.1229.223312",
+            "assets": [
+                {
+                    "name": "evil.exe",
+                    "browser_download_url": "https://evil.example/evil.exe",
+                    "size": 10
+                }
+            ]
+        });
+        assert!(matches!(
+            parse_github_release_json(bad_asset.to_string().as_bytes()),
+            Err(UpdateError::InvalidManifest(_))
+        ));
     }
 }

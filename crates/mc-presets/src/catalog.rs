@@ -173,7 +173,21 @@ mod tests {
             }),
             support_lossless: false,
             keep_source_params: false,
+            track_rules: Some(mc_core::TrackSelectionRules {
+                audio_rule: mc_core::AudioTrackRule::PreferredLanguages,
+                preferred_audio_languages: vec!["jpn".into(), "eng".into()],
+                single_audio_track: true,
+                subtitle_rule: mc_core::SubtitleTrackRule::ForcedOnly,
+                preferred_subtitle_languages: vec!["eng".into()],
+                preserve_dispositions: true,
+                preserve_chapters: true,
+            }),
         };
+
+        let toml_str = toml::to_string(&custom).expect("preset with track_rules should serialize");
+        let parsed: Preset =
+            toml::from_str(&toml_str).expect("preset with track_rules should deserialize");
+        assert_eq!(parsed.track_rules, custom.track_rules);
 
         catalog.upsert(custom.clone());
         assert_eq!(catalog.presets.len(), initial_len + 1);

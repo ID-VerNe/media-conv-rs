@@ -6,7 +6,7 @@ use crate::args::{
 };
 use crate::commands::print_progress;
 use anyhow::{bail, Result};
-use mc_core::{ConversionTask, OutputSpec, TaskSource, VideoCodec};
+use mc_core::{ConversionTask, OutputNamingPolicy, OutputSpec, TaskSource, VideoCodec};
 use mc_ffmpeg::{
     can_lossless_remux_for_selection, load_or_probe_hw_caps, probe_task_input,
     run_ffmpeg_with_info, task_needs_hw_caps, HardwareCaps,
@@ -144,16 +144,50 @@ pub(crate) fn validate_cli_task(
     Ok(())
 }
 
+pub(crate) fn apply_naming_template_to_output(
+    input: &Path,
+    desired_output: &Path,
+    preset_id: &str,
+    container: &str,
+    template: Option<&str>,
+) -> PathBuf {
+    let Some(tpl) = template else {
+        return desired_output.to_path_buf();
+    };
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let is_dir = desired_output.is_dir()
+        || desired_output
+            .to_str()
+            .is_some_and(|s| s.ends_with('/') || s.ends_with('\\'));
+    let (dir, ext) = if is_dir {
+        (desired_output, container.to_string())
+    } else {
+        let parent = desired_output.parent().unwrap_or_else(|| Path::new("."));
+        let ext = output_extension(desired_output).unwrap_or_else(|| container.to_string());
+        (parent, ext)
+    };
+    let rendered = OutputNamingPolicy::new(tpl).render(stem, preset_id, &ext, None);
+    if dir.as_os_str().is_empty() {
+        PathBuf::from(rendered)
+    } else {
+        dir.join(rendered)
+    }
+}
+
 pub async fn cmd_convert(args: &[String]) -> Result<()> {
     let input = PathBuf::from(require_arg(args, 0, "<input>")?);
-    let desired_output = PathBuf::from(require_arg(args, 1, "<output>")?);
+    let raw_output = PathBuf::from(require_arg(args, 1, "<output>")?);
     let policy = parse_collision(args)?;
+    let naming_template = flag_value(args, "--naming-template");
 
     let explicit_preset = flag_value(args, "--preset");
     let preset_id = match explicit_preset {
         Some(id) => id,
         None => {
-            let (resolved, announce) = resolve_default_preset(&desired_output, true)?;
+            let (resolved, announce) = resolve_default_preset(&raw_output, true)?;
             if announce {
                 eprintln!("auto-selected preset: {resolved}");
             }
@@ -162,6 +196,14 @@ pub async fn cmd_convert(args: &[String]) -> Result<()> {
     };
     let catalog = PresetCatalog::builtin();
     let preset = catalog.get(preset_id)?;
+
+    let desired_output = apply_naming_template_to_output(
+        &input,
+        &raw_output,
+        &preset.id,
+        &preset.output.container,
+        naming_template,
+    );
 
     let mut out_spec = preset.output.clone();
     let mut task = ConversionTask::new(input, desired_output, out_spec.clone());
@@ -387,5 +429,26 @@ mod tests {
             h264.output.clone(),
         );
         assert!(validate_cli_task(&catalog, h264, &valid_task, false).is_ok());
+    }
+
+    #[test]
+    fn apply_naming_template_renders_filename_in_target_dir() {
+        let out = apply_naming_template_to_output(
+            Path::new("/clips/demo.mkv"),
+            Path::new("/out/ignored.mp4"),
+            "mp4-h264-1080p",
+            "mp4",
+            Some("{stem}_{preset}.{ext}"),
+        );
+        assert_eq!(out, PathBuf::from("/out/demo_mp4-h264-1080p.mp4"));
+
+        let out_dir = apply_naming_template_to_output(
+            Path::new("demo.mkv"),
+            Path::new("/out/"),
+            "mp4-h264-1080p",
+            "mp4",
+            Some("{stem}_web.{ext}"),
+        );
+        assert_eq!(out_dir, PathBuf::from("/out/demo_web.mp4"));
     }
 }

@@ -1511,6 +1511,24 @@ impl ToolProbeEntry {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct UpdateUiState {
+    pub release: Option<mc_update::LatestReleaseInfo>,
+    pub newer: bool,
+    pub dismissed: bool,
+    pub checking: bool,
+    pub downloading: bool,
+    pub downloaded_path: Option<PathBuf>,
+    pub error: Option<String>,
+    pub manual_checked: bool,
+}
+
+impl UpdateUiState {
+    pub fn has_banner(&self) -> bool {
+        self.newer && !self.dismissed && self.release.is_some()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SettingsState {
     pub request: Option<Uuid>,
@@ -1523,10 +1541,13 @@ pub struct SettingsState {
     pub collision_policy: CollisionPolicy,
     pub post_action: PostQueueAction,
     pub output_dir: String,
+    pub output_naming: mc_core::OutputNamingPolicy,
+    pub min_free_space_mb: u64,
+    pub pause_on_low_disk_space: bool,
+    pub check_updates_on_startup: bool,
     pub hw_caps: Option<HardwareCaps>,
     pub tools_status: Vec<ToolProbeEntry>,
-    pub checking_update: bool,
-    pub update_status: Option<Result<(String, bool), String>>,
+    pub update: UpdateUiState,
     pub plugins_dir: PathBuf,
     pub plugin_statuses: Vec<mc_plugins::PluginStatus>,
     pub plugin_request: Option<Uuid>,
@@ -1579,6 +1600,10 @@ impl SettingsState {
             collision_policy: self.collision_policy,
             hw_accel: self.hw_accel,
             post_action: self.post_action,
+            output_naming: self.output_naming.clone(),
+            min_free_space_mb: self.min_free_space_mb,
+            pause_on_low_disk_space: self.pause_on_low_disk_space,
+            check_updates_on_startup: self.check_updates_on_startup,
             // The desktop form does not edit custom executable paths.
             tools: self.saved.tools.clone(),
         }
@@ -1591,21 +1616,25 @@ impl Default for SettingsState {
             .unwrap_or_else(|_| PathBuf::from("."))
             .to_string_lossy()
             .into_owned();
+        let default_cfg = mc_core::AppConfig::default();
         let mut settings = Self {
             theme: ThemeMode::Dark,
             request: None,
             show_tools: false,
-            saved: Default::default(),
+            saved: default_cfg.clone(),
             lang: Lang::ZhCn,
             max_concurrency: 2,
             hw_accel: HwAccelKind::Auto,
             collision_policy: CollisionPolicy::AutoRename,
             post_action: PostQueueAction::None,
             output_dir: default_dir,
+            output_naming: default_cfg.output_naming,
+            min_free_space_mb: default_cfg.min_free_space_mb,
+            pause_on_low_disk_space: default_cfg.pause_on_low_disk_space,
+            check_updates_on_startup: default_cfg.check_updates_on_startup,
             hw_caps: None,
             tools_status: Vec::new(),
-            checking_update: false,
-            update_status: None,
+            update: UpdateUiState::default(),
             plugins_dir: StoragePaths::default_paths().base_dir.join("plugins"),
             plugin_statuses: Vec::new(),
             plugin_request: None,
@@ -1656,6 +1685,11 @@ pub struct QueueUi {
     pub search: String,
     pub failed_only: bool,
     pub pending_dir: bool,
+    pub pending_naming: bool,
+    pub selected_task: Option<Uuid>,
+    pub disk_space: Option<(Instant, String, mc_core::DiskSpaceInfo)>,
+    pub shortcut_open: Option<AppView>,
+    pub shortcut_primary: Option<AppView>,
     pub preset: Option<(Option<Uuid>, String)>,
     pub preset_preview: Option<PresetConfirmCache>,
     pub undo_preset: Option<(String, Vec<UiTaskItem>)>,
@@ -1695,6 +1729,7 @@ impl QueueUi {
 pub enum FocusTarget {
     MainContent(AppView),
     ConvertAddFiles,
+    ConvertSearch,
     ConvertBatchPreset,
     ConvertClearAll,
     ConvertTaskRemove(Uuid),
@@ -1847,7 +1882,11 @@ impl AppState {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("output");
-            let output_path = out_dir.join(format!("{stem}_converted.{ext}"));
+            let filename =
+                self.settings
+                    .output_naming
+                    .render(stem, &self.selected_preset_id, &ext, None);
+            let output_path = out_dir.join(filename);
             self.tasks.push(UiTaskItem {
                 id: Uuid::new_v4(),
                 inputs: vec![path],
@@ -1952,6 +1991,102 @@ impl AppState {
         }
         self.queue.pending_dir = false;
         self.queue.invalidate_all();
+    }
+
+    pub fn apply_naming_to_idle_tasks(&mut self) {
+        let out_dir = PathBuf::from(self.settings.output_dir.trim());
+        for row in self.tasks.iter_mut().filter(|t| t.state == TaskState::Idle) {
+            let stem = row
+                .inputs
+                .first()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("output");
+            let ext = self
+                .catalog
+                .get(&row.preset_id)
+                .map(|p| p.output.container.clone())
+                .unwrap_or_else(|_| {
+                    row.output_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("mp4")
+                        .to_string()
+                });
+            let filename = self
+                .settings
+                .output_naming
+                .render(stem, &row.preset_id, &ext, None);
+            row.output_path = out_dir.join(filename);
+        }
+        self.queue.pending_naming = false;
+        self.queue.invalidate_all();
+    }
+
+    pub fn apply_track_rules_to_ready_tasks(&mut self) -> usize {
+        let mut updated = 0usize;
+        let batch_rules = self
+            .catalog
+            .get(&self.selected_preset_id)
+            .ok()
+            .and_then(|p| p.track_rules.clone());
+        for row in &mut self.tasks {
+            if !row.can_edit() {
+                continue;
+            }
+            let Ok(preset) = self.catalog.get(&row.preset_id) else {
+                continue;
+            };
+            let Some(rules) = preset.track_rules.as_ref().or(batch_rules.as_ref()) else {
+                continue;
+            };
+            if let StreamProbe::Ready(info) = &row.stream_probe {
+                let resolved =
+                    mc_ffmpeg::resolve_track_rules(info, rules, &preset.output, row.edit.speed);
+                row.edit.streams = resolved;
+                row.edit.strip_audio = rules.audio_rule == mc_core::AudioTrackRule::Strip;
+                updated += 1;
+            } else {
+                row.edit.streams.preserve_chapters = Some(rules.preserve_chapters);
+                if rules.audio_rule == mc_core::AudioTrackRule::Strip {
+                    row.edit.strip_audio = true;
+                    row.edit.streams.audio_indices.clear();
+                }
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            self.queue.invalidate_all();
+        }
+        updated
+    }
+
+    pub fn is_writing(&self) -> bool {
+        self.queue.run.is_some()
+            || self.queue.standalone_active.is_some()
+            || self.images.busy
+            || !self.exporting.is_empty()
+    }
+
+    pub fn refresh_disk_space_if_needed(&mut self) -> Option<mc_core::DiskSpaceInfo> {
+        let dir = self.settings.output_dir.trim();
+        let needs_refresh = match &self.queue.disk_space {
+            Some((at, cached_dir, _)) => {
+                cached_dir != dir || at.elapsed() >= Duration::from_secs(5)
+            }
+            None => true,
+        };
+        if needs_refresh {
+            let path = if dir.is_empty() {
+                Path::new(".")
+            } else {
+                Path::new(dir)
+            };
+            if let Ok(info) = mc_core::disk_space_info(path) {
+                self.queue.disk_space = Some((Instant::now(), dir.to_string(), info));
+            }
+        }
+        self.queue.disk_space.as_ref().map(|(_, _, info)| *info)
     }
 
     pub fn build_conversion_task(&self, item: &UiTaskItem) -> Option<ConversionTask> {
@@ -2147,6 +2282,10 @@ impl AppState {
         self.settings.hw_accel = cfg.hw_accel;
         self.settings.collision_policy = cfg.collision_policy;
         self.settings.post_action = cfg.post_action;
+        self.settings.output_naming = cfg.output_naming;
+        self.settings.min_free_space_mb = cfg.min_free_space_mb;
+        self.settings.pause_on_low_disk_space = cfg.pause_on_low_disk_space;
+        self.settings.check_updates_on_startup = cfg.check_updates_on_startup;
         if !cfg.default_output_dir.as_os_str().is_empty() {
             self.settings.output_dir = cfg.default_output_dir.to_string_lossy().into_owned();
         }
@@ -2224,6 +2363,7 @@ mod tests {
             video_index: Some(1),
             audio_indices: vec![3, 2],
             subtitle_indices: vec![4],
+            ..Default::default()
         };
         state.tasks[0].edit.streams = streams.clone();
         let task = state.build_conversion_task(&state.tasks[0]).unwrap();
@@ -2254,6 +2394,7 @@ mod tests {
                 video_index: Some(1),
                 audio_indices: vec![3, 2],
                 subtitle_indices: vec![4],
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2587,6 +2728,7 @@ mod tests {
             }],
             audio_streams: vec![],
             subtitle_streams: vec![],
+            chapters: vec![],
         };
         let mut info2 = info1.clone();
         info2.path = p2;

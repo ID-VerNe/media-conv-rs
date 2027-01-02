@@ -290,6 +290,28 @@ impl BatchScheduler {
                 continue;
             };
 
+            if self.config.pause_on_low_disk_space && self.config.min_free_space_mb > 0 {
+                let check_path = desired_output.clone();
+                let avail_res =
+                    tokio::task::spawn_blocking(move || mc_core::available_disk_space(&check_path))
+                        .await;
+                if let Ok(Ok(available_bytes)) = avail_res {
+                    let required_bytes = self.config.min_free_space_mb.saturating_mul(1024 * 1024);
+                    if available_bytes < required_bytes {
+                        let available_mb = available_bytes / (1024 * 1024);
+                        self.pause_all().await;
+                        let _ = self.events.send(QueueEvent::LowDiskSpace {
+                            task_id: job_id,
+                            path: desired_output.clone(),
+                            available_mb,
+                            required_mb: self.config.min_free_space_mb,
+                        });
+                        drop(permit);
+                        continue;
+                    }
+                }
+            }
+
             let protected_clone = Arc::clone(&protected);
             let policy = self.config.collision_policy;
             let reserve_res = tokio::task::spawn_blocking(move || {
@@ -644,4 +666,77 @@ pub(crate) fn should_fallback_to_software(
                 | EncodingState::CrashError
                 | EncodingState::Unknown
         )
+}
+
+#[cfg(test)]
+mod disk_guard_tests {
+    use super::*;
+    use mc_core::{AudioCodec, OutputSpec, VideoCodec};
+    use std::path::PathBuf;
+
+    fn dummy_task(out: PathBuf) -> ConversionTask {
+        ConversionTask::new(
+            PathBuf::from("input.mp4"),
+            out,
+            OutputSpec {
+                container: "mp4".into(),
+                video_codec: VideoCodec::H264,
+                audio_codec: AudioCodec::Aac,
+                crf: Some(23),
+                video_bitrate_kbps: None,
+                audio_bitrate_kbps: None,
+                sample_rate_hz: None,
+                channels: None,
+                fps: None,
+                pixel_format: None,
+                faststart: true,
+                hw_accel: HwAccelKind::Software,
+                encoder_preset: None,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn low_disk_space_pauses_waiting_tasks_and_emits_event() {
+        let dir = std::env::temp_dir();
+        let cfg = SchedulerConfig {
+            min_free_space_mb: 1_000_000_000_000, // 1 exabyte: guaranteed above free space
+            pause_on_low_disk_space: true,
+            ..Default::default()
+        };
+        let scheduler = BatchScheduler::new(cfg, HardwareCaps::default());
+        let t1 = dummy_task(dir.join("mc-disk-guard-1.mp4"));
+        let t2 = dummy_task(dir.join("mc-disk-guard-2.mp4"));
+        let id1 = t1.id;
+        scheduler.enqueue(t1).await;
+        scheduler.enqueue(t2).await;
+
+        let mut rx = scheduler.subscribe();
+        let sched_clone = scheduler.clone();
+        let handle = tokio::spawn(async move { sched_clone.run_all().await });
+
+        let mut saw_low_disk = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(QueueEvent::LowDiskSpace {
+                task_id,
+                required_mb,
+                ..
+            })) = tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            {
+                assert_eq!(task_id, id1);
+                assert_eq!(required_mb, 1_000_000_000_000);
+                saw_low_disk = true;
+                break;
+            }
+        }
+        assert!(saw_low_disk, "expected QueueEvent::LowDiskSpace");
+
+        let tasks = scheduler.list_tasks().await;
+        assert!(tasks.iter().all(|t| t.state == TaskState::Paused));
+
+        // Cancel paused tasks so run_all exits cleanly
+        scheduler.cancel_all().await;
+        let _ = handle.await;
+    }
 }

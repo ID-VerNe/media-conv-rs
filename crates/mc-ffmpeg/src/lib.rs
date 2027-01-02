@@ -46,8 +46,9 @@ pub use runner::{
 };
 pub use streams::{
     build_extract_audio_args, build_extract_subtitle_args, build_stream_map_args,
-    check_subtitle_compatibility, extract_audio_stream, extract_subtitle_stream, probe_task_input,
-    validate_stream_selection, SubtitleIncompatibility,
+    check_subtitle_compatibility, extract_audio_stream, extract_subtitle_stream,
+    has_explicit_stream_maps, probe_task_input, resolve_track_rules, validate_stream_selection,
+    SubtitleIncompatibility,
 };
 pub use thumb::{build_thumbnail_args, extract_thumbnail_frame};
 pub use two_pass::{

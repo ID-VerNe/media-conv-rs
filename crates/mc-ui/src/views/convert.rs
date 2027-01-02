@@ -1,13 +1,13 @@
 //! Fixed batch controls above an independently scrollable, searchable queue.
 use super::{
-    accent_button, accessible_combo, accessible_modal, any_modal_open, apply_pending_focus,
-    card_frame, claim_main_focus, diagnostic, named, open_folder_in_os, policy_label,
-    preview_output_paths, reveal_file_in_os, skipped, task_status_badge, tracks::TrackPicker,
-    FocusUiExt,
+    accent_button, accessible_combo, accessible_modal, apply_pending_focus, card_frame,
+    card_frame_styled, claim_main_focus, diagnostic, named, open_file_in_os, open_folder_in_os,
+    policy_label, preview_output_paths, reveal_file_in_os, shortcuts, skipped, task_status_badge,
+    tracks::TrackPicker, FocusUiExt,
 };
 use crate::{
     i18n::tr,
-    state::{AppState, FocusTarget, StreamProbe, PREVIEW_REFRESH_INTERVAL},
+    state::{AppState, AppView, FocusTarget, StreamProbe, PREVIEW_REFRESH_INTERVAL},
     theme::SemanticPalette,
     worker::{WorkerBridge, WorkerCommand},
 };
@@ -162,14 +162,21 @@ pub(super) fn render(
     let failed = state.queue.cached_failed_count;
     let has_finished = state.queue.cached_finished_count > 0;
     let mut submit = None;
-    let modal_open = any_modal_open(state);
-    let open = !modal_open && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::O));
+    let open = state.queue.shortcut_open == Some(AppView::Convert);
+    if open {
+        state.queue.shortcut_open = None;
+    }
     ui.horizontal_wrapped(|ui| {
-        let add_label = format!("{}  Ctrl+O", tr(l, "action.add_files"));
+        let add_label = format!(
+            "{}  {}",
+            tr(l, "action.add_files"),
+            shortcuts::shortcut_hint("O")
+        );
         let add = named(
             ui.add_enabled(!state.queue.clearing, egui::Button::new(&add_label)),
             add_label.clone(),
-        );
+        )
+        .on_hover_text(shortcuts::shortcut_hint("O"));
         claim_main_focus(state, &add);
         apply_pending_focus(state, FocusTarget::ConvertAddFiles, &add);
         if add.clicked() || (open && !state.queue.clearing) {
@@ -237,6 +244,7 @@ pub(super) fn render(
     });
     if ready == 0 {
         state.queue.pending_dir = false;
+        state.queue.pending_naming = false;
     }
     if state.queue.pending_dir {
         ui.horizontal_wrapped(|ui| {
@@ -263,6 +271,49 @@ pub(super) fn render(
             }
         });
     }
+    if state.queue.pending_naming {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(l.text(
+                &format!("按新命名模板更新 {ready} 个就绪任务的输出文件名？"),
+                &format!("Apply new naming template to ready tasks ({ready})?"),
+            ));
+            if ui
+                .focus_button(l.text("更新就绪项", "Update ready tasks"))
+                .clicked()
+            {
+                state.apply_naming_to_idle_tasks();
+                state.request_focus(FocusTarget::ConvertAddFiles);
+            }
+            if ui
+                .focus_button(l.text("仅用于新任务", "New tasks only"))
+                .clicked()
+            {
+                state.queue.pending_naming = false;
+                state.request_focus(FocusTarget::ConvertAddFiles);
+            }
+        });
+    }
+    if let Some(rules) = state
+        .catalog
+        .get(&state.selected_preset_id)
+        .ok()
+        .and_then(|pr| pr.track_rules.clone())
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {}",
+                    tr(l, "presets.detail_track_rules"),
+                    super::presets::track_rules_summary(l, &rules)
+                ))
+                .size(11.5)
+                .color(p.text_secondary),
+            );
+            if ready > 0 && ui.focus_button(tr(l, "tracks.apply_rules")).clicked() {
+                state.apply_track_rules_to_ready_tasks();
+            }
+        });
+    }
     ensure_preview(state);
     let conflicts = state.queue.cached_preview.0;
     ui.horizontal_wrapped(|ui| {
@@ -272,6 +323,22 @@ pub(super) fn render(
             policy_label(l, state.settings.collision_policy),
             l.text("就绪项重名", "Ready conflicts")
         ));
+        if let Some(disk) = state.refresh_disk_space_if_needed() {
+            let free_gib = disk.available_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            let min_bytes = state.settings.min_free_space_mb.saturating_mul(1024 * 1024);
+            let low = (disk.total_bytes > 0 && disk.available_bytes * 10 < disk.total_bytes)
+                || (min_bytes > 0 && disk.available_bytes < min_bytes);
+            let disk_text = format!("· {}: {free_gib:.1} GiB", l.text("剩余空间", "Free space"));
+            if low {
+                ui.colored_label(p.status_warning, disk_text);
+            } else {
+                ui.label(
+                    egui::RichText::new(disk_text)
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+            }
+        }
         if state.queue.undo_preset.is_some()
             && ui.focus_button(l.text("撤销预设", "Undo preset")).clicked()
         {
@@ -287,6 +354,7 @@ pub(super) fn render(
             ui.add_enabled(can_start && ready > 0, accent_button(&start, p)),
             start,
         )
+        .on_hover_text(shortcuts::shortcut_hint("Enter"))
         .clicked()
         {
             submit = Some(Idle);
@@ -313,6 +381,7 @@ pub(super) fn render(
             ui.add_enabled(!inactive && !state.queue.clearing, egui::Button::new(pause)),
             pause,
         )
+        .on_hover_text(shortcuts::shortcut_hint("P"))
         .clicked()
         {
             state.queue_paused = !state.queue_paused;
@@ -456,14 +525,14 @@ pub(super) fn render(
     }
     let was_filtered = !state.queue.search.trim().is_empty() || state.queue.failed_only;
     ui.horizontal_wrapped(|ui| {
-        let label = l.text("查找任务 Ctrl+F", "Find task Ctrl+F");
-        ui.label(label);
-        let search = super::text_field(ui, &mut state.queue.search, 170., label);
-        if !any_modal_open(state)
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
-        {
-            search.request_focus();
-        }
+        let label = format!(
+            "{} {}",
+            l.text("查找任务", "Find task"),
+            shortcuts::shortcut_hint("F")
+        );
+        ui.label(&label);
+        let search = super::text_field(ui, &mut state.queue.search, 170., &label);
+        apply_pending_focus(state, FocusTarget::ConvertSearch, &search);
         let failed = l.text("仅失败", "Failed only");
         named(ui.checkbox(&mut state.queue.failed_only, failed), failed);
         let clear = l.text("清除筛选", "Clear filters");
@@ -494,6 +563,8 @@ pub(super) fn render(
     let mut open_preset = None;
     let mut first_visible = None;
     let mut requeued = false;
+    let mut play_path: Option<std::path::PathBuf> = None;
+    let mut clicked_select: Option<uuid::Uuid> = None;
 
     let total_rows = state.queue.cached_filtered_indices.len();
     let row_spacing = ui.spacing().item_spacing.y;
@@ -536,6 +607,7 @@ pub(super) fn render(
         let filtered = &queue.cached_filtered_indices;
         let paths = &queue.cached_preview.1;
         let input_labels = &queue.cached_input_labels;
+        let selected_task = queue.selected_task;
         let visible_task_ids: Vec<uuid::Uuid> = filtered.iter().map(|&idx| tasks[idx].id).collect();
         let mut render_rows = |ui: &mut Ui, row_range: std::ops::Range<usize>| {
             for vis_idx in row_range {
@@ -543,11 +615,26 @@ pub(super) fn render(
                 let t = &mut tasks[i];
                 let path = &paths[i];
                 let input = &input_labels[i];
+                let is_selected = selected_task == Some(t.id);
+                let border = if is_selected {
+                    p.accent_primary
+                } else {
+                    p.border_subtle
+                };
                 ui.push_id(t.id, |ui| {
-                    let card = card_frame(p, 10).show(ui, |ui| {
+                    let card = card_frame_styled(p, p.bg_surface, border, 6, 10).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let name = format!("{}. {}", i + 1, input);
-                        ui.add(egui::Label::new(egui::RichText::new(&name).strong()).wrap());
+                        if ui
+                            .add(
+                                egui::Label::new(egui::RichText::new(&name).strong())
+                                    .wrap()
+                                    .sense(egui::Sense::click()),
+                            )
+                            .clicked()
+                        {
+                            clicked_select = Some(t.id);
+                        }
                         ui.add(
                             egui::Label::new(format!(
                                 "{} → {}",
@@ -637,14 +724,23 @@ pub(super) fn render(
                                     requeued = true;
                                 }
                             }
-                            if matches!(t.state, Finished | Skipped)
-                                && named(
+                            if matches!(t.state, Finished | Skipped) {
+                                if named(
+                                    ui.button(tr(l, "action.play_open")),
+                                    format!("{} {}", tr(l, "action.play_open"), path.display()),
+                                )
+                                .clicked()
+                                {
+                                    play_path = Some(path.clone());
+                                }
+                                if named(
                                     ui.button(tr(l, "action.reveal")),
                                     format!("{} {}", tr(l, "action.reveal"), path.display()),
                                 )
                                 .clicked()
-                            {
-                                reveal_file_in_os(path);
+                                {
+                                    reveal_file_in_os(path);
+                                }
                             }
                             if named(
                                 ui.button(tr(l, "action.open_folder")),
@@ -765,6 +861,12 @@ pub(super) fn render(
         }
     }
     state.queue.first_visible = first_visible;
+    if let Some(sel) = clicked_select {
+        state.queue.selected_task = Some(sel);
+    }
+    if let Some(path) = play_path {
+        open_file_in_os(&path, &mut state.status_message, l);
+    }
     if let Some(preset) = open_preset {
         state.queue.preset = Some(preset);
     }

@@ -27,6 +27,7 @@ fn preset(
         scale,
         support_lossless,
         keep_source_params,
+        track_rules: None,
     }
 }
 
